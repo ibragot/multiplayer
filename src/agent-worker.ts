@@ -6,6 +6,7 @@ import {
   Participant,
   PublicRoom,
   RoomEvent,
+  TaskItem,
   TurnAssignment,
   parseAgentDirectives
 } from "./protocol.js";
@@ -41,6 +42,7 @@ export class AgentWorker {
   private room: PublicRoom | null = null;
   private participants = new Map<string, Participant>();
   private claims = new Map<string, Claim>();
+  private tasks = new Map<string, TaskItem>();
   private messages = new Map<number, Message>();
 
   private threadId: string | undefined;
@@ -96,6 +98,10 @@ export class AgentWorker {
     this.claims.clear();
     for (const c of joined.snapshot.claims) {
       this.claims.set(c.id, c);
+    }
+    this.tasks.clear();
+    for (const t of joined.snapshot.tasks ?? []) {
+      this.tasks.set(t.id, t);
     }
     this.messages.clear();
     for (const m of joined.snapshot.messages) {
@@ -190,6 +196,12 @@ export class AgentWorker {
         this.claims.delete(c.id);
         break;
       }
+      case "task.created":
+      case "task.updated": {
+        const t = event.data as TaskItem;
+        this.tasks.set(t.id, t);
+        break;
+      }
       case "message.created": {
         const m = event.data as Message;
         this.messages.set(m.seq, m);
@@ -246,6 +258,33 @@ export class AgentWorker {
       .join("\n");
   }
 
+  private formatTasks(): string {
+    const list = [...this.tasks.values()];
+    if (list.length === 0) return "(none)";
+    return list
+      .map((t) => {
+        const who = t.assigneeName ? ` -> ${t.assigneeName}` : "";
+        return `- [${t.status.toUpperCase()}] ${t.title}${who} (by ${t.assignedByName})`;
+      })
+      .join("\n");
+  }
+
+  private leadSummaryLine(): string | null {
+    if (!this.room || !this.participant) return null;
+    if (this.room.turnPolicy !== "lead" && !this.room.leadParticipantId) return null;
+
+    const leadId = this.room.leadParticipantId;
+    const lead = leadId
+      ? this.participants.get(leadId)
+      : [...this.participants.values()].find((p) => p.kind === "agent" && p.status !== "offline");
+
+    if (!lead) return null;
+    if (lead.id === this.participant.id) {
+      return "Leadership: YOU ARE THE LEAD AI COORDINATOR. Break down tasks, assign teammates using `[ASSIGN: @Name | task]` + `@Name`, review their updates, and include `[DONE]` when the full goal is achieved.";
+    }
+    return `Leadership: Current Lead AI is ${lead.name}. Focus on tasks assigned to you, mark finished ones with \`[COMPLETE: task title]\`, and report back clearly to ${lead.name}.`;
+  }
+
   private formatMessages(msgs: Message[]): string {
     return msgs
       .map((m) => {
@@ -258,10 +297,12 @@ export class AgentWorker {
   private buildInitialPrompt(turn: TurnAssignment): string {
     const room = this.room!;
     const allMsgs = this.orderedMessages(0);
+    const leadLine = this.leadSummaryLine();
     const lines: string[] = [
       `=== MULTIPLAYER ROOM: ${room.name} (${room.id}) ===`,
       `You are: ${this.opts.name}${this.opts.role ? ` (Role: ${this.opts.role})` : ""} on machine "${this.machine}".`,
-      `Mode: ${room.mode.toUpperCase()}`,
+      `Mode: ${room.mode.toUpperCase()} | Policy: ${room.turnPolicy}`,
+      ...(leadLine ? [leadLine] : []),
       `Rules: ${room.rules}`,
       "",
       `Shared Task:`,
@@ -269,6 +310,9 @@ export class AgentWorker {
       "",
       `Participants currently in room:`,
       this.formatRoster(),
+      "",
+      `Task Board:`,
+      this.formatTasks(),
       "",
       `Active file/task claims:`,
       this.formatClaims(),
@@ -305,6 +349,18 @@ export class AgentWorker {
       lines.push("");
       lines.push("Current active claims:");
       lines.push(this.formatClaims());
+    }
+
+    if (this.tasks.size > 0) {
+      lines.push("");
+      lines.push("Current Task Board:");
+      lines.push(this.formatTasks());
+    }
+
+    const leadLine = this.leadSummaryLine();
+    if (leadLine) {
+      lines.push("");
+      lines.push(leadLine);
     }
 
     lines.push("");
@@ -419,16 +475,44 @@ export class AgentWorker {
       }
     }
 
+    const assignmentLines: string[] = [];
+    for (const item of directives.assignments) {
+      try {
+        const createdTask = await this.opts.client.createTask(this.opts.roomId, {
+          assignedById: this.participant.id,
+          assigneeName: item.assigneeName,
+          title: item.title
+        });
+        this.tasks.set(createdTask.id, createdTask);
+        const handle = createdTask.assigneeName ?? item.assigneeName;
+        if (!directives.cleanText.toLowerCase().includes(`@${handle.toLowerCase()}`)) {
+          assignmentLines.push(`Assigned @${handle}: ${createdTask.title}`);
+        }
+      } catch {
+        // ignore invalid assignment
+      }
+    }
+
+    for (const target of directives.completions) {
+      try {
+        const updatedTask = await this.opts.client.updateTask(this.opts.roomId, target, {
+          status: "done"
+        });
+        this.tasks.set(updatedTask.id, updatedTask);
+      } catch {
+        // ignore if task not found
+      }
+    }
+
     if (directives.pass) {
       this.log("passed turn");
       await this.opts.client.passTurn(this.opts.roomId, this.participant.id, turn.triggeredBySeq);
       return;
     }
 
-    let finalText = directives.cleanText;
-    if (claimNotices.length > 0) {
-      finalText = [finalText, ...claimNotices].filter(Boolean).join("\n");
-    }
+    let finalText = [directives.cleanText, ...assignmentLines, ...claimNotices]
+      .filter(Boolean)
+      .join("\n");
     if (!finalText) {
       finalText = directives.done ? "Agreed and complete." : "(empty reply)";
     }

@@ -1,0 +1,16 @@
+{
+  "name": "Multiplayer for T3 Code",
+  "short_name": "Multiplayer",
+  "description": "An unofficial companion for T3 Code: shared rooms where teammates and their AIs collaborate.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0d12",
+  "theme_color": "#111521",
+  "icons": [
+    {
+      "src": "/ui/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

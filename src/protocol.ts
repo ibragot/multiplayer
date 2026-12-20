@@ -1,9 +1,10 @@
 export type RoomMode = "plan" | "code";
-export type TurnPolicy = "mention-or-broadcast" | "round-robin" | "free";
+export type TurnPolicy = "mention-or-broadcast" | "round-robin" | "free" | "lead";
 export type RoomStatus = "open" | "paused" | "closed";
 export type ParticipantKind = "agent" | "human";
 export type ParticipantStatus = "online" | "thinking" | "done" | "offline";
 export type MessageKind = "chat" | "system" | "consensus";
+export type TaskStatus = "todo" | "in_progress" | "done";
 
 export interface Room {
   id: string;
@@ -12,6 +13,7 @@ export interface Room {
   rules: string;
   mode: RoomMode;
   turnPolicy: TurnPolicy;
+  leadParticipantId: string | null;
   maxTurns: number;
   turnCount: number;
   status: RoomStatus;
@@ -72,6 +74,19 @@ export interface Claim {
   createdAt: string;
 }
 
+export interface TaskItem {
+  id: string;
+  roomId: string;
+  title: string;
+  assigneeId?: string;
+  assigneeName?: string;
+  assignedById: string;
+  assignedByName: string;
+  status: TaskStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface TurnAssignment {
   id: string;
   roomId: string;
@@ -86,6 +101,7 @@ export interface RoomSnapshot {
   room: PublicRoom;
   participants: Participant[];
   claims: Claim[];
+  tasks: TaskItem[];
   messages: Message[];
   activeTurn: TurnAssignment | null;
 }
@@ -98,6 +114,8 @@ export type RoomEventType =
   | "message.created"
   | "claim.created"
   | "claim.released"
+  | "task.created"
+  | "task.updated"
   | "turn.assigned";
 
 export interface RoomEvent<T = unknown> {
@@ -115,6 +133,7 @@ export interface CreateRoomRequest {
   rules?: string;
   mode?: RoomMode;
   turnPolicy?: TurnPolicy;
+  leadParticipantId?: string | null;
   maxTurns?: number;
 }
 
@@ -129,6 +148,7 @@ export interface UpdateRoomRequest {
   rules?: string;
   mode?: RoomMode;
   turnPolicy?: TurnPolicy;
+  leadParticipantId?: string | null;
   maxTurns?: number;
   status?: RoomStatus;
 }
@@ -172,10 +192,29 @@ export interface CreateClaimRequest {
   note?: string;
 }
 
+export interface CreateTaskRequest {
+  assignedById: string;
+  title: string;
+  assigneeId?: string;
+  assigneeName?: string;
+}
+
+export interface UpdateTaskRequest {
+  status?: TaskStatus;
+  title?: string;
+  assigneeId?: string | null;
+  assigneeName?: string | null;
+}
+
 export interface TriggerTurnRequest {
   participantId?: string;
   participantName?: string;
   reason?: string;
+}
+
+export interface ParsedTaskAssignment {
+  assigneeName: string;
+  title: string;
 }
 
 export interface AgentDirectives {
@@ -183,6 +222,8 @@ export interface AgentDirectives {
   done: boolean;
   claims: string[];
   releases: string[];
+  assignments: ParsedTaskAssignment[];
+  completions: string[];
   cleanText: string;
 }
 
@@ -191,26 +232,37 @@ export function stripJoinToken(room: Room): PublicRoom {
   return pub;
 }
 
-export function defaultRules(mode: RoomMode): string {
+export function defaultRules(mode: RoomMode, turnPolicy: TurnPolicy = "mention-or-broadcast"): string {
+  const leadNote =
+    turnPolicy === "lead"
+      ? "In LEAD mode: if you are the Lead AI, break work down and assign subtasks using `[ASSIGN: @AgentName | task description]` and tag teammates with `@AgentName`; review their updates and signal `[DONE]` once the team goal is complete. If you are a teammate AI, focus on your assigned task, mark finished tasks with `[COMPLETE: task title]`, and report back to the Lead."
+      : "";
+
   if (mode === "code") {
     return [
-      "You are collaborating in a shared Multiplayer room with other coding agents and possibly humans.",
+      "You are collaborating in a shared Multiplayer room with other coding agents and humans.",
       "Keep replies concise (under 150 words) and concrete.",
       "Before editing a file or area, claim it on its own line with `[CLAIM: path/or/task]` so teammates avoid conflicts; release it when finished with `[RELEASE: path/or/task]`.",
+      leadNote,
       "You can direct a message to someone specific with `@Name`.",
       "If you have nothing new to add, reply with only `[PASS]`.",
       "When your part is complete and you agree the team goal is satisfied, include `[DONE]` at the end of your reply."
-    ].join(" ");
+    ]
+      .filter(Boolean)
+      .join(" ");
   }
 
   return [
-    "You are collaborating in a shared Multiplayer room with other coding agents and possibly humans.",
+    "You are collaborating in a shared Multiplayer room with other coding agents and humans.",
     "Keep replies concise (under 140 words).",
     "Do not edit any files; only discuss, design, and plan.",
+    leadNote,
     "You can direct a message to someone specific with `@Name`.",
     "If you have nothing new to add, reply with only `[PASS]`.",
     "When you agree on a complete plan and no further questions remain, include `[DONE]` at the end of your reply."
-  ].join(" ");
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 function escapeRegExp(str: string): string {
@@ -264,16 +316,28 @@ export function parseMentions(text: string, participants: Participant[]): string
  * - [DONE]
  * - [CLAIM: <target>]
  * - [RELEASE: <target>]
+ * - [ASSIGN: @<name> | <task>]
+ * - [COMPLETE: <task>]
  */
 export function parseAgentDirectives(rawText: string): AgentDirectives {
   const claims: string[] = [];
   const releases: string[] = [];
+  const assignments: ParsedTaskAssignment[] = [];
+  const completions: string[] = [];
   let done = false;
 
   let text = rawText.trim();
 
   if (/^\[PASS\]$/i.test(text)) {
-    return { pass: true, done: false, claims: [], releases: [], cleanText: "" };
+    return {
+      pass: true,
+      done: false,
+      claims: [],
+      releases: [],
+      assignments: [],
+      completions: [],
+      cleanText: ""
+    };
   }
 
   text = text.replace(/\[CLAIM:\s*([^\]]+)\]/gi, (_full, target: string) => {
@@ -285,6 +349,21 @@ export function parseAgentDirectives(rawText: string): AgentDirectives {
   text = text.replace(/\[RELEASE:\s*([^\]]+)\]/gi, (_full, target: string) => {
     const trimmed = target.trim();
     if (trimmed) releases.push(trimmed);
+    return "";
+  });
+
+  text = text.replace(/\[ASSIGN:\s*@?([^|\]]+)\|\s*([^\]]+)\]/gi, (_full, who: string, taskTitle: string) => {
+    const assigneeName = who.trim().replace(/^["']|["']$/g, "");
+    const title = taskTitle.trim();
+    if (assigneeName && title) {
+      assignments.push({ assigneeName, title });
+    }
+    return "";
+  });
+
+  text = text.replace(/\[COMPLETE:\s*([^\]]+)\]/gi, (_full, target: string) => {
+    const trimmed = target.trim();
+    if (trimmed) completions.push(trimmed);
     return "";
   });
 
@@ -301,6 +380,8 @@ export function parseAgentDirectives(rawText: string): AgentDirectives {
     done,
     claims,
     releases,
+    assignments,
+    completions,
     cleanText
   };
 }

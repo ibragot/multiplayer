@@ -1,19 +1,25 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http, { IncomingMessage, ServerResponse } from "node:http";
 import { AddressInfo } from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   CreateClaimRequest,
   CreateRoomRequest,
+  CreateTaskRequest,
   HeartbeatRequest,
   JoinRoomRequest,
   Message,
   Participant,
   PostMessageRequest,
+  Room,
   RoomEvent,
   RoomEventType,
   TriggerTurnRequest,
   TurnAssignment,
   UpdateRoomRequest,
+  UpdateTaskRequest,
   stripJoinToken
 } from "./protocol.js";
 import { RoomStore, StoreError } from "./store.js";
@@ -22,6 +28,7 @@ export interface RoomServerOptions {
   host?: string;
   port?: number;
   dataDir?: string | null;
+  webDir?: string | null;
   adminToken?: string;
   keepaliveMs?: number;
 }
@@ -42,7 +49,32 @@ interface RoomRuntime {
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_EVENT_LOG = 500;
-const SERVER_VERSION = "0.1.0";
+const SERVER_VERSION = "0.2.0";
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon"
+};
+
+function resolveDefaultWebDir(): string | null {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, "../../web"), // dist/src/server.js -> <repo>/web
+    path.resolve(here, "../web"),    // src/server.ts -> <repo>/web
+    path.resolve(process.cwd(), "web")
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, "index.html"))) {
+      return dir;
+    }
+  }
+  return null;
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -109,6 +141,7 @@ export class RoomServer {
   readonly store: RoomStore;
   private readonly host: string;
   private readonly requestedPort: number;
+  private readonly webDir: string | null;
   private readonly adminToken?: string;
   private readonly keepaliveMs: number;
   private readonly startedAt = Date.now();
@@ -119,9 +152,39 @@ export class RoomServer {
   constructor(options: RoomServerOptions = {}) {
     this.host = options.host ?? "127.0.0.1";
     this.requestedPort = options.port ?? 4317;
+    this.webDir = options.webDir === undefined ? resolveDefaultWebDir() : options.webDir;
     this.adminToken = options.adminToken;
     this.keepaliveMs = options.keepaliveMs ?? 15_000;
     this.store = new RoomStore(options.dataDir ?? null);
+  }
+
+  private serveStaticFile(res: ServerResponse, filePath: string): boolean {
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      return false;
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
+    const data = fs.readFileSync(filePath);
+    res.writeHead(200, {
+      "Content-Type": contentType,
+      "Content-Length": data.length,
+      "Cache-Control": "no-cache"
+    });
+    res.end(data);
+    return true;
+  }
+
+  private resolveLeadAgent(room: Room, participants: Participant[]): Participant | undefined {
+    if (room.leadParticipantId) {
+      const explicit = participants.find(
+        (p) =>
+          p.id === room.leadParticipantId &&
+          p.kind === "agent" &&
+          p.status !== "offline"
+      );
+      if (explicit) return explicit;
+    }
+    return participants.find((p) => p.kind === "agent" && p.status !== "offline");
   }
 
   private getRuntime(roomId: string): RoomRuntime {
@@ -304,6 +367,138 @@ export class RoomServer {
         "consensus"
       );
       rt.pendingTurnQueue = [];
+      return [];
+    }
+
+    // 0. Lead Coordinator policy
+    if (room.turnPolicy === "lead") {
+      const lead = this.resolveLeadAgent(room, participants);
+      const mentionedAgents = triggerMessage.mentions
+        .map((name) =>
+          participants.find(
+            (p) =>
+              p.kind === "agent" &&
+              p.status !== "offline" &&
+              p.id !== sender?.id &&
+              p.name.toLowerCase() === name.toLowerCase()
+          )
+        )
+        .filter((p): p is Participant => Boolean(p));
+
+      // Human spoke: honor explicit @mentions, otherwise route straight to Lead AI
+      if (!sender || sender.kind === "human") {
+        if (mentionedAgents.length > 0) {
+          for (const agent of mentionedAgents) {
+            if (agent.status === "done") {
+              const woke = this.store.updateParticipant(roomId, agent.id, { status: "online" });
+              this.emit(roomId, "participant.updated", woke);
+            }
+          }
+          const [first, ...rest] = mentionedAgents;
+          for (const extra of rest) {
+            rt.pendingTurnQueue.push({
+              participantId: extra.id,
+              reason: `mentioned by ${triggerMessage.senderName}`,
+              triggeredBySeq: triggerMessage.seq
+            });
+          }
+          return [
+            this.assignTurn(roomId, first!, triggerMessage.seq, `mentioned by ${triggerMessage.senderName}`)
+          ];
+        }
+        if (lead) {
+          if (lead.status === "done") {
+            const woke = this.store.updateParticipant(roomId, lead.id, { status: "online" });
+            this.emit(roomId, "participant.updated", woke);
+          }
+          return [
+            this.assignTurn(roomId, lead, triggerMessage.seq, `lead coordinator turn after ${triggerMessage.senderName}`)
+          ];
+        }
+        return [];
+      }
+
+      // Lead AI spoke
+      if (lead && sender.id === lead.id) {
+        if (sender.status === "done") {
+          const updated = this.store.updateRoom(roomId, { status: "paused" });
+          this.emit(roomId, "room.updated", stripJoinToken(updated));
+          this.postSystemMessage(
+            roomId,
+            `Lead AI (${lead.name}) signaled [DONE]. Room paused.`,
+            "consensus"
+          );
+          rt.pendingTurnQueue = [];
+          return [];
+        }
+
+        if (mentionedAgents.length > 0) {
+          for (const agent of mentionedAgents) {
+            if (agent.status === "done") {
+              const woke = this.store.updateParticipant(roomId, agent.id, { status: "online" });
+              this.emit(roomId, "participant.updated", woke);
+            }
+          }
+          const [first, ...rest] = mentionedAgents;
+          for (const extra of rest) {
+            rt.pendingTurnQueue.push({
+              participantId: extra.id,
+              reason: `assigned by Lead (${lead.name})`,
+              triggeredBySeq: triggerMessage.seq
+            });
+          }
+          return [
+            this.assignTurn(roomId, first!, triggerMessage.seq, `assigned by Lead (${lead.name})`)
+          ];
+        }
+
+        // If humans are online and Lead didn't tag an AI, wait for human input;
+        // if no humans are online (automated run), rotate to next non-done teammate.
+        const hasOnlineHuman = participants.some((p) => p.kind === "human" && p.status !== "offline");
+        if (hasOnlineHuman) {
+          return [];
+        }
+        const nextTeammate = this.pickNextAgentInOrder(participants, lead.id, new Set([lead.id]));
+        return nextTeammate
+          ? [this.assignTurn(roomId, nextTeammate, triggerMessage.seq, `follow-up after Lead (${lead.name})`)]
+          : [];
+      }
+
+      // Non-Lead teammate AI spoke: finish any queued teammates first, else return control to Lead AI
+      while (rt.pendingTurnQueue.length > 0) {
+        const next = rt.pendingTurnQueue.shift()!;
+        const candidate = this.store.getParticipant(roomId, next.participantId);
+        if (candidate && candidate.kind === "agent" && candidate.status !== "offline") {
+          return [this.assignTurn(roomId, candidate, next.triggeredBySeq, next.reason)];
+        }
+      }
+
+      if (mentionedAgents.length > 0) {
+        const [first, ...rest] = mentionedAgents;
+        if (first!.status === "done") {
+          const woke = this.store.updateParticipant(roomId, first!.id, { status: "online" });
+          this.emit(roomId, "participant.updated", woke);
+        }
+        for (const extra of rest) {
+          rt.pendingTurnQueue.push({
+            participantId: extra.id,
+            reason: `mentioned by ${sender.name}`,
+            triggeredBySeq: triggerMessage.seq
+          });
+        }
+        return [this.assignTurn(roomId, first!, triggerMessage.seq, `mentioned by ${sender.name}`)];
+      }
+
+      if (lead && lead.id !== sender.id) {
+        if (lead.status === "done") {
+          const woke = this.store.updateParticipant(roomId, lead.id, { status: "online" });
+          this.emit(roomId, "participant.updated", woke);
+        }
+        return [
+          this.assignTurn(roomId, lead, triggerMessage.seq, `${sender.name} reported back to Lead`)
+        ];
+      }
+
       return [];
     }
 
@@ -493,6 +688,8 @@ export class RoomServer {
           p.status !== "offline" &&
           p.name.toLowerCase() === body.participantName!.trim().toLowerCase()
       );
+    } else if (room.turnPolicy === "lead") {
+      target = this.resolveLeadAgent(room, participants);
     } else {
       const rt = this.getRuntime(roomId);
       target = this.pickNextAgentInOrder(participants, rt.lastAgentSpeakerId, new Set());
@@ -589,6 +786,27 @@ export class RoomServer {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const pathname = url.pathname.replace(/\/+$/, "") || "/";
 
+    // Companion Web App static routes (public HTML/CSS/JS; room API calls still require join token)
+    if (method === "GET" && this.webDir) {
+      if (pathname === "/" || pathname === "/r" || pathname.startsWith("/r/")) {
+        if (this.serveStaticFile(res, path.join(this.webDir, "index.html"))) {
+          return;
+        }
+      }
+      if (pathname.startsWith("/ui/")) {
+        const rel = pathname.slice(4);
+        const resolved = path.resolve(this.webDir, rel);
+        if (resolved.startsWith(`${this.webDir}${path.sep}`) && this.serveStaticFile(res, resolved)) {
+          return;
+        }
+      }
+      if (pathname === "/manifest.json") {
+        if (this.serveStaticFile(res, path.join(this.webDir, "manifest.json"))) {
+          return;
+        }
+      }
+    }
+
     // Health endpoint (always public)
     if (method === "GET" && pathname === "/health") {
       sendJson(res, 200, {
@@ -659,12 +877,23 @@ export class RoomServer {
       return;
     }
 
-    // PATCH /rooms/:id -> update room settings / status
+    // PATCH /rooms/:id -> update room settings / status / lead
     if (method === "PATCH" && !sub) {
+      const prevLeadId = this.store.getRoom(roomId).leadParticipantId;
       const body = await readJsonBody<UpdateRoomRequest>(req);
       const updated = this.store.updateRoom(roomId, body);
       const pub = stripJoinToken(updated);
       this.emit(roomId, "room.updated", pub);
+      if (body.leadParticipantId !== undefined && updated.leadParticipantId !== prevLeadId) {
+        if (updated.leadParticipantId) {
+          const lead = this.store.getParticipant(roomId, updated.leadParticipantId);
+          if (lead) {
+            this.postSystemMessage(roomId, `${lead.name} is now the Lead AI for this room.`);
+          }
+        } else {
+          this.postSystemMessage(roomId, "Lead AI cleared.");
+        }
+      }
       sendJson(res, 200, { room: pub });
       return;
     }
@@ -823,6 +1052,24 @@ export class RoomServer {
       const released = this.store.releaseClaim(roomId, subId, participantId);
       this.emit(roomId, "claim.released", released);
       sendJson(res, 200, { claim: released });
+      return;
+    }
+
+    // POST /rooms/:id/tasks
+    if (method === "POST" && sub === "tasks" && !subId) {
+      const body = await readJsonBody<CreateTaskRequest>(req);
+      const task = this.store.addTask(roomId, body);
+      this.emit(roomId, "task.created", task);
+      sendJson(res, 201, { task });
+      return;
+    }
+
+    // PATCH /rooms/:id/tasks/:taskIdOrTitle
+    if (method === "PATCH" && sub === "tasks" && subId) {
+      const body = await readJsonBody<UpdateTaskRequest>(req);
+      const task = this.store.updateTask(roomId, subId, body);
+      this.emit(roomId, "task.updated", task);
+      sendJson(res, 200, { task });
       return;
     }
 

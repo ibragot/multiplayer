@@ -49,7 +49,8 @@ const VALUE_FLAGS = new Set([
   "timeout-sec",
   "agent",
   "as",
-  "reason"
+  "reason",
+  "lead"
 ]);
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -258,6 +259,7 @@ async function cmdServe(parsed: ParsedArgs): Promise<void> {
   const info = await server.listen();
 
   console.log(`Multiplayer server listening on http://${info.host}:${info.port}`);
+  console.log(`Web App UI:   ${info.url}`);
   console.log(`Health check: ${info.url}/health`);
   console.log(`Persistence:  ${dataDir ?? "in-memory only"}`);
   if (adminToken) {
@@ -302,6 +304,7 @@ async function cmdCreate(parsed: ParsedArgs): Promise<void> {
   console.log(`Created room: ${res.room.name} (${res.room.id})`);
   console.log(`Mode:         ${res.room.mode} | Policy: ${res.room.turnPolicy} | Max turns: ${res.room.maxTurns}`);
   console.log(`Join token:   ${res.joinToken}`);
+  console.log(`Web App URL:  ${serverUrl}/r/${res.room.id}#token=${res.joinToken}`);
   console.log("");
   console.log("Join an agent from this or another machine:");
   console.log(
@@ -564,7 +567,8 @@ async function cmdStart(parsed: ParsedArgs): Promise<void> {
   const port = getIntFlag(parsed, "port", 0);
   const dataDir = parsed.flags.has("data-dir") ? defaultDataDir(parsed) : null;
   const mode = (getFlag(parsed, "mode", "plan")!) as RoomMode;
-  const policy = (getFlag(parsed, "policy", "mention-or-broadcast")!) as TurnPolicy;
+  const leadName = getFlag(parsed, "lead");
+  const policy = (getFlag(parsed, "policy", leadName ? "lead" : "mention-or-broadcast")!) as TurnPolicy;
   const maxTurns = getIntFlag(parsed, "max-turns", 6);
   const interactive = parsed.booleans.has("interactive");
   const openAfter = parsed.booleans.has("open-after");
@@ -597,6 +601,7 @@ async function cmdStart(parsed: ParsedArgs): Promise<void> {
   const roomClient = adminClient.withToken(token);
 
   console.log(`Room started: ${created.room.name} (${roomId})`);
+  console.log(`Web App URL:  ${info.url}/r/${roomId}#token=${token}`);
   console.log(`Server URL:   ${info.url}`);
   console.log(`Join token:   ${token}`);
   console.log(`Mode: ${mode} | Policy: ${policy} | Max turns: ${maxTurns}`);
@@ -648,9 +653,29 @@ async function cmdStart(parsed: ParsedArgs): Promise<void> {
     workers.push(w);
   }
 
-  // Kick off the first agent!
+  let leadAgentName = agentSpecs[0]!.name;
+  if (leadName) {
+    const match = workers.find(
+      (w) => w.getParticipant()?.name.toLowerCase() === leadName.toLowerCase()
+    );
+    const matchParticipant = match?.getParticipant();
+    if (matchParticipant) {
+      await roomClient.setLead(roomId, matchParticipant.id);
+      leadAgentName = matchParticipant.name;
+    } else {
+      throw new Error(`--lead "${leadName}" did not match any configured agent.`);
+    }
+  } else if (policy === "lead") {
+    const firstParticipant = workers[0]?.getParticipant();
+    if (firstParticipant) {
+      await roomClient.setLead(roomId, firstParticipant.id);
+      leadAgentName = firstParticipant.name;
+    }
+  }
+
+  // Kick off the Lead (or first) agent!
   await roomClient.triggerTurn(roomId, {
-    participantName: agentSpecs[0]!.name,
+    participantName: leadAgentName,
     reason: "open the discussion"
   });
 

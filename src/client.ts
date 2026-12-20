@@ -3,6 +3,7 @@ import {
   CreateClaimRequest,
   CreateRoomRequest,
   CreateRoomResponse,
+  CreateTaskRequest,
   HeartbeatRequest,
   JoinRoomRequest,
   JoinRoomResponse,
@@ -12,9 +13,11 @@ import {
   PublicRoom,
   RoomEvent,
   RoomSnapshot,
+  TaskItem,
   TriggerTurnRequest,
   TurnAssignment,
-  UpdateRoomRequest
+  UpdateRoomRequest,
+  UpdateTaskRequest
 } from "./protocol.js";
 
 export class ClientError extends Error {
@@ -211,6 +214,28 @@ export class RoomClient {
       `/rooms/${encodeURIComponent(roomId)}/claims/${encodeURIComponent(claimIdOrTarget)}${qs}`
     );
     return res.claim;
+  }
+
+  async createTask(roomId: string, input: CreateTaskRequest): Promise<TaskItem> {
+    const res = await this.request<{ task: TaskItem }>(
+      "POST",
+      `/rooms/${encodeURIComponent(roomId)}/tasks`,
+      input
+    );
+    return res.task;
+  }
+
+  async updateTask(roomId: string, taskIdOrTitle: string, patch: UpdateTaskRequest): Promise<TaskItem> {
+    const res = await this.request<{ task: TaskItem }>(
+      "PATCH",
+      `/rooms/${encodeURIComponent(roomId)}/tasks/${encodeURIComponent(taskIdOrTitle)}`,
+      patch
+    );
+    return res.task;
+  }
+
+  async setLead(roomId: string, leadParticipantId: string | null): Promise<PublicRoom> {
+    return this.updateRoom(roomId, { leadParticipantId });
   }
 
   subscribe(

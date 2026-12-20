@@ -5,6 +5,7 @@ import {
   Claim,
   CreateClaimRequest,
   CreateRoomRequest,
+  CreateTaskRequest,
   JoinRoomRequest,
   Message,
   MessageKind,
@@ -15,9 +16,12 @@ import {
   Room,
   RoomMode,
   RoomSnapshot,
+  TaskItem,
+  TaskStatus,
   TurnAssignment,
   TurnPolicy,
   UpdateRoomRequest,
+  UpdateTaskRequest,
   defaultRules,
   parseMentions,
   stripJoinToken
@@ -27,6 +31,7 @@ interface PersistedRoomState {
   room: Room;
   participants: Participant[];
   claims: Claim[];
+  tasks: TaskItem[];
   activeTurn: TurnAssignment | null;
 }
 
@@ -106,9 +111,13 @@ export class RoomStore {
         }
         const maxSeq = messages.reduce((acc, m) => Math.max(acc, m.seq), 0);
         this.rooms.set(parsed.room.id, {
-          room: parsed.room,
+          room: {
+            ...parsed.room,
+            leadParticipantId: parsed.room.leadParticipantId ?? null
+          },
           participants: parsed.participants ?? [],
           claims: parsed.claims ?? [],
+          tasks: parsed.tasks ?? [],
           activeTurn: parsed.activeTurn ?? null,
           messages,
           nextSeq: maxSeq + 1
@@ -129,6 +138,7 @@ export class RoomStore {
       room: record.room,
       participants: record.participants,
       claims: record.claims,
+      tasks: record.tasks,
       activeTurn: record.activeTurn
     };
     fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
@@ -171,7 +181,8 @@ export class RoomStore {
     if (
       turnPolicy !== "mention-or-broadcast" &&
       turnPolicy !== "round-robin" &&
-      turnPolicy !== "free"
+      turnPolicy !== "free" &&
+      turnPolicy !== "lead"
     ) {
       throw new StoreError(400, `Invalid turnPolicy: ${String(turnPolicy)}`);
     }
@@ -186,9 +197,10 @@ export class RoomStore {
       id,
       name: (input.name ?? "").trim() || `Room ${id}`,
       task,
-      rules: (input.rules ?? "").trim() || defaultRules(mode),
+      rules: (input.rules ?? "").trim() || defaultRules(mode, turnPolicy),
       mode,
       turnPolicy,
+      leadParticipantId: input.leadParticipantId ?? null,
       maxTurns,
       turnCount: 0,
       status: "open",
@@ -201,6 +213,7 @@ export class RoomStore {
       room,
       participants: [],
       claims: [],
+      tasks: [],
       activeTurn: null,
       messages: [],
       nextSeq: 1
@@ -257,11 +270,26 @@ export class RoomStore {
       if (
         patch.turnPolicy !== "mention-or-broadcast" &&
         patch.turnPolicy !== "round-robin" &&
-        patch.turnPolicy !== "free"
+        patch.turnPolicy !== "free" &&
+        patch.turnPolicy !== "lead"
       ) {
         throw new StoreError(400, `Invalid turnPolicy: ${String(patch.turnPolicy)}`);
       }
       room.turnPolicy = patch.turnPolicy;
+    }
+    if (patch.leadParticipantId !== undefined) {
+      if (patch.leadParticipantId === null || patch.leadParticipantId === "") {
+        room.leadParticipantId = null;
+      } else {
+        const target = record.participants.find((p) => p.id === patch.leadParticipantId);
+        if (!target) {
+          throw new StoreError(404, `Lead participant not found: ${patch.leadParticipantId}`);
+        }
+        if (target.kind !== "agent") {
+          throw new StoreError(400, "Lead participant must be an AI agent.");
+        }
+        room.leadParticipantId = target.id;
+      }
     }
     if (patch.maxTurns !== undefined) {
       if (!Number.isInteger(patch.maxTurns) || patch.maxTurns < 0) {
@@ -530,6 +558,101 @@ export class RoomStore {
     return claim;
   }
 
+  addTask(roomId: string, input: CreateTaskRequest): TaskItem {
+    const record = this.requireRecord(roomId);
+    const assigner = record.participants.find((p) => p.id === input.assignedById);
+    if (!assigner) {
+      throw new StoreError(404, `Participant not found: ${input.assignedById}`);
+    }
+    const title = input.title.trim();
+    if (!title) {
+      throw new StoreError(400, "Task title is required.");
+    }
+
+    let assignee: Participant | undefined;
+    if (input.assigneeId) {
+      assignee = record.participants.find((p) => p.id === input.assigneeId);
+    } else if (input.assigneeName) {
+      const needle = input.assigneeName.trim().toLowerCase();
+      assignee = record.participants.find(
+        (p) =>
+          p.name.toLowerCase() === needle ||
+          p.name.toLowerCase().replace(/\s+/g, "-") === needle
+      );
+    }
+
+    const now = nowIso();
+    const task: TaskItem = {
+      id: generateId("tsk", 5),
+      roomId,
+      title,
+      assigneeId: assignee?.id,
+      assigneeName: (assignee?.name ?? input.assigneeName?.trim()) || undefined,
+      assignedById: assigner.id,
+      assignedByName: assigner.name,
+      status: "todo",
+      createdAt: now,
+      updatedAt: now
+    };
+
+    record.tasks.push(task);
+    record.room.updatedAt = now;
+    this.persistState(record);
+    return task;
+  }
+
+  updateTask(roomId: string, taskIdOrTitle: string, patch: UpdateTaskRequest): TaskItem {
+    const record = this.requireRecord(roomId);
+    const key = taskIdOrTitle.trim().toLowerCase();
+    const task =
+      record.tasks.find((t) => t.id === taskIdOrTitle) ??
+      record.tasks.find((t) => t.title.toLowerCase() === key) ??
+      record.tasks.find((t) => t.title.toLowerCase().includes(key));
+
+    if (!task) {
+      throw new StoreError(404, `Task not found: ${taskIdOrTitle}`);
+    }
+
+    if (patch.status !== undefined) {
+      const valid: TaskStatus[] = ["todo", "in_progress", "done"];
+      if (!valid.includes(patch.status)) {
+        throw new StoreError(400, `Invalid task status: ${String(patch.status)}`);
+      }
+      task.status = patch.status;
+    }
+    if (patch.title !== undefined) {
+      const trimmed = patch.title.trim();
+      if (!trimmed) throw new StoreError(400, "Task title cannot be empty.");
+      task.title = trimmed;
+    }
+    if (patch.assigneeId !== undefined) {
+      if (patch.assigneeId === null || patch.assigneeId === "") {
+        task.assigneeId = undefined;
+        task.assigneeName = undefined;
+      } else {
+        const p = record.participants.find((x) => x.id === patch.assigneeId);
+        if (!p) throw new StoreError(404, `Assignee not found: ${patch.assigneeId}`);
+        task.assigneeId = p.id;
+        task.assigneeName = p.name;
+      }
+    } else if (patch.assigneeName !== undefined) {
+      if (patch.assigneeName === null || patch.assigneeName === "") {
+        task.assigneeId = undefined;
+        task.assigneeName = undefined;
+      } else {
+        const needle = patch.assigneeName.trim().toLowerCase();
+        const p = record.participants.find((x) => x.name.toLowerCase() === needle);
+        task.assigneeId = p?.id;
+        task.assigneeName = p?.name ?? patch.assigneeName.trim();
+      }
+    }
+
+    task.updatedAt = nowIso();
+    record.room.updatedAt = task.updatedAt;
+    this.persistState(record);
+    return task;
+  }
+
   getActiveTurn(roomId: string): TurnAssignment | null {
     return this.requireRecord(roomId).activeTurn;
   }
@@ -547,6 +670,7 @@ export class RoomStore {
       room: stripJoinToken(record.room),
       participants: [...record.participants],
       claims: [...record.claims],
+      tasks: [...record.tasks],
       messages: this.getMessages(roomId, opts),
       activeTurn: record.activeTurn
     };

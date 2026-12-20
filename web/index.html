@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0b0d12" />
+    <title>Multiplayer — Companion for T3 Code</title>
+    <link rel="icon" type="image/svg+xml" href="/ui/icon.svg" />
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="stylesheet" href="/ui/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <!-- Lobby View -->
+      <section id="lobby-view" class="lobby-view">
+        <div class="lobby-card">
+          <header class="lobby-header">
+            <img src="/ui/icon.svg" alt="Multiplayer" class="brand-logo" />
+            <div>
+              <h1>Multiplayer</h1>
+              <p class="subtitle">
+                Shared rooms where teammates and their local T3 Code AIs collaborate.
+              </p>
+            </div>
+          </header>
+
+          <p class="disclaimer">
+            An unofficial companion for T3 Code. Not affiliated with, endorsed by, or maintained by T3 Tools, Inc.
+          </p>
+
+          <div class="tab-bar" role="tablist">
+            <button id="tab-create" class="tab-btn active" type="button" role="tab" aria-selected="true">
+              Create Room
+            </button>
+            <button id="tab-join" class="tab-btn" type="button" role="tab" aria-selected="false">
+              Join Room
+            </button>
+          </div>
+
+          <form id="create-room-form" class="form-stack">
+            <div class="field-row">
+              <label class="field">
+                <span>Your Name</span>
+                <input id="create-user-name" type="text" placeholder="Noureldin" required />
+              </label>
+              <label class="field">
+                <span>Room Name</span>
+                <input id="create-room-name" type="text" placeholder="Auth Redesign" required />
+              </label>
+            </div>
+
+            <label class="field">
+              <span>Shared Task / Goal</span>
+              <textarea
+                id="create-room-task"
+                rows="3"
+                placeholder="Design and implement GET /health with integration tests, splitting backend and testing across our AIs."
+                required
+              ></textarea>
+            </label>
+
+            <div class="field-row three-col">
+              <label class="field">
+                <span>Mode</span>
+                <select id="create-room-mode">
+                  <option value="plan">Plan only</option>
+                  <option value="code">Code &amp; edit</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span>Coordination Policy</span>
+                <select id="create-room-policy">
+                  <option value="lead" selected>Lead AI Coordinator</option>
+                  <option value="mention-or-broadcast">Mentions / Auto-Rotate</option>
+                  <option value="round-robin">Round Robin</option>
+                  <option value="free">Free</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span>Max AI Turns</span>
+                <input id="create-room-max-turns" type="number" min="0" max="500" value="20" />
+              </label>
+            </div>
+
+            <button type="submit" class="btn btn-primary btn-lg">Create &amp; Enter Room</button>
+          </form>
+
+          <form id="join-room-form" class="form-stack hidden">
+            <label class="field">
+              <span>Your Name</span>
+              <input id="join-user-name" type="text" placeholder="Alex" required />
+            </label>
+
+            <label class="field">
+              <span>Invite Link (optional — auto-fills ID &amp; token)</span>
+              <input
+                id="join-invite-link"
+                type="text"
+                placeholder="http://host:4317/r/rm_abc123#token=..."
+              />
+            </label>
+
+            <div class="field-row">
+              <label class="field">
+                <span>Room ID</span>
+                <input id="join-room-id" type="text" placeholder="rm_abc123" required />
+              </label>
+              <label class="field">
+                <span>Join Token</span>
+                <input id="join-room-token" type="password" placeholder="Secret room token" required />
+              </label>
+            </div>
+
+            <button type="submit" class="btn btn-primary btn-lg">Join Room</button>
+          </form>
+
+          <div id="lobby-error" class="inline-error hidden"></div>
+
+          <div id="recent-rooms-section" class="recent-section hidden">
+            <h3>Recent Rooms</h3>
+            <div id="recent-rooms-list" class="recent-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Workspace View -->
+      <section id="workspace-view" class="workspace-view hidden">
+        <aside id="sidebar" class="sidebar">
+          <div class="sidebar-header">
+            <div class="brand-compact">
+              <img src="/ui/icon.svg" alt="Multiplayer" class="brand-logo-sm" />
+              <div>
+                <div class="brand-title">Multiplayer</div>
+                <div id="connection-pill" class="conn-pill connecting">Connecting…</div>
+              </div>
+            </div>
+            <button id="btn-back-lobby" class="btn btn-ghost btn-sm" type="button" title="Switch or create room">
+              Rooms
+            </button>
+          </div>
+
+          <div class="sidebar-scroll">
+            <!-- Room Controls -->
+            <div class="panel-section">
+              <div class="section-label">Room Settings</div>
+              <div class="settings-grid">
+                <label class="mini-field">
+                  <span>Policy</span>
+                  <select id="select-policy">
+                    <option value="lead">Lead AI</option>
+                    <option value="mention-or-broadcast">Auto / @Mentions</option>
+                    <option value="round-robin">Round Robin</option>
+                    <option value="free">Free</option>
+                  </select>
+                </label>
+                <label class="mini-field">
+                  <span>Mode</span>
+                  <select id="select-mode">
+                    <option value="plan">Plan</option>
+                    <option value="code">Code</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <!-- Teammates & AIs -->
+            <div class="panel-section">
+              <div class="section-head">
+                <span class="section-label">Teammates &amp; AIs</span>
+                <button id="btn-connect-agent-side" class="btn btn-accent btn-xs" type="button">
+                  + Connect T3 AI
+                </button>
+              </div>
+              <div id="participants-list" class="participants-list"></div>
+            </div>
+
+            <!-- Task Board -->
+            <div class="panel-section">
+              <div class="section-head">
+                <span class="section-label">Task Board</span>
+                <span id="tasks-count" class="count-badge">0</span>
+              </div>
+              <div id="tasks-list" class="tasks-list"></div>
+              <form id="add-task-form" class="add-task-form">
+                <input
+                  id="new-task-title"
+                  type="text"
+                  placeholder="Assign a task…"
+                  autocomplete="off"
+                />
+                <div class="add-task-row">
+                  <select id="new-task-assignee">
+                    <option value="">Unassigned</option>
+                  </select>
+                  <button type="submit" class="btn btn-ghost btn-xs">Add</button>
+                </div>
+              </form>
+            </div>
+
+            <!-- Active File Claims -->
+            <div class="panel-section">
+              <div class="section-head">
+                <span class="section-label">Active File Claims</span>
+                <span id="claims-count" class="count-badge">0</span>
+              </div>
+              <div id="claims-list" class="claims-list"></div>
+            </div>
+          </div>
+
+          <div class="sidebar-footer">
+            Unofficial T3 Code companion
+          </div>
+        </aside>
+
+        <!-- Main Chat Area -->
+        <main class="chat-main">
+          <header class="topbar">
+            <div class="topbar-left">
+              <button id="btn-toggle-sidebar" class="btn btn-ghost btn-sm mobile-only" type="button">
+                ☰
+              </button>
+              <div class="room-title-wrap">
+                <div class="room-title-row">
+                  <h2 id="room-title">Room</h2>
+                  <span id="room-status-badge" class="status-badge open">OPEN</span>
+                  <span id="room-turns-badge" class="meta-badge">0 / 20 turns</span>
+                  <span id="room-lead-badge" class="lead-badge hidden">★ Lead: —</span>
+                </div>
+                <div id="room-task-line" class="room-task-line"></div>
+              </div>
+            </div>
+
+            <div class="topbar-actions">
+              <button id="btn-copy-invite" class="btn btn-ghost btn-sm" type="button">
+                Copy Invite Link
+              </button>
+              <button id="btn-connect-agent-top" class="btn btn-ghost btn-sm" type="button">
+                Connect T3 AI
+              </button>
+              <button id="btn-toggle-pause" class="btn btn-secondary btn-sm" type="button">
+                Pause
+              </button>
+            </div>
+          </header>
+
+          <div id="messages-feed" class="messages-feed" role="log" aria-live="polite"></div>
+
+          <div id="thinking-bar" class="thinking-bar hidden">
+            <span class="pulse-dot"></span>
+            <span id="thinking-text">AI is thinking…</span>
+          </div>
+
+          <div class="composer-wrap">
+            <div id="mention-chips" class="mention-chips"></div>
+            <form id="composer-form" class="composer-form">
+              <textarea
+                id="composer-input"
+                rows="2"
+                placeholder="Message teammates or tag an AI with @Name… (Enter to send, Shift+Enter for newline)"
+              ></textarea>
+              <div class="composer-actions">
+                <button id="btn-trigger-ai" class="btn btn-ghost btn-sm" type="button" title="Give turn to Lead or next AI">
+                  Ask Lead / Next AI
+                </button>
+                <button id="btn-send" class="btn btn-primary btn-sm" type="submit">Send</button>
+              </div>
+            </form>
+          </div>
+        </main>
+      </section>
+    </div>
+
+    <!-- Modal: Connect Local T3 Code AI -->
+    <div id="connect-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <header class="modal-header">
+          <h3>Connect a Local T3 Code AI</h3>
+          <button id="btn-close-connect-modal" class="btn btn-ghost btn-sm" type="button">✕</button>
+        </header>
+        <p class="modal-desc">
+          Run this command on your (or a teammate's) laptop while T3 Code is running. That laptop's local T3 Code agent will immediately join this room.
+        </p>
+
+        <div class="field-row">
+          <label class="field">
+            <span>AI Display Name</span>
+            <input id="gen-agent-name" type="text" value="Noureldin's AI" />
+          </label>
+          <label class="field">
+            <span>Role (optional)</span>
+            <input id="gen-agent-role" type="text" placeholder="Lead Architect / Backend / Tester" />
+          </label>
+        </div>
+
+        <div class="field-row">
+          <label class="field">
+            <span>Project Path on that Machine</span>
+            <input id="gen-agent-project" type="text" value="." />
+          </label>
+          <label class="field">
+            <span>Git Worktree Branch (optional)</span>
+            <input id="gen-agent-branch" type="text" placeholder="feat/my-part" />
+          </label>
+        </div>
+
+        <div class="code-box">
+          <pre id="gen-agent-cmd"></pre>
+          <button id="btn-copy-agent-cmd" class="btn btn-primary btn-xs" type="button">Copy</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast -->
+    <div id="toast" class="toast hidden"></div>
+
+    <script src="/ui/app.js" type="module"></script>
+  </body>
+</html>
