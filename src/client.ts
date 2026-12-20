@@ -1,8 +1,11 @@
 import {
+  ChatTab,
+  ChatTabMessage,
   Claim,
   CreateClaimRequest,
   CreateRoomRequest,
   CreateRoomResponse,
+  CreateTabRequest,
   CreateTaskRequest,
   HeartbeatRequest,
   JoinRoomRequest,
@@ -10,12 +13,15 @@ import {
   Message,
   Participant,
   PostMessageRequest,
+  PostTabMessageRequest,
   PublicRoom,
   RoomEvent,
   RoomSnapshot,
+  TabTurnAssignment,
   TaskItem,
   TriggerTurnRequest,
   TurnAssignment,
+  UpdateParticipantRequest,
   UpdateRoomRequest,
   UpdateTaskRequest
 } from "./protocol.js";
@@ -236,6 +242,48 @@ export class RoomClient {
 
   async setLead(roomId: string, leadParticipantId: string | null): Promise<PublicRoom> {
     return this.updateRoom(roomId, { leadParticipantId });
+  }
+
+  async updateParticipant(
+    roomId: string,
+    participantId: string,
+    patch: UpdateParticipantRequest
+  ): Promise<Participant> {
+    const res = await this.request<{ participant: Participant }>(
+      "PATCH",
+      `/rooms/${encodeURIComponent(roomId)}/participants/${encodeURIComponent(participantId)}`,
+      patch
+    );
+    return res.participant;
+  }
+
+  async createTab(roomId: string, input: CreateTabRequest): Promise<ChatTab> {
+    const res = await this.request<{ tab: ChatTab }>(
+      "POST",
+      `/rooms/${encodeURIComponent(roomId)}/tabs`,
+      input
+    );
+    return res.tab;
+  }
+
+  async deleteTab(roomId: string, tabId: string): Promise<ChatTab> {
+    const res = await this.request<{ tab: ChatTab }>(
+      "DELETE",
+      `/rooms/${encodeURIComponent(roomId)}/tabs/${encodeURIComponent(tabId)}`
+    );
+    return res.tab;
+  }
+
+  async postTabMessage(
+    roomId: string,
+    tabId: string,
+    input: PostTabMessageRequest
+  ): Promise<{ message: ChatTabMessage; tabTurn: TabTurnAssignment | null }> {
+    return this.request(
+      "POST",
+      `/rooms/${encodeURIComponent(roomId)}/tabs/${encodeURIComponent(tabId)}/messages`,
+      input
+    );
   }
 
   subscribe(

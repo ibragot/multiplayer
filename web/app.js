@@ -8,9 +8,15 @@ const state = {
   me: null,
   room: null,
   participants: new Map(),
-  claims: new Map(),
   tasks: new Map(),
+  tabs: new Map(),
+  artifact: null,
   messages: new Map(),
+  activeView: "activity", // "activity" | tabId
+  leftOpen: true,
+  rightPanel: "artifact", // "artifact" | "team" | null
+  bottomOpen: false,
+  drawerLogs: [],
   eventSource: null
 };
 
@@ -29,47 +35,32 @@ function renderMarkdown(rawText) {
   const codeBlocks = [];
   let text = String(rawText ?? "");
 
-  // Extract fenced code blocks before escaping inline markdown
   text = text.replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (_m, _lang, code) => {
     const idx = codeBlocks.length;
     codeBlocks.push(`<pre><code>${escapeHtml(code.replace(/\n$/, ""))}</code></pre>`);
-    return `\u0000CODEBLOCK_${idx}\u0000`;
+    return `\u0000CB_${idx}\u0000`;
   });
 
   text = escapeHtml(text);
-
-  // Inline code
   text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  // Bold
   text = text.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-  // Italic
   text = text.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s.,!?:;)]|$)/g, "$1<em>$2</em>");
-  // @mentions highlighted
-  const participantNames = [...state.participants.values()]
-    .map((p) => p.name)
-    .sort((a, b) => b.length - a.length);
-  for (const name of participantNames) {
-    const escaped = escapeHtml(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const re = new RegExp(`(^|[\\s(\\[{"'])@(${escaped})(?=$|[\\s.,:;!?\\)\\]}"'])`, "gi");
-    text = text.replace(re, `$1<span class="mention-pill">@$2</span>`);
-  }
 
-  // Convert paragraphs & bullet lists
   const blocks = text.split(/\n{2,}/).map((block) => {
     const trimmed = block.trim();
     if (!trimmed) return "";
-    if (/^\u0000CODEBLOCK_\d+\u0000$/.test(trimmed)) return trimmed;
+    if (/^\u0000CB_\d+\u0000$/.test(trimmed)) return trimmed;
     const lines = trimmed.split("\n");
     if (lines.every((l) => /^[-*]\s+/.test(l.trim()))) {
-      const items = lines.map((l) => `<li>${l.trim().replace(/^[-*]\s+/, "")}</li>`).join("");
-      return `<ul>${items}</ul>`;
+      return `<ul>${lines.map((l) => `<li>${l.trim().replace(/^[-*]\s+/, "")}</li>`).join("")}</ul>`;
     }
     return `<p>${trimmed.replace(/\n/g, "<br>")}</p>`;
   });
 
-  let html = blocks.filter(Boolean).join("");
-  html = html.replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (_m, idx) => codeBlocks[Number(idx)] ?? "");
-  return html;
+  return blocks
+    .filter(Boolean)
+    .join("")
+    .replace(/\u0000CB_(\d+)\u0000/g, (_m, idx) => codeBlocks[Number(idx)] ?? "");
 }
 
 let toastTimer = null;
@@ -78,7 +69,18 @@ function showToast(msg) {
   el.textContent = msg;
   el.classList.remove("hidden");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), 2400);
+}
+
+function addDrawerLog(line) {
+  const ts = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  state.drawerLogs.push(`[${ts}] ${line}`);
+  if (state.drawerLogs.length > 60) state.drawerLogs.shift();
+  const el = $("drawer-log");
+  if (el) {
+    el.innerHTML = state.drawerLogs.map((l) => `<div>${escapeHtml(l)}</div>`).join("");
+    el.scrollTop = el.scrollHeight;
+  }
 }
 
 function showLobbyError(msg) {
@@ -108,7 +110,7 @@ function saveRecentRoom(entry) {
     token: entry.token,
     updatedAt: new Date().toISOString()
   });
-  localStorage.setItem(STORAGE_RECENT, JSON.stringify(list.slice(0, 12)));
+  localStorage.setItem(STORAGE_RECENT, JSON.stringify(list.slice(0, 10)));
   renderRecentRooms();
 }
 
@@ -129,17 +131,15 @@ function renderRecentRooms() {
           <div class="recent-name">${escapeHtml(r.name)}</div>
           <div class="recent-meta">${escapeHtml(r.roomId)}</div>
         </div>
-        <span class="btn btn-ghost btn-xs">Open →</span>
+        <span class="text-btn">Open →</span>
       </div>`
     )
     .join("");
 
   container.querySelectorAll(".recent-item").forEach((node) => {
     node.addEventListener("click", () => {
-      const roomId = node.dataset.roomId;
-      const token = node.dataset.token;
-      const name = state.userName || $("create-user-name").value.trim() || $("join-user-name").value.trim() || "Human";
-      void enterRoom(roomId, token, name);
+      const name = state.userName || $("create-user-name").value.trim() || $("join-user-name").value.trim() || "Member";
+      void enterRoom(node.dataset.roomId, node.dataset.token, name);
     });
   });
 }
@@ -162,16 +162,14 @@ async function api(method, path, body, tokenOverride) {
   } catch {
     parsed = { error: text };
   }
-  if (!res.ok) {
-    throw new Error(parsed.error || `HTTP ${res.status}`);
-  }
+  if (!res.ok) throw new Error(parsed.error || `HTTP ${res.status}`);
   return parsed;
 }
 
 function parseInviteUrl(raw) {
   try {
     const u = new URL(raw.trim());
-    const match = u.pathname.match(/\/r\/([^/]+)/);
+    const match = u.pathname.match(/^\/(?:r|join)\/([^/]+)/);
     const roomId = match ? decodeURIComponent(match[1]) : null;
     const hashParams = new URLSearchParams(u.hash.replace(/^#/, ""));
     const token = hashParams.get("token") || u.searchParams.get("token");
@@ -179,6 +177,12 @@ function parseInviteUrl(raw) {
   } catch {
     return { roomId: null, token: null };
   }
+}
+
+function buildOneLiner() {
+  if (!state.roomId || !state.token) return "";
+  const url = `${window.location.origin}/join/${encodeURIComponent(state.roomId)}?token=${encodeURIComponent(state.token)}`;
+  return `curl -fsSL "${url}" | node`;
 }
 
 function formatTime(iso) {
@@ -194,205 +198,293 @@ function getEffectiveLead() {
   if (!state.room) return null;
   if (state.room.leadParticipantId) {
     const p = state.participants.get(state.room.leadParticipantId);
-    if (p && p.kind === "agent" && p.status !== "offline") return p;
+    if (p && p.kind === "agent") return p;
   }
-  if (state.room.turnPolicy === "lead") {
-    return [...state.participants.values()].find((p) => p.kind === "agent" && p.status !== "offline") || null;
-  }
-  return null;
+  return [...state.participants.values()].find((p) => p.kind === "agent" && p.status !== "offline") || null;
 }
 
-function setConnectionState(cls, label) {
-  const el = $("connection-pill");
-  el.className = `conn-pill ${cls}`;
-  el.textContent = label;
+function getMyAgent() {
+  if (!state.me) return null;
+  const meLower = state.me.name.toLowerCase();
+  const agents = [...state.participants.values()].filter((p) => p.kind === "agent" && p.status !== "offline");
+  return (
+    agents.find(
+      (a) =>
+        a.ownerName?.toLowerCase() === meLower ||
+        a.name.toLowerCase().startsWith(`${meLower}'s`) ||
+        a.name.toLowerCase().startsWith(`${meLower} `)
+    ) ||
+    agents[0] ||
+    null
+  );
+}
+
+function applyPanelLayout() {
+  $("left-sidebar").classList.toggle("collapsed", !state.leftOpen);
+  $("btn-toggle-left").classList.toggle("active", state.leftOpen);
+
+  const rightEl = $("right-sidebar");
+  rightEl.classList.toggle("collapsed", state.rightPanel === null);
+  $("right-panel-artifact").classList.toggle("hidden", state.rightPanel !== "artifact");
+  $("right-panel-team").classList.toggle("hidden", state.rightPanel !== "team");
+  $("btn-right-artifact").classList.toggle("active", state.rightPanel === "artifact");
+  $("btn-right-team").classList.toggle("active", state.rightPanel === "team");
+
+  $("bottom-drawer").classList.toggle("hidden", !state.bottomOpen);
+  $("btn-toggle-bottom").classList.toggle("active", state.bottomOpen);
+}
+
+function setActiveView(viewId) {
+  state.activeView = viewId;
+  const isActivity = viewId === "activity";
+  $("view-ai-activity").classList.toggle("hidden", !isActivity);
+  $("view-personal-tab").classList.toggle("hidden", isActivity);
+  $("top-readonly-pill").classList.toggle("hidden", !isActivity);
+
+  if (isActivity) {
+    $("top-active-view").textContent = "AI Activity";
+  } else {
+    const tab = state.tabs.get(viewId);
+    $("top-active-view").textContent = tab ? tab.title : "Chat";
+  }
+
+  renderLeftNav();
+  if (isActivity) {
+    renderActivityFeed(true);
+  } else {
+    renderPersonalTab(true);
+    $("tab-composer-input").focus();
+  }
 }
 
 function renderTopbar() {
   if (!state.room) return;
-  $("room-title").textContent = state.room.name;
-  $("room-task-line").textContent = state.room.task;
-
-  const statusBadge = $("room-status-badge");
-  statusBadge.className = `status-badge ${state.room.status}`;
-  statusBadge.textContent = state.room.status.toUpperCase();
-
-  const maxLabel = state.room.maxTurns === 0 ? "∞" : String(state.room.maxTurns);
-  $("room-turns-badge").textContent = `${state.room.turnCount} / ${maxLabel} turns`;
-
-  const lead = getEffectiveLead();
-  const leadBadge = $("room-lead-badge");
-  if (lead) {
-    leadBadge.textContent = `★ Lead: ${lead.name}`;
-    leadBadge.classList.remove("hidden");
-  } else {
-    leadBadge.classList.add("hidden");
-  }
-
-  $("select-policy").value = state.room.turnPolicy;
-  $("select-mode").value = state.room.mode;
-
-  const pauseBtn = $("btn-toggle-pause");
-  if (state.room.status === "open") {
-    pauseBtn.textContent = "Pause";
-    pauseBtn.disabled = false;
-  } else if (state.room.status === "paused") {
-    pauseBtn.textContent = "Resume";
-    pauseBtn.disabled = false;
-  } else {
-    pauseBtn.textContent = "Closed";
-    pauseBtn.disabled = true;
-  }
+  $("top-project-name").textContent = state.room.name;
+  const oneLiner = buildOneLiner();
+  $("team-oneliner").textContent = oneLiner;
+  $("drawer-oneliner").textContent = oneLiner;
 }
 
-function renderParticipants() {
-  const container = $("participants-list");
-  const list = [...state.participants.values()].sort((a, b) => {
-    if (a.status === "offline" && b.status !== "offline") return 1;
-    if (b.status === "offline" && a.status !== "offline") return -1;
-    if (a.kind !== b.kind) return a.kind === "agent" ? -1 : 1;
-    return a.joinedAt.localeCompare(b.joinedAt);
+function renderLeftNav() {
+  const activityBtn = $("nav-ai-activity");
+  activityBtn.classList.toggle("active", state.activeView === "activity");
+
+  const anyThinking = [...state.participants.values()].some(
+    (p) => p.kind === "agent" && p.status === "thinking"
+  );
+  $("activity-dot").classList.toggle("working", anyThinking);
+
+  const myTabs = [...state.tabs.values()]
+    .filter((t) => !state.me || t.ownerId === state.me.id)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+  const listEl = $("chat-tabs-list");
+  if (myTabs.length === 0) {
+    listEl.innerHTML = `<div style="padding:6px 8px;color:var(--text-dim);font-size:12px;">Click + to start a chat with your AI.</div>`;
+    return;
+  }
+
+  listEl.innerHTML = myTabs
+    .map(
+      (t) => `
+      <div class="chat-nav-item ${state.activeView === t.id ? "active" : ""}" data-tab-id="${escapeHtml(t.id)}" role="button" tabindex="0">
+        <span class="nav-item-left">
+          <span class="nav-item-title">${escapeHtml(t.title)}</span>
+        </span>
+        <button class="tab-delete-btn" data-delete-tab="${escapeHtml(t.id)}" type="button" title="Delete chat">×</button>
+      </div>`
+    )
+    .join("");
+
+  listEl.querySelectorAll("[data-tab-id]").forEach((row) => {
+    row.addEventListener("click", (e) => {
+      if (e.target.closest("[data-delete-tab]")) return;
+      setActiveView(row.dataset.tabId);
+    });
   });
 
+  listEl.querySelectorAll("[data-delete-tab]").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const tabId = btn.dataset.deleteTab;
+      try {
+        await api("DELETE", `/rooms/${encodeURIComponent(state.roomId)}/tabs/${encodeURIComponent(tabId)}`);
+        state.tabs.delete(tabId);
+        if (state.activeView === tabId) setActiveView("activity");
+        else renderLeftNav();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  });
+}
+
+function renderActivityFeed(forceScroll = false) {
+  const feed = $("activity-feed");
+  const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
+  const ordered = [...state.messages.values()].sort((a, b) => a.seq - b.seq);
   const lead = getEffectiveLead();
 
-  if (list.length === 0) {
-    container.innerHTML = `<div class="empty-note">No participants yet.</div>`;
+  if (ordered.length === 0) {
+    feed.innerHTML = `
+      <div class="empty-state">
+        <h3>AI Activity</h3>
+        <p>This feed is read-only. As your Lead AI and teammates' AIs work on the project, every step they take appears here live.</p>
+      </div>`;
   } else {
-    container.innerHTML = list
-      .map((p) => {
-        const isLead = lead && lead.id === p.id;
-        const metaParts = [p.role, p.machine && `@ ${p.machine}`, p.model].filter(Boolean);
-        const leadBtn =
-          p.kind === "agent" && p.status !== "offline"
-            ? `<button class="lead-pill-btn ${isLead ? "active" : ""}" data-action="lead" data-id="${escapeHtml(p.id)}" type="button">${
-                isLead ? "★ Lead AI" : "Make Lead"
-              }</button>`
-            : "";
-        const triggerBtn =
-          p.kind === "agent" && p.status !== "offline"
-            ? `<button class="btn btn-ghost btn-xs" data-action="trigger" data-id="${escapeHtml(p.id)}" type="button" title="Give turn to ${escapeHtml(p.name)}">▶ Turn</button>`
-            : "";
-
+    feed.innerHTML = ordered
+      .map((m) => {
+        if (m.senderKind === "system") {
+          return `<div class="msg-system ${m.kind === "consensus" ? "consensus" : ""}">${escapeHtml(m.text)}</div>`;
+        }
+        const isLead = lead && m.senderId === lead.id;
+        const cls = isLead ? "msg-card lead-bubble" : "msg-card ai-bubble";
+        const latency = m.metadata?.latencyMs ? `${(m.metadata.latencyMs / 1000).toFixed(1)}s` : "";
+        const meta = [m.senderMachine, latency, formatTime(m.createdAt)].filter(Boolean).join(" · ");
         return `
-          <div class="participant-card ${isLead ? "is-lead" : ""} ${p.status === "offline" ? "offline" : ""}">
-            <div class="participant-top">
-              <div class="participant-identity">
-                <span class="status-dot ${escapeHtml(p.status)}" title="${escapeHtml(p.status)}"></span>
-                <span class="participant-name">${escapeHtml(p.name)}</span>
+          <article class="${cls}">
+            <div class="msg-head">
+              <div class="msg-sender-wrap">
+                <span class="msg-sender">${escapeHtml(m.senderName)}</span>
+                ${isLead ? `<span class="lead-tag">★ Lead</span>` : ""}
+                ${m.metadata?.done ? `<span class="done-tag">Done</span>` : ""}
+                <span class="msg-meta">${escapeHtml(meta)}</span>
               </div>
-              <span class="kind-tag ${escapeHtml(p.kind)}">${p.kind === "agent" ? "AI" : "Human"}</span>
             </div>
-            ${metaParts.length ? `<div class="participant-meta">${escapeHtml(metaParts.join(" · "))}</div>` : ""}
-            ${leadBtn || triggerBtn ? `<div class="participant-actions">${leadBtn}${triggerBtn}</div>` : ""}
-          </div>`;
+            <div class="msg-body">${renderMarkdown(m.text)}</div>
+          </article>`;
       })
       .join("");
   }
 
-  container.querySelectorAll("[data-action='lead']").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.dataset.id;
-      try {
-        await api("PATCH", `/rooms/${encodeURIComponent(state.roomId)}`, {
-          leadParticipantId: id,
-          turnPolicy: "lead"
-        });
-        showToast("Updated Lead AI");
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
-  });
+  const thinking = [...state.participants.values()].filter(
+    (p) => p.kind === "agent" && p.status === "thinking"
+  );
+  const dot = $("activity-thinking-dot");
+  const statusText = $("activity-status-text");
+  if (thinking.length > 0) {
+    dot.classList.remove("hidden");
+    statusText.textContent = `${thinking.map((p) => p.name).join(", ")} ${thinking.length === 1 ? "is" : "are"} working…`;
+  } else {
+    dot.classList.add("hidden");
+    statusText.textContent = "Read-only live AI feed — switch to a chat tab on the left to talk to your AI.";
+  }
 
-  container.querySelectorAll("[data-action='trigger']").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.dataset.id;
-      try {
-        await api("POST", `/rooms/${encodeURIComponent(state.roomId)}/trigger`, {
-          participantId: id,
-          reason: `triggered by ${state.me?.name || "human"}`
-        });
-        showToast("Turn assigned");
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
-  });
+  if (forceScroll || nearBottom) {
+    feed.scrollTop = feed.scrollHeight;
+  }
+}
 
-  // Update task assignee dropdown & mention chips & thinking bar
-  const assigneeSelect = $("new-task-assignee");
-  const prevVal = assigneeSelect.value;
-  const onlineList = list.filter((p) => p.status !== "offline");
-  assigneeSelect.innerHTML =
-    `<option value="">Unassigned</option>` +
-    onlineList
-      .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${p.kind === "agent" ? "AI" : "Human"})</option>`)
+function renderPersonalTab(forceScroll = false) {
+  const tab = state.tabs.get(state.activeView);
+  const feed = $("tab-messages-feed");
+  if (!tab) return;
+
+  const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
+  const msgs = tab.messages || [];
+
+  if (msgs.length === 0) {
+    const myAgent = getMyAgent();
+    feed.innerHTML = `
+      <div class="empty-state">
+        <h3>${escapeHtml(tab.title)}</h3>
+        <p>${
+          myAgent
+            ? `Connected to <strong>${escapeHtml(myAgent.name)}</strong>. Ask what's happening in the project, tell it to work on what the Lead assigned, or give it any instructions.`
+            : "Connect your local T3 Code AI to start chatting here."
+        }</p>
+      </div>`;
+  } else {
+    feed.innerHTML = msgs
+      .map((m) => {
+        const isHuman = m.senderKind === "human";
+        const meta = [m.metadata?.latencyMs ? `${(m.metadata.latencyMs / 1000).toFixed(1)}s` : "", formatTime(m.createdAt)]
+          .filter(Boolean)
+          .join(" · ");
+        return `
+          <article class="msg-card ${isHuman ? "user-bubble" : "ai-bubble"}">
+            <div class="msg-head">
+              <div class="msg-sender-wrap">
+                <span class="msg-sender">${escapeHtml(m.senderName)}</span>
+                <span class="msg-meta">${escapeHtml(meta)}</span>
+              </div>
+            </div>
+            <div class="msg-body">${renderMarkdown(m.text)}</div>
+          </article>`;
+      })
       .join("");
-  if (prevVal) assigneeSelect.value = prevVal;
+  }
 
-  renderMentionChips(onlineList);
-  renderThinkingBar(onlineList);
+  // Update Auto-run toggle + quick "Work on Lead's assignment" button
+  const myAgent = getMyAgent();
+  const toggleBtn = $("btn-auto-accept");
+  if (myAgent) {
+    const isOn = myAgent.autoAcceptLead !== false;
+    toggleBtn.classList.toggle("on", isOn);
+    $("auto-accept-label").textContent = `Auto-run Lead tasks: ${isOn ? "ON" : "OFF"}`;
+    toggleBtn.classList.remove("hidden");
+
+    const pendingAssigned = [...state.tasks.values()].filter(
+      (t) =>
+        t.status !== "done" &&
+        (t.assigneeId === myAgent.id ||
+          t.assigneeName?.toLowerCase() === myAgent.name.toLowerCase())
+    );
+    $("btn-work-assigned").classList.toggle("hidden", pendingAssigned.length === 0);
+  } else {
+    toggleBtn.classList.add("hidden");
+    $("btn-work-assigned").classList.add("hidden");
+  }
+
+  if (forceScroll || nearBottom) {
+    feed.scrollTop = feed.scrollHeight;
+  }
 }
 
-function renderMentionChips(onlineList) {
-  const wrap = $("mention-chips");
-  const others = onlineList.filter((p) => !state.me || p.id !== state.me.id);
-  if (others.length === 0) {
-    wrap.innerHTML = "";
-    return;
-  }
-  wrap.innerHTML = others
-    .map(
-      (p) =>
-        `<button type="button" class="chip-btn" data-mention="${escapeHtml(p.name)}">@${escapeHtml(p.name)}</button>`
-    )
-    .join("");
-  wrap.querySelectorAll(".chip-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const input = $("composer-input");
-      const prefix = input.value && !input.value.endsWith(" ") ? " " : "";
-      input.value += `${prefix}@${btn.dataset.mention} `;
-      input.focus();
-    });
-  });
-}
+function renderArtifact() {
+  const art = state.artifact;
+  if (!art) return;
 
-function renderThinkingBar(onlineList) {
-  const thinking = onlineList.filter((p) => p.status === "thinking");
-  const bar = $("thinking-bar");
-  if (thinking.length === 0) {
-    bar.classList.add("hidden");
-    return;
-  }
-  const names = thinking.map((p) => `${p.name}${p.machine ? ` (${p.machine})` : ""}`).join(", ");
-  $("thinking-text").textContent = `${names} ${thinking.length === 1 ? "is" : "are"} working in T3 Code…`;
-  bar.classList.remove("hidden");
-}
+  $("artifact-goal-text").textContent = art.projectGoal || state.room?.task || "";
+  const container = $("artifact-entries");
 
-function renderTasks() {
-  const list = [...state.tasks.values()];
-  $("tasks-count").textContent = String(list.length);
-  const container = $("tasks-list");
-  if (list.length === 0) {
-    container.innerHTML = `<div class="empty-note">No tasks assigned yet.</div>`;
+  if (!art.entries || art.entries.length === 0) {
+    container.innerHTML = `<div style="color:var(--text-dim);font-size:12px;">Teammates and Lead assignments will appear here automatically.</div>`;
     return;
   }
-  container.innerHTML = list
-    .map((t) => {
-      const symbol = t.status === "done" ? "✓" : t.status === "in_progress" ? "…" : "";
+
+  container.innerHTML = art.entries
+    .map((entry) => {
+      const itemsHtml =
+        entry.items.length === 0
+          ? `<div class="artifact-person-sub">No tasks assigned yet</div>`
+          : entry.items
+              .map((item) => {
+                const sym = item.status === "done" ? "✓" : item.status === "in_progress" ? "…" : "";
+                return `
+                  <div class="artifact-item">
+                    <button class="artifact-check ${escapeHtml(item.status)}" data-task-id="${escapeHtml(item.id)}" data-status="${escapeHtml(item.status)}" type="button">${sym}</button>
+                    <span class="artifact-item-title ${item.status === "done" ? "done" : ""}">${escapeHtml(item.title)}</span>
+                  </div>`;
+              })
+              .join("");
+
       return `
-        <div class="task-item">
-          <button class="task-check ${escapeHtml(t.status)}" data-task-id="${escapeHtml(t.id)}" data-status="${escapeHtml(t.status)}" type="button" title="Toggle status">${symbol}</button>
-          <div class="task-body">
-            <div class="task-title ${t.status === "done" ? "done" : ""}">${escapeHtml(t.title)}</div>
-            ${t.assigneeName ? `<div class="task-assignee">→ ${escapeHtml(t.assigneeName)}</div>` : ""}
+        <div class="artifact-person-card ${entry.isLead ? "is-lead" : ""}">
+          <div class="artifact-person-head">
+            <div class="artifact-person-name">
+              <span class="status-dot ${escapeHtml(entry.status)}"></span>
+              <span>${escapeHtml(entry.personName)}</span>
+              ${entry.isLead ? `<span class="lead-tag">★ Lead</span>` : ""}
+            </div>
+            ${entry.role ? `<span class="artifact-person-sub">${escapeHtml(entry.role)}</span>` : ""}
           </div>
+          <div class="artifact-items">${itemsHtml}</div>
         </div>`;
     })
     .join("");
 
-  container.querySelectorAll(".task-check").forEach((btn) => {
+  container.querySelectorAll(".artifact-check").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const id = btn.dataset.taskId;
       const cur = btn.dataset.status;
@@ -408,34 +500,72 @@ function renderTasks() {
   });
 }
 
-function renderClaims() {
-  const list = [...state.claims.values()];
-  $("claims-count").textContent = String(list.length);
-  const container = $("claims-list");
+function artifactToMarkdown() {
+  const art = state.artifact;
+  if (!art) return "";
+  const lines = [`# ${art.title}`, "", `**Project Goal:** ${art.projectGoal}`, ""];
+  for (const e of art.entries) {
+    lines.push(`## ${e.personName}${e.isLead ? " (Lead)" : ""}${e.role ? ` — ${e.role}` : ""}`);
+    if (e.items.length === 0) {
+      lines.push("- _(No tasks assigned yet)_");
+    } else {
+      for (const item of e.items) {
+        const box = item.status === "done" ? "[x]" : item.status === "in_progress" ? "[-]" : "[ ]";
+        lines.push(`- ${box} ${item.title}`);
+      }
+    }
+    lines.push("");
+  }
+  return lines.join("\n").trim();
+}
+
+function renderTeamPanel() {
+  const container = $("team-list");
+  const lead = getEffectiveLead();
+  const list = [...state.participants.values()].sort((a, b) => {
+    if (a.status === "offline" && b.status !== "offline") return 1;
+    if (b.status === "offline" && a.status !== "offline") return -1;
+    if (a.kind !== b.kind) return a.kind === "agent" ? -1 : 1;
+    return a.joinedAt.localeCompare(b.joinedAt);
+  });
+
   if (list.length === 0) {
-    container.innerHTML = `<div class="empty-note">No files claimed.</div>`;
+    container.innerHTML = `<div style="color:var(--text-dim);font-size:12px;">No one connected yet.</div>`;
     return;
   }
+
   container.innerHTML = list
-    .map(
-      (c) => `
-      <div class="claim-item">
-        <div style="min-width:0">
-          <div class="claim-target">${escapeHtml(c.target)}</div>
-          <div class="claim-owner">${escapeHtml(c.ownerName)}</div>
-        </div>
-        <button class="btn btn-ghost btn-xs" data-release="${escapeHtml(c.id)}" type="button" title="Release claim">✕</button>
-      </div>`
-    )
+    .map((p) => {
+      const isLead = lead && lead.id === p.id;
+      const meta = [p.kind === "agent" ? "T3 AI" : "Human", p.role, p.machine].filter(Boolean).join(" · ");
+      const leadBtn =
+        p.kind === "agent" && p.status !== "offline"
+          ? `<button class="lead-btn ${isLead ? "active" : ""}" data-make-lead="${escapeHtml(p.id)}" type="button">${
+              isLead ? "★ Lead" : "Make Lead"
+            }</button>`
+          : "";
+      return `
+        <div class="team-card ${p.status === "offline" ? "offline" : ""}">
+          <div class="team-card-info">
+            <div class="team-card-name">
+              <span class="status-dot ${escapeHtml(p.status)}"></span>
+              <span>${escapeHtml(p.name)}</span>
+            </div>
+            <div class="team-card-meta">${escapeHtml(meta)}</div>
+          </div>
+          ${leadBtn}
+        </div>`;
+    })
     .join("");
 
-  container.querySelectorAll("[data-release]").forEach((btn) => {
+  container.querySelectorAll("[data-make-lead]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       try {
-        await api(
-          "DELETE",
-          `/rooms/${encodeURIComponent(state.roomId)}/claims/${encodeURIComponent(btn.dataset.release)}`
-        );
+        await api("PATCH", `/rooms/${encodeURIComponent(state.roomId)}`, {
+          leadParticipantId: btn.dataset.makeLead,
+          turnPolicy: "lead"
+        });
+        showToast("Updated Lead AI");
       } catch (err) {
         showToast(err.message);
       }
@@ -443,96 +573,10 @@ function renderClaims() {
   });
 }
 
-function renderMessages(forceScroll = false) {
-  const feed = $("messages-feed");
-  const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 90;
-  const ordered = [...state.messages.values()].sort((a, b) => a.seq - b.seq);
-  const lead = getEffectiveLead();
-
-  if (ordered.length === 0) {
-    feed.innerHTML = `
-      <div class="empty-chat">
-        <h3>Room is ready</h3>
-        <p>Connect one or more local T3 Code AIs using <strong>Connect T3 AI</strong>, share the invite link with teammates, and send a message to kick off collaboration.</p>
-      </div>`;
-    return;
-  }
-
-  feed.innerHTML = ordered
-    .map((m) => {
-      if (m.senderKind === "system") {
-        return `<div class="msg-system ${m.kind === "consensus" ? "consensus" : ""}">${escapeHtml(m.text)}</div>`;
-      }
-      const isSelf = state.me && m.senderId === state.me.id;
-      const isLeadMsg = lead && m.senderId === lead.id;
-      const cardClasses = [
-        "msg-card",
-        isSelf ? "self" : "",
-        m.senderKind === "agent" ? "agent" : "",
-        isLeadMsg ? "lead-agent" : ""
-      ]
-        .filter(Boolean)
-        .join(" ");
-
-      const roleTag = isLeadMsg
-        ? `<span class="lead-badge">★ Lead AI</span>`
-        : `<span class="kind-tag ${escapeHtml(m.senderKind)}">${m.senderKind === "agent" ? "AI" : "Human"}</span>`;
-
-      const latency =
-        m.metadata?.latencyMs !== undefined ? `${(m.metadata.latencyMs / 1000).toFixed(1)}s` : "";
-      const subParts = [m.senderMachine, latency, formatTime(m.createdAt)].filter(Boolean);
-      const donePill = m.metadata?.done ? `<span class="msg-done-pill">DONE</span>` : "";
-      const threadPill = m.metadata?.threadId
-        ? `<button type="button" class="msg-thread-pill" data-copy-thread="${escapeHtml(m.metadata.threadId)}" title="Copy T3 thread ID">T3: ${escapeHtml(m.metadata.threadId.slice(0, 12))}…</button>`
-        : "";
-
-      return `
-        <article class="${cardClasses}">
-          <div class="msg-header">
-            <div class="msg-sender-group">
-              <span class="msg-sender">${escapeHtml(m.senderName)}</span>
-              ${roleTag}
-              ${donePill}
-              <span class="msg-sub">${escapeHtml(subParts.join(" · "))}</span>
-            </div>
-            ${threadPill}
-          </div>
-          <div class="msg-content">${renderMarkdown(m.text)}</div>
-        </article>`;
-    })
-    .join("");
-
-  feed.querySelectorAll("[data-copy-thread]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      await navigator.clipboard.writeText(btn.dataset.copyThread);
-      showToast("Copied T3 thread ID");
-    });
-  });
-
-  if (forceScroll || nearBottom) {
-    feed.scrollTop = feed.scrollHeight;
-  }
-}
-
-function buildOneLinerCommand(overrides = {}) {
-  if (!state.roomId || !state.token) return "";
-  const params = new URLSearchParams({ token: state.token });
-  if (overrides.name) params.set("name", overrides.name);
-  if (overrides.role) params.set("role", overrides.role);
-  if (overrides.project) params.set("project", overrides.project);
-  if (overrides.branch) params.set("branch", overrides.branch);
-  const url = `${window.location.origin}/join/${encodeURIComponent(state.roomId)}?${params.toString()}`;
-  return `curl -fsSL "${url}" | node`;
-}
-
-function updateJoinAgentCommand() {
-  if (!state.roomId || !state.token) return;
-  $("gen-agent-cmd").textContent = buildOneLinerCommand({
-    name: $("gen-agent-name").value.trim(),
-    role: $("gen-agent-role").value.trim(),
-    project: $("gen-agent-project").value.trim(),
-    branch: $("gen-agent-branch").value.trim()
-  });
+function setConnectionState(cls, label) {
+  const el = $("connection-pill");
+  el.className = `conn-pill ${cls}`;
+  el.textContent = label;
 }
 
 function disconnectStream() {
@@ -544,21 +588,25 @@ function disconnectStream() {
 
 function connectStream() {
   disconnectStream();
-  setConnectionState("connecting", "Connecting…");
+  setConnectionState("connecting", "Connecting");
   const url = `/rooms/${encodeURIComponent(state.roomId)}/events?token=${encodeURIComponent(state.token)}`;
   const es = new EventSource(url);
   state.eventSource = es;
 
-  es.onopen = () => setConnectionState("live", "Live");
-  es.onerror = () => setConnectionState("error", "Reconnecting…");
+  es.onopen = () => {
+    setConnectionState("live", "Live");
+    addDrawerLog("Connected to live room stream.");
+  };
+  es.onerror = () => {
+    setConnectionState("error", "Reconnecting");
+  };
 
   const bind = (type, handler) => {
     es.addEventListener(type, (ev) => {
       try {
-        const parsed = JSON.parse(ev.data);
-        handler(parsed.data);
+        handler(JSON.parse(ev.data).data);
       } catch {
-        // ignore malformed frames
+        // ignore
       }
     });
   };
@@ -566,58 +614,99 @@ function connectStream() {
   bind("room.updated", (room) => {
     state.room = room;
     renderTopbar();
-    renderParticipants();
-    renderMessages(false);
+    renderTeamPanel();
+    renderActivityFeed(false);
   });
 
   bind("participant.joined", (p) => {
     state.participants.set(p.id, p);
-    renderTopbar();
-    renderParticipants();
+    addDrawerLog(`${p.name} (${p.kind}) joined from ${p.machine}.`);
+    renderLeftNav();
+    renderTeamPanel();
+    renderActivityFeed(false);
+    if (state.activeView !== "activity") renderPersonalTab(false);
   });
 
   bind("participant.updated", (p) => {
     state.participants.set(p.id, p);
     if (state.me && p.id === state.me.id) state.me = p;
-    renderTopbar();
-    renderParticipants();
+    renderLeftNav();
+    renderTeamPanel();
+    renderActivityFeed(false);
+    if (state.activeView !== "activity") renderPersonalTab(false);
   });
 
   bind("participant.left", (p) => {
     state.participants.set(p.id, p);
-    renderTopbar();
-    renderParticipants();
+    addDrawerLog(`${p.name} left.`);
+    renderLeftNav();
+    renderTeamPanel();
+    renderActivityFeed(false);
   });
 
   bind("message.created", (m) => {
     state.messages.set(m.seq, m);
-    renderMessages(false);
-  });
-
-  bind("claim.created", (c) => {
-    state.claims.set(c.id, c);
-    renderClaims();
-  });
-
-  bind("claim.released", (c) => {
-    state.claims.delete(c.id);
-    renderClaims();
+    addDrawerLog(`[AI Activity] ${m.senderName}: ${m.text.slice(0, 70)}`);
+    renderActivityFeed(false);
   });
 
   bind("task.created", (t) => {
     state.tasks.set(t.id, t);
-    renderTasks();
+    if (state.activeView !== "activity") renderPersonalTab(false);
   });
 
   bind("task.updated", (t) => {
     state.tasks.set(t.id, t);
-    renderTasks();
+    if (state.activeView !== "activity") renderPersonalTab(false);
   });
+
+  bind("artifact.updated", (art) => {
+    state.artifact = art;
+    renderArtifact();
+  });
+
+  bind("tab.created", (tab) => {
+    state.tabs.set(tab.id, tab);
+    renderLeftNav();
+  });
+
+  bind("tab.deleted", ({ tabId }) => {
+    state.tabs.delete(tabId);
+    if (state.activeView === tabId) setActiveView("activity");
+    else renderLeftNav();
+  });
+
+  bind("tab.message", ({ tabId, message }) => {
+    const tab = state.tabs.get(tabId);
+    if (!tab) return;
+    if (!tab.messages.some((m) => m.id === message.id)) {
+      tab.messages.push(message);
+    }
+    if (state.activeView === tabId) {
+      renderPersonalTab(false);
+    }
+  });
+}
+
+async function ensureDefaultPersonalTab() {
+  if (!state.me) return;
+  const mine = [...state.tabs.values()].filter((t) => t.ownerId === state.me.id);
+  if (mine.length === 0) {
+    try {
+      const res = await api("POST", `/rooms/${encodeURIComponent(state.roomId)}/tabs`, {
+        ownerId: state.me.id,
+        title: "My AI"
+      });
+      state.tabs.set(res.tab.id, res.tab);
+    } catch {
+      // ignore
+    }
+  }
 }
 
 async function enterRoom(roomId, token, userName) {
   showLobbyError("");
-  const cleanName = (userName || "Human").trim();
+  const cleanName = (userName || "Member").trim();
   localStorage.setItem(STORAGE_USER, cleanName);
   state.userName = cleanName;
   state.roomId = roomId;
@@ -645,25 +734,29 @@ async function enterRoom(roomId, token, userName) {
     const snap = joined.snapshot;
     state.room = snap.room;
     state.participants = new Map(snap.participants.map((p) => [p.id, p]));
-    state.claims = new Map(snap.claims.map((c) => [c.id, c]));
     state.tasks = new Map((snap.tasks || []).map((t) => [t.id, t]));
+    state.tabs = new Map((snap.tabs || []).map((t) => [t.id, t]));
+    state.artifact = snap.artifact;
     state.messages = new Map(snap.messages.map((m) => [m.seq, m]));
 
     saveRecentRoom({ roomId, name: snap.room.name, token });
+    window.history.replaceState(
+      {},
+      "",
+      `/r/${encodeURIComponent(roomId)}#token=${encodeURIComponent(token)}`
+    );
 
-    // Update address bar with shareable link (token stays safely in #hash)
-    const nextUrl = `/r/${encodeURIComponent(roomId)}#token=${encodeURIComponent(token)}`;
-    window.history.replaceState({}, "", nextUrl);
+    await ensureDefaultPersonalTab();
 
-    $("gen-agent-name").value = "";
     $("lobby-view").classList.add("hidden");
     $("workspace-view").classList.remove("hidden");
 
+    applyPanelLayout();
     renderTopbar();
-    renderParticipants();
-    renderTasks();
-    renderClaims();
-    renderMessages(true);
+    renderLeftNav();
+    renderArtifact();
+    renderTeamPanel();
+    setActiveView("activity");
     connectStream();
   } catch (err) {
     showLobbyError(err.message);
@@ -690,13 +783,11 @@ function leaveToLobby() {
 }
 
 function bindEvents() {
-  // Pre-fill saved user name
   if (state.userName) {
     $("create-user-name").value = state.userName;
     $("join-user-name").value = state.userName;
   }
 
-  // Lobby tabs
   $("tab-create").addEventListener("click", () => {
     $("tab-create").classList.add("active");
     $("tab-join").classList.remove("active");
@@ -723,21 +814,16 @@ function bindEvents() {
     e.preventDefault();
     showLobbyError("");
     const userName = $("create-user-name").value.trim() || "Host";
-    const roomName = $("create-room-name").value.trim() || `${userName}'s Room`;
-    const task =
-      $("create-room-task").value.trim() ||
-      "Collaborate with teammates and their T3 Code AIs.";
-    const mode = $("create-room-mode").value;
-    const turnPolicy = $("create-room-policy").value;
-    const maxTurns = Number.parseInt($("create-room-max-turns").value, 10) || 0;
+    const roomName = $("create-room-name").value.trim() || `${userName}'s Project`;
+    const task = $("create-room-task").value.trim() || `Collaborate on ${roomName}.`;
 
     try {
       const created = await api("POST", "/rooms", {
         name: roomName,
         task,
-        mode,
-        turnPolicy,
-        maxTurns
+        mode: "code",
+        turnPolicy: "lead",
+        maxTurns: 0
       });
       await enterRoom(created.room.id, created.joinToken, userName);
     } catch (err) {
@@ -747,136 +833,131 @@ function bindEvents() {
 
   $("join-room-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const userName = $("join-user-name").value.trim();
-    const roomId = $("join-room-id").value.trim();
-    const token = $("join-room-token").value.trim();
-    await enterRoom(roomId, token, userName);
+    await enterRoom(
+      $("join-room-id").value.trim(),
+      $("join-room-token").value.trim(),
+      $("join-user-name").value.trim()
+    );
+  });
+
+  // Panel toggles (T3 Code style)
+  $("btn-toggle-left").addEventListener("click", () => {
+    state.leftOpen = !state.leftOpen;
+    applyPanelLayout();
+  });
+
+  $("btn-right-artifact").addEventListener("click", () => {
+    state.rightPanel = state.rightPanel === "artifact" ? null : "artifact";
+    applyPanelLayout();
+  });
+
+  $("btn-right-team").addEventListener("click", () => {
+    state.rightPanel = state.rightPanel === "team" ? null : "team";
+    applyPanelLayout();
+  });
+
+  $("btn-toggle-bottom").addEventListener("click", () => {
+    state.bottomOpen = !state.bottomOpen;
+    applyPanelLayout();
+  });
+
+  $("btn-close-bottom").addEventListener("click", () => {
+    state.bottomOpen = false;
+    applyPanelLayout();
   });
 
   $("btn-back-lobby").addEventListener("click", leaveToLobby);
-  $("btn-toggle-sidebar").addEventListener("click", () => {
-    $("sidebar").classList.toggle("open");
-  });
 
-  $("select-policy").addEventListener("change", async (e) => {
+  // Left nav: pinned AI Activity + create personal chat tab
+  $("nav-ai-activity").addEventListener("click", () => setActiveView("activity"));
+
+  $("btn-new-tab").addEventListener("click", async () => {
+    if (!state.me) return;
     try {
-      await api("PATCH", `/rooms/${encodeURIComponent(state.roomId)}`, {
-        turnPolicy: e.target.value
+      const res = await api("POST", `/rooms/${encodeURIComponent(state.roomId)}/tabs`, {
+        ownerId: state.me.id
       });
-      showToast(`Policy set to ${e.target.value}`);
+      state.tabs.set(res.tab.id, res.tab);
+      setActiveView(res.tab.id);
     } catch (err) {
       showToast(err.message);
     }
   });
 
-  $("select-mode").addEventListener("change", async (e) => {
-    try {
-      await api("PATCH", `/rooms/${encodeURIComponent(state.roomId)}`, {
-        mode: e.target.value
-      });
-      showToast(`Mode set to ${e.target.value}`);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  $("btn-toggle-pause").addEventListener("click", async () => {
-    if (!state.room) return;
-    const nextStatus = state.room.status === "open" ? "paused" : "open";
-    try {
-      await api("PATCH", `/rooms/${encodeURIComponent(state.roomId)}`, { status: nextStatus });
-      showToast(nextStatus === "open" ? "Room resumed" : "Room paused");
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  $("btn-copy-oneliner").addEventListener("click", async () => {
-    await navigator.clipboard.writeText(buildOneLinerCommand());
-    showToast("Copied 1-line friend invite! Send it to your teammate.");
-  });
-
-  $("btn-copy-invite").addEventListener("click", async () => {
-    const inviteUrl = `${window.location.origin}/r/${encodeURIComponent(state.roomId)}#token=${encodeURIComponent(state.token)}`;
-    await navigator.clipboard.writeText(inviteUrl);
-    showToast("Browser chat link copied!");
-  });
-
-  const openConnectModal = () => {
-    updateJoinAgentCommand();
-    $("connect-modal").classList.remove("hidden");
+  // Copy invites & artifact markdown
+  const copyOneLiner = async () => {
+    await navigator.clipboard.writeText(buildOneLiner());
+    showToast("Copied 1-line teammate invite!");
   };
-  $("btn-connect-agent-top").addEventListener("click", openConnectModal);
-  $("btn-connect-agent-side").addEventListener("click", openConnectModal);
-  $("btn-close-connect-modal").addEventListener("click", () => {
-    $("connect-modal").classList.add("hidden");
-  });
-  $("connect-modal").addEventListener("click", (e) => {
-    if (e.target === $("connect-modal")) $("connect-modal").classList.add("hidden");
-  });
-  for (const id of ["gen-agent-name", "gen-agent-role", "gen-agent-project", "gen-agent-branch"]) {
-    $(id).addEventListener("input", updateJoinAgentCommand);
-  }
-  $("btn-copy-agent-cmd").addEventListener("click", async () => {
-    await navigator.clipboard.writeText($("gen-agent-cmd").textContent);
-    showToast("Copied join-agent command!");
+  $("btn-copy-oneliner").addEventListener("click", copyOneLiner);
+  $("btn-team-copy-oneliner").addEventListener("click", copyOneLiner);
+  $("btn-drawer-copy-invite").addEventListener("click", copyOneLiner);
+
+  $("btn-copy-chat-link").addEventListener("click", async () => {
+    const link = `${window.location.origin}/r/${encodeURIComponent(state.roomId)}#token=${encodeURIComponent(state.token)}`;
+    await navigator.clipboard.writeText(link);
+    showToast("Copied browser-only link!");
   });
 
-  // Add Task form
-  $("add-task-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const title = $("new-task-title").value.trim();
-    const assigneeId = $("new-task-assignee").value || undefined;
-    if (!title || !state.me) return;
+  $("btn-copy-artifact").addEventListener("click", async () => {
+    await navigator.clipboard.writeText(artifactToMarkdown());
+    showToast("Copied Responsibilities.md!");
+  });
+
+  // Auto-run Lead tasks toggle
+  $("btn-auto-accept").addEventListener("click", async () => {
+    const myAgent = getMyAgent();
+    if (!myAgent) return;
+    const nextVal = myAgent.autoAcceptLead === false;
     try {
-      await api("POST", `/rooms/${encodeURIComponent(state.roomId)}/tasks`, {
-        assignedById: state.me.id,
-        title,
-        assigneeId
-      });
-      $("new-task-title").value = "";
+      await api(
+        "PATCH",
+        `/rooms/${encodeURIComponent(state.roomId)}/participants/${encodeURIComponent(myAgent.id)}`,
+        { autoAcceptLead: nextVal }
+      );
+      showToast(`Auto-run Lead tasks ${nextVal ? "enabled" : "disabled"}`);
     } catch (err) {
       showToast(err.message);
     }
   });
 
-  // Composer submit & Enter shortcut
-  const sendCurrentMessage = async () => {
-    const input = $("composer-input");
+  // Quick button: tell my AI to work on what the Lead assigned
+  $("btn-work-assigned").addEventListener("click", () => {
+    if (state.activeView === "activity" || !state.me) return;
+    $("tab-composer-input").value = "Work on the tasks the Lead assigned me and report progress to the team.";
+    void submitPersonalMessage();
+  });
+
+  async function submitPersonalMessage() {
+    if (state.activeView === "activity" || !state.me) return;
+    const input = $("tab-composer-input");
     const text = input.value.trim();
-    if (!text || !state.me) return;
+    if (!text) return;
     input.value = "";
     try {
-      await api("POST", `/rooms/${encodeURIComponent(state.roomId)}/messages`, {
-        senderId: state.me.id,
-        text
-      });
+      await api(
+        "POST",
+        `/rooms/${encodeURIComponent(state.roomId)}/tabs/${encodeURIComponent(state.activeView)}/messages`,
+        {
+          senderId: state.me.id,
+          text
+        }
+      );
     } catch (err) {
       input.value = text;
       showToast(err.message);
     }
-  };
+  }
 
-  $("composer-form").addEventListener("submit", (e) => {
+  $("tab-composer-form").addEventListener("submit", (e) => {
     e.preventDefault();
-    void sendCurrentMessage();
+    void submitPersonalMessage();
   });
 
-  $("composer-input").addEventListener("keydown", (e) => {
+  $("tab-composer-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      void sendCurrentMessage();
-    }
-  });
-
-  $("btn-trigger-ai").addEventListener("click", async () => {
-    try {
-      const res = await api("POST", `/rooms/${encodeURIComponent(state.roomId)}/trigger`, {
-        reason: `requested by ${state.me?.name || "human"}`
-      });
-      showToast(`Triggered ${res.turn.participantName}`);
-    } catch (err) {
-      showToast(err.message);
+      void submitPersonalMessage();
     }
   });
 }
@@ -901,7 +982,6 @@ function bootFromUrl() {
   if (roomId && token && effectiveName) {
     void enterRoom(roomId, token, effectiveName);
   } else if (roomId) {
-    // Switch to Join tab with pre-filled ID & token so teammate just types their name
     $("tab-join").click();
     $("join-room-id").value = roomId;
     if (token) $("join-room-token").value = token;

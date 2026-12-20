@@ -2,9 +2,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  ChatTab,
+  ChatTabMessage,
   Claim,
   CreateClaimRequest,
   CreateRoomRequest,
+  CreateTabRequest,
   CreateTaskRequest,
   JoinRoomRequest,
   Message,
@@ -13,6 +16,8 @@ import {
   Participant,
   ParticipantKind,
   ParticipantStatus,
+  ResponsibilityArtifact,
+  ResponsibilityEntry,
   Room,
   RoomMode,
   RoomSnapshot,
@@ -20,6 +25,7 @@ import {
   TaskStatus,
   TurnAssignment,
   TurnPolicy,
+  UpdateParticipantRequest,
   UpdateRoomRequest,
   UpdateTaskRequest,
   defaultRules,
@@ -32,6 +38,8 @@ interface PersistedRoomState {
   participants: Participant[];
   claims: Claim[];
   tasks: TaskItem[];
+  tabs: ChatTab[];
+  artifactSummary?: string;
   activeTurn: TurnAssignment | null;
 }
 
@@ -118,6 +126,8 @@ export class RoomStore {
           participants: parsed.participants ?? [],
           claims: parsed.claims ?? [],
           tasks: parsed.tasks ?? [],
+          tabs: parsed.tabs ?? [],
+          artifactSummary: parsed.artifactSummary ?? "",
           activeTurn: parsed.activeTurn ?? null,
           messages,
           nextSeq: maxSeq + 1
@@ -139,6 +149,8 @@ export class RoomStore {
       participants: record.participants,
       claims: record.claims,
       tasks: record.tasks,
+      tabs: record.tabs,
+      artifactSummary: record.artifactSummary,
       activeTurn: record.activeTurn
     };
     fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
@@ -214,6 +226,8 @@ export class RoomStore {
       participants: [],
       claims: [],
       tasks: [],
+      tabs: [],
+      artifactSummary: "",
       activeTurn: null,
       messages: [],
       nextSeq: 1
@@ -349,6 +363,10 @@ export class RoomStore {
     if (existingById) {
       existingById.name = name;
       existingById.role = input.role ?? existingById.role;
+      existingById.ownerName = input.ownerName ?? existingById.ownerName;
+      if (input.autoAcceptLead !== undefined) {
+        existingById.autoAcceptLead = input.autoAcceptLead;
+      }
       existingById.machine = input.machine ?? existingById.machine;
       existingById.provider = input.provider ?? existingById.provider;
       existingById.model = input.model ?? existingById.model;
@@ -370,6 +388,10 @@ export class RoomStore {
         // Reclaim offline participant identity
         existingByName.kind = input.kind;
         existingByName.role = input.role ?? existingByName.role;
+        existingByName.ownerName = input.ownerName ?? existingByName.ownerName;
+        if (input.autoAcceptLead !== undefined) {
+          existingByName.autoAcceptLead = input.autoAcceptLead;
+        }
         existingByName.machine = input.machine ?? existingByName.machine;
         existingByName.provider = input.provider ?? existingByName.provider;
         existingByName.model = input.model ?? existingByName.model;
@@ -391,6 +413,8 @@ export class RoomStore {
       name,
       kind: input.kind,
       role: input.role?.trim() || undefined,
+      ownerName: input.ownerName?.trim() || undefined,
+      autoAcceptLead: input.kind === "agent" ? (input.autoAcceptLead ?? true) : undefined,
       machine: input.machine?.trim() || "unknown",
       provider: input.provider?.trim() || undefined,
       model: input.model?.trim() || undefined,
@@ -411,7 +435,7 @@ export class RoomStore {
   updateParticipant(
     roomId: string,
     participantId: string,
-    patch: { status?: ParticipantStatus; threadId?: string }
+    patch: UpdateParticipantRequest
   ): Participant {
     const record = this.requireRecord(roomId);
     const participant = record.participants.find((p) => p.id === participantId);
@@ -423,6 +447,15 @@ export class RoomStore {
     }
     if (patch.threadId !== undefined) {
       participant.threadId = patch.threadId;
+    }
+    if (patch.role !== undefined) {
+      participant.role = patch.role.trim() || undefined;
+    }
+    if (patch.ownerName !== undefined) {
+      participant.ownerName = patch.ownerName.trim() || undefined;
+    }
+    if (patch.autoAcceptLead !== undefined) {
+      participant.autoAcceptLead = patch.autoAcceptLead;
     }
     participant.lastSeenAt = nowIso();
     record.room.updatedAt = participant.lastSeenAt;
@@ -653,6 +686,187 @@ export class RoomStore {
     return task;
   }
 
+  getTab(roomId: string, tabId: string): ChatTab {
+    const record = this.requireRecord(roomId);
+    const tab = record.tabs.find((t) => t.id === tabId);
+    if (!tab) throw new StoreError(404, `Tab not found: ${tabId}`);
+    return tab;
+  }
+
+  createTab(roomId: string, input: CreateTabRequest): ChatTab {
+    const record = this.requireRecord(roomId);
+    const owner = record.participants.find((p) => p.id === input.ownerId);
+    if (!owner) {
+      throw new StoreError(404, `Owner participant not found: ${input.ownerId}`);
+    }
+
+    let agent: Participant | undefined;
+    if (input.agentId) {
+      agent = record.participants.find((p) => p.id === input.agentId && p.kind === "agent");
+    }
+    if (!agent) {
+      // Auto-match an agent belonging to this human (ownerName match or "<Name>'s AI" match)
+      const ownerLower = owner.name.toLowerCase();
+      agent =
+        record.participants.find(
+          (p) =>
+            p.kind === "agent" &&
+            p.status !== "offline" &&
+            (p.ownerName?.toLowerCase() === ownerLower ||
+              p.name.toLowerCase().startsWith(`${ownerLower}'s`) ||
+              p.name.toLowerCase().startsWith(`${ownerLower} `))
+        ) ??
+        record.participants.find((p) => p.kind === "agent" && p.status !== "offline");
+    }
+
+    const now = nowIso();
+    const existingCount = record.tabs.filter((t) => t.ownerId === owner.id).length;
+    const title = (input.title ?? "").trim() || (existingCount === 0 ? "My AI" : `Chat ${existingCount + 1}`);
+
+    const tab: ChatTab = {
+      id: generateId("tab", 5),
+      roomId,
+      title,
+      ownerId: owner.id,
+      ownerName: owner.name,
+      agentId: agent?.id,
+      agentName: agent?.name,
+      messages: [],
+      createdAt: now,
+      updatedAt: now
+    };
+
+    record.tabs.push(tab);
+    record.room.updatedAt = now;
+    this.persistState(record);
+    return tab;
+  }
+
+  deleteTab(roomId: string, tabId: string): ChatTab {
+    const record = this.requireRecord(roomId);
+    const idx = record.tabs.findIndex((t) => t.id === tabId);
+    if (idx === -1) throw new StoreError(404, `Tab not found: ${tabId}`);
+    const [removed] = record.tabs.splice(idx, 1);
+    record.room.updatedAt = nowIso();
+    this.persistState(record);
+    return removed!;
+  }
+
+  appendTabMessage(
+    roomId: string,
+    tabId: string,
+    input: {
+      senderId: string;
+      senderName: string;
+      senderKind: ParticipantKind | "system";
+      text: string;
+      metadata?: MessageMetadata;
+    }
+  ): ChatTabMessage {
+    const record = this.requireRecord(roomId);
+    const tab = record.tabs.find((t) => t.id === tabId);
+    if (!tab) throw new StoreError(404, `Tab not found: ${tabId}`);
+    const text = input.text.trim();
+    if (!text) throw new StoreError(400, "Message text cannot be empty.");
+
+    const now = nowIso();
+    const msg: ChatTabMessage = {
+      id: generateId("tmsg", 6),
+      tabId,
+      senderId: input.senderId,
+      senderName: input.senderName,
+      senderKind: input.senderKind,
+      text,
+      metadata: input.metadata,
+      createdAt: now
+    };
+    tab.messages.push(msg);
+    tab.updatedAt = now;
+    record.room.updatedAt = now;
+    this.persistState(record);
+    return msg;
+  }
+
+  buildArtifact(roomId: string): ResponsibilityArtifact {
+    const record = this.requireRecord(roomId);
+    const room = record.room;
+    const agents = record.participants.filter((p) => p.kind === "agent");
+    const effectiveLeadId =
+      room.leadParticipantId ??
+      agents.find((a) => a.status !== "offline")?.id ??
+      agents[0]?.id ??
+      null;
+
+    const entriesMap = new Map<string, ResponsibilityEntry>();
+
+    // Seed an entry for each agent (grouped by ownerName or agent name)
+    for (const agent of agents) {
+      const personName =
+        agent.ownerName ||
+        agent.name.replace(/'s\s+AI$/i, "").trim() ||
+        agent.name;
+      const key = agent.id;
+      entriesMap.set(key, {
+        personName,
+        agentId: agent.id,
+        agentName: agent.name,
+        role: agent.role,
+        isLead: agent.id === effectiveLeadId,
+        status: agent.status,
+        items: []
+      });
+    }
+
+    // Attach tasks to matching entries (or create an entry for named assignees)
+    for (const t of record.tasks) {
+      let targetEntry: ResponsibilityEntry | undefined;
+      if (t.assigneeId && entriesMap.has(t.assigneeId)) {
+        targetEntry = entriesMap.get(t.assigneeId);
+      } else if (t.assigneeName) {
+        const needle = t.assigneeName.toLowerCase();
+        targetEntry = [...entriesMap.values()].find(
+          (e) =>
+            e.agentName?.toLowerCase() === needle ||
+            e.personName.toLowerCase() === needle
+        );
+      }
+
+      if (!targetEntry) {
+        const fallbackKey = `assignee:${(t.assigneeName || "Unassigned").toLowerCase()}`;
+        targetEntry = entriesMap.get(fallbackKey);
+        if (!targetEntry) {
+          targetEntry = {
+            personName: t.assigneeName || "Unassigned",
+            isLead: false,
+            status: "online",
+            items: []
+          };
+          entriesMap.set(fallbackKey, targetEntry);
+        }
+      }
+
+      targetEntry.items.push({
+        id: t.id,
+        title: t.title,
+        status: t.status,
+        assignedByName: t.assignedByName
+      });
+    }
+
+    const entries = [...entriesMap.values()].sort((a, b) => {
+      if (a.isLead !== b.isLead) return a.isLead ? -1 : 1;
+      return a.personName.localeCompare(b.personName);
+    });
+
+    return {
+      title: "Team Responsibilities",
+      projectGoal: room.task,
+      summary: record.artifactSummary ?? "",
+      entries,
+      updatedAt: room.updatedAt
+    };
+  }
+
   getActiveTurn(roomId: string): TurnAssignment | null {
     return this.requireRecord(roomId).activeTurn;
   }
@@ -671,6 +885,8 @@ export class RoomStore {
       participants: [...record.participants],
       claims: [...record.claims],
       tasks: [...record.tasks],
+      tabs: [...record.tabs],
+      artifact: this.buildArtifact(roomId),
       messages: this.getMessages(roomId, opts),
       activeTurn: record.activeTurn
     };

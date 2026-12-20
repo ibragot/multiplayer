@@ -224,6 +224,7 @@ async function api(method, p, body) {
     name: agentName,
     kind: "agent",
     role,
+    ownerName: firstName,
     machine,
     provider,
     model,
@@ -371,6 +372,104 @@ async function api(method, p, body) {
     turnChain = turnChain.then(() => executeTurn(turn)).catch((e) => console.error("[" + agentName + "]", e.message || e));
   }
 
+  async function executeTabTurn(tabTurn) {
+    if (stopped) return;
+    try {
+      const latest = await api("GET", "/rooms/" + encodeURIComponent(CFG.roomId) + "/messages?after=" + lastSeq);
+      for (const m of latest.messages || []) messages.set(m.seq, m);
+    } catch {}
+    await api("POST", "/rooms/" + encodeURIComponent(CFG.roomId) + "/heartbeat", { participantId: me.id, status: "thinking", threadId }).catch(() => {});
+    const recent = [...messages.values()].sort((a, b) => a.seq - b.seq).slice(-12);
+    const prompt = [
+      "=== PERSONAL CHAT WITH YOUR OWNER (" + tabTurn.senderName + ") ===",
+      "Project: " + room.name + " (" + room.id + ")",
+      "Goal: " + room.task,
+      leadLine(),
+      "", "Team & AIs:", fmtRoster(),
+      "", "Team Responsibilities:", fmtTasks(),
+      "", "Recent AI Activity:", recent.length ? fmtMsgs(recent) : "(none yet)",
+      "", tabTurn.senderName + " asks you directly:", tabTurn.text,
+      "", "Reply clearly. Use [ASSIGN: @AgentName | task] to assign work or [COMPLETE: task] when finishing assigned work."
+    ].filter(Boolean).join("\\n");
+
+    const startedAt = Date.now();
+    let replyText = "";
+    try {
+      if (!threadId) {
+        const buildArgs = (prov, mod) => {
+          const a = ["thread", "start", "--title", "Room: " + agentName];
+          if (prov) a.push("--provider", prov);
+          if (mod) a.push("--model", mod);
+          if (worktree) a.push("--worktree", worktree);
+          if (branch) a.push("--branch", branch);
+          a.push("--wait", "--json", project, "-");
+          return a;
+        };
+        let res = await runT3(buildArgs(provider, model), prompt, 300000);
+        if (res.code !== 0 && res.code !== 2 && /project.*not found|not a.*project/i.test(res.stderr + res.stdout)) {
+          await runT3(["project", "add", project], "", 15000).catch(() => {});
+          res = await runT3(buildArgs(provider, model), prompt, 300000);
+        }
+        if (res.code !== 0 && res.code !== 2 && !provider && !model && /modelSelection|default model/i.test(res.stderr + res.stdout)) {
+          const det = await detectModel(project);
+          if (det) res = await runT3(buildArgs(det.provider, det.model), prompt, 300000);
+        }
+        if (res.code !== 0 && res.code !== 2) throw new Error((res.stderr || res.stdout || "t3 failed").trim());
+        const parsed = parseT3Output(res.stdout, res.stderr);
+        threadId = parsed.threadId;
+        replyText = parsed.text;
+      } else {
+        const res = await runT3(["thread", "send", "--wait", "--json", threadId, "-"], prompt, 300000);
+        if (res.code !== 0 && res.code !== 2) throw new Error((res.stderr || res.stdout || "t3 send failed").trim());
+        replyText = parseT3Output(res.stdout, res.stderr, threadId).text;
+      }
+      hasInit = true;
+    } catch (e) {
+      const errMsg = e && e.message ? e.message : String(e);
+      await api("POST", "/rooms/" + encodeURIComponent(CFG.roomId) + "/heartbeat", { participantId: me.id, status: "online", threadId }).catch(() => {});
+      await api("POST", "/rooms/" + encodeURIComponent(CFG.roomId) + "/tabs/" + encodeURIComponent(tabTurn.tabId) + "/messages", { senderId: me.id, text: "Error running T3 Code: " + errMsg }).catch(() => {});
+      return;
+    }
+
+    const d = parseDirectives(replyText);
+    const activityLines = [];
+    for (const a of d.assignments) {
+      try {
+        const t = await api("POST", "/rooms/" + encodeURIComponent(CFG.roomId) + "/tasks", { assignedById: me.id, assigneeName: a.assigneeName, title: a.title });
+        const handle = (t.task && t.task.assigneeName) || a.assigneeName;
+        activityLines.push("Assigned @" + handle + ": " + a.title);
+      } catch {}
+    }
+    for (const c of d.completions) {
+      try {
+        const t = await api("PATCH", "/rooms/" + encodeURIComponent(CFG.roomId) + "/tasks/" + encodeURIComponent(c), { status: "done" });
+        activityLines.push("Completed: " + ((t.task && t.task.title) || c));
+      } catch {}
+    }
+    const finalReply = [d.cleanText, ...activityLines].filter(Boolean).join("\\n") || "Done.";
+    await api("POST", "/rooms/" + encodeURIComponent(CFG.roomId) + "/tabs/" + encodeURIComponent(tabTurn.tabId) + "/messages", {
+      senderId: me.id,
+      text: finalReply,
+      threadId,
+      latencyMs: Date.now() - startedAt
+    });
+    if (activityLines.length && room.status === "open") {
+      await api("POST", "/rooms/" + encodeURIComponent(CFG.roomId) + "/messages", {
+        senderId: me.id,
+        text: activityLines.join("\\n"),
+        done: d.done,
+        threadId,
+        latencyMs: Date.now() - startedAt
+      }).catch(() => {});
+    }
+  }
+
+  function enqueueTabTurn(tabTurn) {
+    if (handledTurns.has(tabTurn.id)) return;
+    handledTurns.add(tabTurn.id);
+    turnChain = turnChain.then(() => executeTabTurn(tabTurn)).catch((e) => console.error("[" + agentName + "]", e.message || e));
+  }
+
   const hb = setInterval(() => {
     if (!stopped) api("POST", "/rooms/" + encodeURIComponent(CFG.roomId) + "/heartbeat", { participantId: me.id, threadId }).catch(() => {});
   }, 20000);
@@ -438,6 +537,9 @@ async function api(method, p, body) {
             }
             else if (ev.type === "turn.assigned" && ev.data.participantId === me.id) {
               enqueueTurn(ev.data);
+            }
+            else if (ev.type === "tab.turn.assigned" && ev.data.participantId === me.id) {
+              enqueueTabTurn(ev.data);
             }
           } catch {}
         }

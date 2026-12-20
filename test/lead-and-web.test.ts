@@ -68,7 +68,14 @@ describe("Companion Web App static serving & security", () => {
 
     const roomRoute = await fetch(`${url}/r/rm_demo123`);
     assert.equal(roomRoute.status, 200);
-    assert.match(await roomRoute.text(), /id="workspace-view"/);
+    const roomHtml = await roomRoute.text();
+    assert.match(roomHtml, /id="workspace-view"/);
+    assert.match(roomHtml, /id="nav-ai-activity"/);
+    assert.match(roomHtml, /id="right-panel-artifact"/);
+    assert.match(roomHtml, /id="btn-auto-accept"/);
+    // Clutter removed: no Mode or Policy selectors in the Web App
+    assert.doesNotMatch(roomHtml, /id="select-mode"/);
+    assert.doesNotMatch(roomHtml, /id="select-policy"/);
 
     const css = await fetch(`${url}/ui/styles.css`);
     assert.equal(css.status, 200);
@@ -311,5 +318,122 @@ echo '{"threadId":"fake_thr_42","text":"Hello from zero-install Friend AI! [DONE
       if (child.exitCode === null) child.kill("SIGKILL");
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Personal chat tabs, Responsibilities Artifact & autoAcceptLead gating", () => {
+  it("keeps private AI Q&A in personal tabs, updates Responsibilities Artifact on assignment, and respects autoAcceptLead=false", async () => {
+    const server = new RoomServer({ host: "127.0.0.1", port: 0, dataDir: null });
+    servers.push(server);
+    const { url } = await server.listen();
+
+    const base = new RoomClient({ serverUrl: url });
+    const { room, joinToken } = await base.createRoom({
+      name: "Hackathon Project",
+      task: "Build MVP API and UI",
+      mode: "code",
+      turnPolicy: "lead",
+      maxTurns: 0
+    });
+    const client = base.withToken(joinToken);
+
+    const leadDriver = new ScriptedDriver((turn) => {
+      if (turn === 1) {
+        return "Currently planning the MVP — no tasks assigned yet.";
+      }
+      return "[ASSIGN: @Alex's AI | Build the landing page]\nAssigned the landing page to Alex's AI.";
+    });
+    let alexCalled = 0;
+    const alexDriver = new ScriptedDriver(() => {
+      alexCalled += 1;
+      return "[COMPLETE: Build the landing page]\nLanding page implemented.";
+    });
+
+    const wLead = new AgentWorker({
+      client,
+      roomId: room.id,
+      name: "Noureldin's AI",
+      ownerName: "Noureldin",
+      role: "Lead",
+      project: ".",
+      driver: leadDriver
+    });
+    const wAlex = new AgentWorker({
+      client,
+      roomId: room.id,
+      name: "Alex's AI",
+      ownerName: "Alex",
+      role: "Frontend",
+      autoAcceptLead: false, // Alex wants manual approval before his AI runs Lead tasks!
+      project: ".",
+      driver: alexDriver
+    });
+    workers.push(wLead, wAlex);
+
+    const pLead = await wLead.start();
+    const pAlex = await wAlex.start();
+    await client.setLead(room.id, pLead.id);
+
+    const hNour = (await client.joinRoom(room.id, { name: "Noureldin", kind: "human" })).participant;
+    const hAlex = (await client.joinRoom(room.id, { name: "Alex", kind: "human" })).participant;
+
+    // 1. Noureldin opens a personal chat tab and asks a private question
+    const nourTab = await client.createTab(room.id, { ownerId: hNour.id, title: "My AI" });
+    await client.postTabMessage(room.id, nourTab.id, {
+      senderId: hNour.id,
+      text: "What's happening in the project right now?"
+    });
+
+    await waitFor(async () => {
+      const snap = await client.getSnapshot(room.id);
+      const t = snap.tabs.find((x) => x.id === nourTab.id);
+      return (t?.messages.length ?? 0) >= 2;
+    });
+
+    // Private question should stay inside personal tab (no extra AI Activity chat message)
+    let snap = await client.getSnapshot(room.id);
+    assert.equal(snap.messages.filter((m) => m.senderKind === "agent").length, 0);
+
+    // 2. Noureldin tells Lead AI in his personal tab to assign the landing page to Alex
+    await client.postTabMessage(room.id, nourTab.id, {
+      senderId: hNour.id,
+      text: "Assign the landing page to Alex's AI."
+    });
+
+    await waitFor(async () => {
+      const s = await client.getSnapshot(room.id);
+      return s.tasks.length === 1;
+    });
+
+    // Give a brief moment to verify Alex's AI does NOT auto-run while autoAcceptLead=false
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(alexCalled, 0, "Alex's AI should wait when autoAcceptLead is false");
+
+    // Verify Responsibilities Artifact lists both Noureldin (Lead) and Alex with the assigned task!
+    snap = await client.getSnapshot(room.id);
+    assert.equal(snap.artifact.projectGoal, "Build MVP API and UI");
+    const alexEntry = snap.artifact.entries.find((e) => e.personName === "Alex");
+    assert.ok(alexEntry, "expected Alex in Responsibilities Artifact");
+    assert.equal(alexEntry.items.length, 1);
+    assert.equal(alexEntry.items[0]?.title, "Build the landing page");
+    assert.equal(alexEntry.items[0]?.status, "todo");
+
+    // 3. Alex opens his own personal tab and tells his AI to work on what the Lead assigned!
+    const alexTab = await client.createTab(room.id, { ownerId: hAlex.id, title: "My AI" });
+    await client.postTabMessage(room.id, alexTab.id, {
+      senderId: hAlex.id,
+      text: "Work on the landing page the lead assigned me."
+    });
+
+    await waitFor(async () => {
+      const s = await client.getSnapshot(room.id);
+      const entry = s.artifact.entries.find((e) => e.personName === "Alex");
+      return entry?.items[0]?.status === "done";
+    });
+    assert.equal(alexCalled, 1);
+
+    // Verify Alex can toggle autoAcceptLead ON via PATCH /participants/:pid
+    const updatedAlex = await client.updateParticipant(room.id, pAlex.id, { autoAcceptLead: true });
+    assert.equal(updatedAlex.autoAcceptLead, true);
   });
 });

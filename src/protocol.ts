@@ -30,6 +30,8 @@ export interface Participant {
   name: string;
   kind: ParticipantKind;
   role?: string;
+  ownerName?: string;
+  autoAcceptLead?: boolean;
   machine: string;
   provider?: string;
   model?: string;
@@ -87,6 +89,53 @@ export interface TaskItem {
   updatedAt: string;
 }
 
+export interface ChatTabMessage {
+  id: string;
+  tabId: string;
+  senderId: string;
+  senderName: string;
+  senderKind: ParticipantKind | "system";
+  text: string;
+  metadata?: MessageMetadata;
+  createdAt: string;
+}
+
+export interface ChatTab {
+  id: string;
+  roomId: string;
+  title: string;
+  ownerId: string;
+  ownerName: string;
+  agentId?: string;
+  agentName?: string;
+  messages: ChatTabMessage[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ResponsibilityEntry {
+  personName: string;
+  agentId?: string;
+  agentName?: string;
+  role?: string;
+  isLead: boolean;
+  status: ParticipantStatus;
+  items: Array<{
+    id: string;
+    title: string;
+    status: TaskStatus;
+    assignedByName: string;
+  }>;
+}
+
+export interface ResponsibilityArtifact {
+  title: string;
+  projectGoal: string;
+  summary: string;
+  entries: ResponsibilityEntry[];
+  updatedAt: string;
+}
+
 export interface TurnAssignment {
   id: string;
   roomId: string;
@@ -97,11 +146,25 @@ export interface TurnAssignment {
   assignedAt: string;
 }
 
+export interface TabTurnAssignment {
+  id: string;
+  roomId: string;
+  tabId: string;
+  participantId: string;
+  participantName: string;
+  promptMessageId: string;
+  senderName: string;
+  text: string;
+  assignedAt: string;
+}
+
 export interface RoomSnapshot {
   room: PublicRoom;
   participants: Participant[];
   claims: Claim[];
   tasks: TaskItem[];
+  tabs: ChatTab[];
+  artifact: ResponsibilityArtifact;
   messages: Message[];
   activeTurn: TurnAssignment | null;
 }
@@ -116,6 +179,11 @@ export type RoomEventType =
   | "claim.released"
   | "task.created"
   | "task.updated"
+  | "tab.created"
+  | "tab.deleted"
+  | "tab.message"
+  | "tab.turn.assigned"
+  | "artifact.updated"
   | "turn.assigned";
 
 export interface RoomEvent<T = unknown> {
@@ -158,12 +226,35 @@ export interface JoinRoomRequest {
   name: string;
   kind: ParticipantKind;
   role?: string;
+  ownerName?: string;
+  autoAcceptLead?: boolean;
   machine?: string;
   provider?: string;
   model?: string;
   threadId?: string;
   worktree?: string;
   branch?: string;
+}
+
+export interface UpdateParticipantRequest {
+  status?: ParticipantStatus;
+  threadId?: string;
+  role?: string;
+  ownerName?: string;
+  autoAcceptLead?: boolean;
+}
+
+export interface CreateTabRequest {
+  ownerId: string;
+  title?: string;
+  agentId?: string;
+}
+
+export interface PostTabMessageRequest {
+  senderId: string;
+  text: string;
+  threadId?: string;
+  latencyMs?: number;
 }
 
 export interface JoinRoomResponse {

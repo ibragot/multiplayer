@@ -7,17 +7,21 @@ import { fileURLToPath } from "node:url";
 import {
   CreateClaimRequest,
   CreateRoomRequest,
+  CreateTabRequest,
   CreateTaskRequest,
   HeartbeatRequest,
   JoinRoomRequest,
   Message,
   Participant,
   PostMessageRequest,
+  PostTabMessageRequest,
   Room,
   RoomEvent,
   RoomEventType,
+  TabTurnAssignment,
   TriggerTurnRequest,
   TurnAssignment,
+  UpdateParticipantRequest,
   UpdateRoomRequest,
   UpdateTaskRequest,
   stripJoinToken
@@ -254,6 +258,14 @@ export class RoomServer {
     return event;
   }
 
+  private emitArtifact(roomId: string): void {
+    try {
+      this.emit(roomId, "artifact.updated", this.store.buildArtifact(roomId));
+    } catch {
+      // ignore if room removed
+    }
+  }
+
   private postSystemMessage(
     roomId: string,
     text: string,
@@ -434,13 +446,25 @@ export class RoomServer {
         }
 
         if (mentionedAgents.length > 0) {
+          const autoAgents: Participant[] = [];
           for (const agent of mentionedAgents) {
+            if (agent.autoAcceptLead === false) {
+              this.postSystemMessage(
+                roomId,
+                `${agent.name} has Auto-run OFF — waiting for ${agent.ownerName || "its owner"} to approve in their chat tab.`
+              );
+              continue;
+            }
             if (agent.status === "done") {
               const woke = this.store.updateParticipant(roomId, agent.id, { status: "online" });
               this.emit(roomId, "participant.updated", woke);
             }
+            autoAgents.push(agent);
           }
-          const [first, ...rest] = mentionedAgents;
+          if (autoAgents.length === 0) {
+            return [];
+          }
+          const [first, ...rest] = autoAgents;
           for (const extra of rest) {
             rt.pendingTurnQueue.push({
               participantId: extra.id,
@@ -884,8 +908,8 @@ export class RoomServer {
       return;
     }
 
-    // Match /rooms/:roomId[/subroute[/subId]]
-    const match = pathname.match(/^\/rooms\/([^/]+)(?:\/([^/]+)(?:\/(.+))?)?$/);
+    // Match /rooms/:roomId[/subroute[/subId[/subAction]]]
+    const match = pathname.match(/^\/rooms\/([^/]+)(?:\/([^/]+)(?:\/([^/]+)(?:\/(.+))?)?)?$/);
     if (!match) {
       sendJson(res, 404, { error: `Route not found: ${method} ${pathname}` });
       return;
@@ -894,6 +918,7 @@ export class RoomServer {
     const roomId = decodeURIComponent(match[1]!);
     const sub = match[2] ? decodeURIComponent(match[2]) : undefined;
     const subId = match[3] ? decodeURIComponent(match[3]) : undefined;
+    const subAction = match[4] ? decodeURIComponent(match[4]) : undefined;
 
     // SSE stream
     if (method === "GET" && sub === "events" && !subId) {
@@ -935,6 +960,7 @@ export class RoomServer {
           this.postSystemMessage(roomId, "Lead AI cleared.");
         }
       }
+      this.emitArtifact(roomId);
       sendJson(res, 200, { room: pub });
       return;
     }
@@ -944,8 +970,19 @@ export class RoomServer {
       const body = await readJsonBody<JoinRoomRequest>(req);
       const { participant, rejoined } = this.store.joinParticipant(roomId, body);
       this.emit(roomId, rejoined ? "participant.updated" : "participant.joined", participant);
+      this.emitArtifact(roomId);
       const snapshot = this.store.getSnapshot(roomId);
       sendJson(res, 200, { participant, snapshot });
+      return;
+    }
+
+    // PATCH /rooms/:id/participants/:pid
+    if (method === "PATCH" && sub === "participants" && subId && !subAction) {
+      const body = await readJsonBody<UpdateParticipantRequest>(req);
+      const participant = this.store.updateParticipant(roomId, subId, body);
+      this.emit(roomId, "participant.updated", participant);
+      this.emitArtifact(roomId);
+      sendJson(res, 200, { participant });
       return;
     }
 
@@ -959,6 +996,7 @@ export class RoomServer {
       const prevSeq = this.store.getActiveTurn(roomId)?.triggeredBySeq ?? 0;
       const participant = this.store.leaveParticipant(roomId, body.participantId);
       this.emit(roomId, "participant.left", participant);
+      this.emitArtifact(roomId);
 
       // If this agent held the active turn, pass it on so the room doesn't stall
       if (wasActive && this.store.getRoom(roomId).status === "open") {
@@ -1101,16 +1139,108 @@ export class RoomServer {
       const body = await readJsonBody<CreateTaskRequest>(req);
       const task = this.store.addTask(roomId, body);
       this.emit(roomId, "task.created", task);
+      this.emitArtifact(roomId);
       sendJson(res, 201, { task });
       return;
     }
 
     // PATCH /rooms/:id/tasks/:taskIdOrTitle
-    if (method === "PATCH" && sub === "tasks" && subId) {
+    if (method === "PATCH" && sub === "tasks" && subId && !subAction) {
       const body = await readJsonBody<UpdateTaskRequest>(req);
       const task = this.store.updateTask(roomId, subId, body);
       this.emit(roomId, "task.updated", task);
+      this.emitArtifact(roomId);
       sendJson(res, 200, { task });
+      return;
+    }
+
+    // POST /rooms/:id/tabs -> create a personal chat tab
+    if (method === "POST" && sub === "tabs" && !subId) {
+      const body = await readJsonBody<CreateTabRequest>(req);
+      const tab = this.store.createTab(roomId, body);
+      this.emit(roomId, "tab.created", tab);
+      sendJson(res, 201, { tab });
+      return;
+    }
+
+    // DELETE /rooms/:id/tabs/:tabId
+    if (method === "DELETE" && sub === "tabs" && subId && !subAction) {
+      const removed = this.store.deleteTab(roomId, subId);
+      this.emit(roomId, "tab.deleted", { tabId: removed.id });
+      sendJson(res, 200, { tab: removed });
+      return;
+    }
+
+    // POST /rooms/:id/tabs/:tabId/messages -> post message in a personal chat tab
+    if (method === "POST" && sub === "tabs" && subId && subAction === "messages") {
+      const body = await readJsonBody<PostTabMessageRequest>(req);
+      if (!body.senderId) {
+        throw new StoreError(400, "senderId is required.");
+      }
+      const sender = this.store.getParticipant(roomId, body.senderId);
+      if (!sender) {
+        throw new StoreError(404, `Participant not found: ${body.senderId}`);
+      }
+      const tab = this.store.getTab(roomId, subId);
+
+      if (body.threadId || sender.status === "thinking") {
+        const updated = this.store.updateParticipant(roomId, sender.id, {
+          threadId: body.threadId,
+          status: "online"
+        });
+        this.emit(roomId, "participant.updated", updated);
+        this.emitArtifact(roomId);
+      }
+
+      const message = this.store.appendTabMessage(roomId, subId, {
+        senderId: sender.id,
+        senderName: sender.name,
+        senderKind: sender.kind,
+        text: body.text,
+        metadata: {
+          threadId: body.threadId ?? sender.threadId,
+          latencyMs: body.latencyMs
+        }
+      });
+      this.emit(roomId, "tab.message", { tabId: subId, message });
+
+      let tabTurn: TabTurnAssignment | null = null;
+      if (sender.kind === "human") {
+        const participants = this.store.getParticipants(roomId);
+        const ownerLower = sender.name.toLowerCase();
+        const targetAgent =
+          (tab.agentId
+            ? participants.find(
+                (p) => p.id === tab.agentId && p.kind === "agent" && p.status !== "offline"
+              )
+            : undefined) ??
+          participants.find(
+            (p) =>
+              p.kind === "agent" &&
+              p.status !== "offline" &&
+              (p.ownerName?.toLowerCase() === ownerLower ||
+                p.name.toLowerCase().startsWith(`${ownerLower}'s`) ||
+                p.name.toLowerCase().startsWith(`${ownerLower} `))
+          ) ??
+          this.resolveLeadAgent(this.store.getRoom(roomId), participants);
+
+        if (targetAgent) {
+          tabTurn = {
+            id: `ttrn_${crypto.randomBytes(5).toString("hex")}`,
+            roomId,
+            tabId: subId,
+            participantId: targetAgent.id,
+            participantName: targetAgent.name,
+            promptMessageId: message.id,
+            senderName: sender.name,
+            text: message.text,
+            assignedAt: nowIso()
+          };
+          this.emit(roomId, "tab.turn.assigned", tabTurn);
+        }
+      }
+
+      sendJson(res, 201, { message, tabTurn });
       return;
     }
 

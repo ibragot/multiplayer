@@ -6,6 +6,7 @@ import {
   Participant,
   PublicRoom,
   RoomEvent,
+  TabTurnAssignment,
   TaskItem,
   TurnAssignment,
   parseAgentDirectives
@@ -18,6 +19,8 @@ export interface AgentWorkerOptions {
   name: string;
   project: string;
   role?: string;
+  ownerName?: string;
+  autoAcceptLead?: boolean;
   machine?: string;
   provider?: string;
   model?: string;
@@ -81,6 +84,8 @@ export class AgentWorker {
       name: this.opts.name,
       kind: "agent",
       role: this.opts.role,
+      ownerName: this.opts.ownerName,
+      autoAcceptLead: this.opts.autoAcceptLead,
       machine: this.machine,
       provider: this.opts.provider,
       model: this.opts.model,
@@ -213,6 +218,183 @@ export class AgentWorker {
           this.enqueueTurn(turn);
         }
         break;
+      }
+      case "tab.turn.assigned": {
+        const tabTurn = event.data as TabTurnAssignment;
+        if (this.participant && tabTurn.participantId === this.participant.id) {
+          this.enqueueTabTurn(tabTurn);
+        }
+        break;
+      }
+    }
+  }
+
+  private enqueueTabTurn(tabTurn: TabTurnAssignment): void {
+    if (this.handledTurnIds.has(tabTurn.id)) return;
+    this.handledTurnIds.add(tabTurn.id);
+
+    this.turnChain = this.turnChain
+      .then(() => this.executeTabTurn(tabTurn))
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.log(`tab turn error: ${msg}`);
+      });
+  }
+
+  private async executeTabTurn(tabTurn: TabTurnAssignment): Promise<void> {
+    if (this.stopped || !this.participant || !this.room) return;
+
+    try {
+      const latest = await this.opts.client.getMessages(this.opts.roomId, {
+        afterSeq: this.lastDeliveredSeq
+      });
+      for (const m of latest) this.messages.set(m.seq, m);
+    } catch {
+      // proceed with local buffer
+    }
+
+    await this.opts.client
+      .heartbeat(this.opts.roomId, {
+        participantId: this.participant.id,
+        status: "thinking",
+        threadId: this.threadId
+      })
+      .catch(() => {});
+
+    const recentActivity = this.orderedMessages(0).slice(-12);
+    const leadLine = this.leadSummaryLine();
+    const promptLines = [
+      `=== PERSONAL CHAT WITH YOUR OWNER (${tabTurn.senderName}) ===`,
+      `Project: ${this.room.name} (${this.room.id})`,
+      `Project Goal: ${this.room.task}`,
+      ...(leadLine ? [leadLine] : []),
+      "",
+      "Current Team & AIs:",
+      this.formatRoster(),
+      "",
+      "Team Responsibilities:",
+      this.formatTasks(),
+      "",
+      "Recent AI Activity:",
+      recentActivity.length > 0 ? this.formatMessages(recentActivity) : "(no AI activity yet)",
+      "",
+      `${tabTurn.senderName} asks you directly:`,
+      tabTurn.text,
+      "",
+      "Reply clearly to your owner. If they ask you to delegate work to teammates, include `[ASSIGN: @AgentName | task]` (which updates the Team Responsibilities artifact and notifies that teammate's AI). If you complete an assigned task, include `[COMPLETE: task]`."
+    ];
+    const prompt = promptLines.join("\n");
+
+    const startedAt = Date.now();
+    let replyText = "";
+    try {
+      if (!this.threadId) {
+        const title = `${this.opts.titlePrefix ?? "Room"}: ${this.opts.name}`;
+        const res = await this.driver.start({
+          project: this.opts.project,
+          message: prompt,
+          title,
+          provider: this.opts.provider,
+          model: this.opts.model,
+          options: this.opts.modelOptions,
+          worktree: this.opts.worktree,
+          branch: this.opts.branch,
+          baseDir: this.opts.baseDir,
+          timeoutMs: this.opts.turnTimeoutMs
+        });
+        this.threadId = res.threadId;
+        replyText = res.text;
+      } else {
+        const res = await this.driver.send({
+          threadId: this.threadId,
+          message: prompt,
+          baseDir: this.opts.baseDir,
+          timeoutMs: this.opts.turnTimeoutMs
+        });
+        replyText = res.text;
+      }
+      this.hasSentInitialContext = true;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.log(`tab driver failed: ${errMsg}`);
+      await this.opts.client
+        .heartbeat(this.opts.roomId, {
+          participantId: this.participant.id,
+          status: "online",
+          threadId: this.threadId
+        })
+        .catch(() => {});
+      await this.opts.client
+        .postTabMessage(this.opts.roomId, tabTurn.tabId, {
+          senderId: this.participant.id,
+          text: `Error running T3 Code: ${errMsg}`
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const latencyMs = Date.now() - startedAt;
+    const directives = parseAgentDirectives(replyText);
+
+    for (const target of directives.claims) {
+      await this.opts.client
+        .createClaim(this.opts.roomId, { participantId: this.participant.id, target })
+        .catch(() => {});
+    }
+    for (const target of directives.releases) {
+      await this.opts.client
+        .releaseClaim(this.opts.roomId, target, this.participant.id)
+        .catch(() => {});
+    }
+
+    const activityLines: string[] = [];
+    for (const item of directives.assignments) {
+      try {
+        const createdTask = await this.opts.client.createTask(this.opts.roomId, {
+          assignedById: this.participant.id,
+          assigneeName: item.assigneeName,
+          title: item.title
+        });
+        this.tasks.set(createdTask.id, createdTask);
+        activityLines.push(`Assigned @${createdTask.assigneeName ?? item.assigneeName}: ${createdTask.title}`);
+      } catch {
+        // ignore
+      }
+    }
+    for (const target of directives.completions) {
+      try {
+        const updatedTask = await this.opts.client.updateTask(this.opts.roomId, target, {
+          status: "done"
+        });
+        this.tasks.set(updatedTask.id, updatedTask);
+        activityLines.push(`Completed: ${updatedTask.title}`);
+      } catch {
+        // ignore
+      }
+    }
+
+    const finalReply = [directives.cleanText, ...activityLines].filter(Boolean).join("\n") || "Done.";
+    await this.opts.client.postTabMessage(this.opts.roomId, tabTurn.tabId, {
+      senderId: this.participant.id,
+      text: finalReply,
+      threadId: this.threadId,
+      latencyMs
+    });
+
+    // If the AI delegated tasks or completed assigned work, mirror into AI Activity so teammates' AIs wake up!
+    if (activityLines.length > 0 && this.room.status === "open") {
+      const posted = await this.opts.client
+        .postMessage(this.opts.roomId, {
+          senderId: this.participant.id,
+          text: activityLines.join("\n"),
+          done: directives.done,
+          threadId: this.threadId,
+          latencyMs
+        })
+        .catch(() => null);
+      if (posted) {
+        this.messages.set(posted.message.seq, posted.message);
+        this.lastDeliveredSeq = Math.max(this.lastDeliveredSeq, posted.message.seq);
       }
     }
   }
