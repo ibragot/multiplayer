@@ -1105,6 +1105,22 @@ textarea:focus {
   right: 8px;
 }
 
+.advanced-details {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+
+.advanced-details summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.advanced-details summary:hover {
+  color: var(--text);
+}
+
 /* Toast */
 .toast {
   position: fixed;

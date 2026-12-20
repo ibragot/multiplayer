@@ -22,6 +22,7 @@ import {
   UpdateTaskRequest,
   stripJoinToken
 } from "./protocol.js";
+import { renderJoinScript } from "./join-script.js";
 import { RoomStore, StoreError } from "./store.js";
 
 export interface RoomServerOptions {
@@ -785,6 +786,46 @@ export class RoomServer {
     const method = req.method ?? "GET";
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const pathname = url.pathname.replace(/\/+$/, "") || "/";
+
+    // Self-contained zero-install teammate join script: GET /join/:roomId?token=...
+    const joinMatch = pathname.match(/^\/join\/([^/]+)$/);
+    if (method === "GET" && joinMatch) {
+      const roomId = decodeURIComponent(joinMatch[1]!);
+      this.requireRoomAuth(roomId, req, url);
+      const token = extractToken(req, url) ?? this.store.getRoom(roomId).joinToken;
+      const forwardedProto = req.headers["x-forwarded-proto"];
+      const proto = Array.isArray(forwardedProto)
+        ? forwardedProto[0]
+        : forwardedProto?.split(",")[0]?.trim() || "http";
+      const forwardedHost = req.headers["x-forwarded-host"];
+      const hostHeader = Array.isArray(forwardedHost)
+        ? forwardedHost[0]
+        : forwardedHost?.split(",")[0]?.trim() || req.headers.host || `127.0.0.1:${this.requestedPort}`;
+      const serverUrl = `${proto}://${hostHeader}`;
+
+      const script = renderJoinScript({
+        serverUrl,
+        roomId,
+        token,
+        name: url.searchParams.get("name") ?? undefined,
+        role: url.searchParams.get("role") ?? undefined,
+        project: url.searchParams.get("project") ?? undefined,
+        branch: url.searchParams.get("branch") ?? undefined,
+        worktree: url.searchParams.get("worktree") ?? undefined,
+        provider: url.searchParams.get("provider") ?? undefined,
+        model: url.searchParams.get("model") ?? undefined,
+        noOpen: url.searchParams.get("noOpen") === "1"
+      });
+
+      setCorsHeaders(res);
+      res.writeHead(200, {
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Content-Length": Buffer.byteLength(script),
+        "Cache-Control": "no-store"
+      });
+      res.end(script);
+      return;
+    }
 
     // Companion Web App static routes (public HTML/CSS/JS; room API calls still require join token)
     if (method === "GET" && this.webDir) {

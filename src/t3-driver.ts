@@ -249,6 +249,23 @@ export class T3AgentDriver implements AgentDriver {
       timeout
     );
 
+    // If the folder isn't registered as a T3 Code project yet, add it automatically and retry.
+    if (
+      res.code !== 0 &&
+      res.code !== 2 &&
+      /project.*not found|not a.*project/i.test(`${res.stderr}\n${res.stdout}`)
+    ) {
+      await runT3Command(this.t3Bin, ["project", "add", options.project], "", 15_000).catch(
+        () => null
+      );
+      res = await runT3Command(
+        this.t3Bin,
+        buildArgs(options.provider, options.model),
+        options.message,
+        timeout
+      );
+    }
+
     // If the project has no default model configured and none was specified,
     // inherit the most recently used thread's provider/model in this project.
     if (

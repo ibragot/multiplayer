@@ -15,6 +15,13 @@ import {
   TurnPolicy
 } from "./protocol.js";
 import { RoomServer } from "./server.js";
+import {
+  TunnelHandle,
+  detectLanIp,
+  detectUserFirstName,
+  openBrowser,
+  startCloudflaredTunnel
+} from "./tunnel.js";
 
 interface ParsedArgs {
   positionals: string[];
@@ -50,7 +57,8 @@ const VALUE_FLAGS = new Set([
   "agent",
   "as",
   "reason",
-  "lead"
+  "lead",
+  "room"
 ]);
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -217,11 +225,13 @@ USAGE
   multiplayer <command> [options]
 
 COMMANDS
-  serve                       Run the room server (local, LAN, or behind Tailscale/tunnel)
+  host [project-path]         1-COMMAND SETUP: starts server, auto-tunnel, opens Web App, connects YOUR T3 AI as Lead, and prints a 1-line friend invite
+  join <invite-url>           1-COMMAND JOIN: opens Web App & connects your local T3 AI to a friend's room
+  serve                       Run the room server + Companion Web App only
   create                      Create a new room on a running server
   join-agent <room-id>        Connect a local T3 Code thread to a local or remote room
-  chat <room-id>              Join a room as a human with live terminal chat & controls
-  start                       One-command local room: starts server + 2+ T3 agents
+  chat <room-id>              Join a room as a human in the terminal
+  start                       One-command local multi-agent room in the terminal
   rooms                       List rooms on a server
   inspect <room-id>           Show room details, participants, claims, and transcript
   send <room-id> <message>    Send a one-shot human message to a room
@@ -229,24 +239,197 @@ COMMANDS
   pause|resume|close <id>     Change a room's status
 
 EXAMPLES
+  # Easiest way (with teammates):
+  multiplayer host
+  # -> Opens Web App, connects your T3 AI as Lead, and prints ONE line for your friend to paste!
+
   # Quick local 2-agent session on a project:
   multiplayer start --project ~/code/app --task "Plan a /health endpoint with tests" --max-turns 6
-
-  # Multi-agent with custom roles / providers / worktrees:
-  multiplayer start --project . --mode code --task "Add /health + tests" \\
-    --agent "Alice:role=Backend:worktree=main:branch=feat/health" \\
-    --agent "Bob:role=Tester:provider=codex:model=gpt-5:worktree=main:branch=feat/health-tests"
-
-  # Cross-machine multiplayer:
-  # Machine 1 (host):
-  multiplayer serve --host 0.0.0.0 --port 4317
-  multiplayer create --server http://<host-ip>:4317 --task "Design auth flow"
-  multiplayer join-agent <room-id> --server http://<host-ip>:4317 --token <tok> --name "Agent A" --project .
-
-  # Machine 2 (teammate):
-  multiplayer join-agent <room-id> --server http://<host-ip>:4317 --token <tok> --name "Agent B" --project .
-  multiplayer chat <room-id> --server http://<host-ip>:4317 --token <tok> --name "Noureldin"
 `);
+}
+
+function parseInviteLink(raw: string): { serverUrl: string; roomId: string; token: string } {
+  let u: URL;
+  try {
+    u = new URL(raw.trim());
+  } catch {
+    throw new Error("Invalid invite URL. Expected http(s)://<host>/r/<room-id>#token=<token>");
+  }
+  const match = u.pathname.match(/^\/(?:r|join)\/([^/]+)/);
+  if (!match) {
+    throw new Error("Invite URL is missing /r/<room-id> or /join/<room-id>.");
+  }
+  const roomId = decodeURIComponent(match[1]!);
+  const hashParams = new URLSearchParams(u.hash.replace(/^#/, ""));
+  const token = hashParams.get("token") ?? u.searchParams.get("token");
+  if (!token) {
+    throw new Error("Invite URL is missing token.");
+  }
+  return { serverUrl: u.origin, roomId, token };
+}
+
+async function cmdHost(parsed: ParsedArgs): Promise<void> {
+  const project = path.resolve(getFlag(parsed, "project") ?? parsed.positionals[0] ?? process.cwd());
+  const folderName = path.basename(project) || "Multiplayer";
+  const userName = getFlag(parsed, "as") ?? detectUserFirstName();
+  const agentName = getFlag(parsed, "name") ?? `${userName}'s AI`;
+  const roomName = getFlag(parsed, "room") ?? `${folderName} Room`;
+  const task =
+    getFlag(parsed, "task") ??
+    `Collaborate on ${folderName} with teammates and their T3 Code AIs.`;
+  const mode = (getFlag(parsed, "mode", "plan")!) as RoomMode;
+  const policy = (getFlag(parsed, "policy", "lead")!) as TurnPolicy;
+  const maxTurns = getIntFlag(parsed, "max-turns", 30);
+  const requestedPort = getIntFlag(parsed, "port", 4317);
+  const dataDir = defaultDataDir(parsed);
+  const localOnly = parsed.booleans.has("local");
+  const noOpen = parsed.booleans.has("no-open");
+
+  let server = new RoomServer({ host: "0.0.0.0", port: requestedPort, dataDir });
+  let info: { host: string; port: number; url: string };
+  try {
+    info = await server.listen();
+  } catch {
+    // Port busy — pick a free port automatically
+    server = new RoomServer({ host: "0.0.0.0", port: 0, dataDir });
+    info = await server.listen();
+  }
+
+  let tunnel: TunnelHandle | null = null;
+  if (!localOnly) {
+    process.stderr.write("Checking for instant public tunnel (cloudflared)...\n");
+    tunnel = await startCloudflaredTunnel(`http://127.0.0.1:${info.port}`);
+  }
+
+  const lanIp = detectLanIp();
+  const shareBaseUrl =
+    tunnel?.publicUrl ?? (lanIp ? `http://${lanIp}:${info.port}` : `http://127.0.0.1:${info.port}`);
+
+  const localClient = new RoomClient({ serverUrl: `http://127.0.0.1:${info.port}` });
+  const created = await localClient.createRoom({
+    name: roomName,
+    task,
+    mode,
+    turnPolicy: policy,
+    maxTurns
+  });
+  const roomId = created.room.id;
+  const token = created.joinToken;
+  const authedClient = localClient.withToken(token);
+
+  const worker = new AgentWorker({
+    client: authedClient,
+    roomId,
+    name: agentName,
+    role: getFlag(parsed, "role", "Lead"),
+    project,
+    provider: getFlag(parsed, "provider"),
+    model: getFlag(parsed, "model"),
+    modelOptions: getFlagList(parsed, "option"),
+    worktree: getFlag(parsed, "worktree"),
+    branch: getFlag(parsed, "branch"),
+    existingThreadId: getFlag(parsed, "thread"),
+    baseDir: getFlag(parsed, "base-dir"),
+    turnTimeoutMs: getIntFlag(parsed, "timeout-sec", 300) * 1000,
+    onLog: (line) => console.error(line)
+  });
+
+  const meAgent = await worker.start();
+  if (policy === "lead") {
+    await authedClient.setLead(roomId, meAgent.id);
+  }
+
+  const hostWebUrl = `${shareBaseUrl}/r/${encodeURIComponent(roomId)}#token=${encodeURIComponent(token)}&name=${encodeURIComponent(userName)}`;
+  const friendBrowserUrl = `${shareBaseUrl}/r/${encodeURIComponent(roomId)}#token=${encodeURIComponent(token)}`;
+  const friendOneLiner = `curl -fsSL "${shareBaseUrl}/join/${encodeURIComponent(roomId)}?token=${encodeURIComponent(token)}" | node`;
+
+  console.log("");
+  console.log("════════════════════════════════════════════════════════════");
+  console.log(`  MULTIPLAYER ROOM LIVE: ${roomName} (${roomId})`);
+  console.log(`  Your AI connected as ★ Lead: ${agentName} (${project})`);
+  console.log(`  Network: ${tunnel ? `Public HTTPS tunnel (${tunnel.publicUrl})` : `Local Wi-Fi (${shareBaseUrl})`}`);
+  console.log("════════════════════════════════════════════════════════════");
+  console.log("");
+  console.log("  1) YOUR WEB APP (opening automatically):");
+  console.log(`     ${hostWebUrl}`);
+  console.log("");
+  console.log("  2) SEND THIS 1 LINE TO YOUR FRIEND (they paste it in their project folder):");
+  console.log(`     ${friendOneLiner}`);
+  console.log("");
+  console.log("  3) OR BROWSER-ONLY INVITE (chat without connecting an AI):");
+  console.log(`     ${friendBrowserUrl}`);
+  if (!tunnel && !localOnly) {
+    console.log("");
+    console.log("  Tip: Friend on different Wi-Fi? Install once: brew install cloudflared");
+    console.log("       Then `multiplayer host` auto-creates a public HTTPS link!");
+  }
+  console.log("");
+  console.log("Press Ctrl+C to end the session.");
+
+  if (!noOpen) {
+    openBrowser(hostWebUrl);
+  }
+
+  await new Promise<void>((resolve) => {
+    const shutdown = () => {
+      console.error("\nShutting down Multiplayer session...");
+      void worker
+        .stop()
+        .catch(() => {})
+        .then(() => tunnel?.close().catch(() => {}))
+        .then(() => server.close().catch(() => {}))
+        .finally(() => resolve());
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+  });
+}
+
+async function cmdJoinOneStep(parsed: ParsedArgs): Promise<void> {
+  const invite = parsed.positionals[0];
+  if (!invite) {
+    throw new Error("Usage: multiplayer join <invite-url> [--project .] [--name \"My AI\"]");
+  }
+  const { serverUrl, roomId, token } = parseInviteLink(invite);
+  const project = path.resolve(getFlag(parsed, "project") ?? process.cwd());
+  const userName = getFlag(parsed, "as") ?? detectUserFirstName();
+  const agentName = getFlag(parsed, "name") ?? `${userName}'s AI`;
+  const noOpen = parsed.booleans.has("no-open");
+
+  const client = new RoomClient({ serverUrl, token });
+  const worker = new AgentWorker({
+    client,
+    roomId,
+    name: agentName,
+    role: getFlag(parsed, "role"),
+    project,
+    provider: getFlag(parsed, "provider"),
+    model: getFlag(parsed, "model"),
+    modelOptions: getFlagList(parsed, "option"),
+    worktree: getFlag(parsed, "worktree"),
+    branch: getFlag(parsed, "branch"),
+    existingThreadId: getFlag(parsed, "thread"),
+    baseDir: getFlag(parsed, "base-dir"),
+    turnTimeoutMs: getIntFlag(parsed, "timeout-sec", 300) * 1000,
+    onLog: (line) => console.error(line)
+  });
+
+  await worker.start();
+  const webUrl = `${serverUrl}/r/${encodeURIComponent(roomId)}#token=${encodeURIComponent(token)}&name=${encodeURIComponent(userName)}`;
+  console.log(`Connected ${agentName} to ${roomId} (${project})`);
+  console.log(`Web App: ${webUrl}`);
+  if (!noOpen) {
+    openBrowser(webUrl);
+  }
+
+  await new Promise<void>((resolve) => {
+    const shutdown = () => {
+      console.error(`\n[${agentName}] leaving room...`);
+      void worker.stop().finally(() => resolve());
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+  });
 }
 
 async function cmdServe(parsed: ParsedArgs): Promise<void> {
@@ -857,6 +1040,12 @@ export async function runCli(argv: string[]): Promise<void> {
   }
 
   switch (cmd) {
+    case "host":
+      await cmdHost(parsed);
+      break;
+    case "join":
+      await cmdJoinOneStep(parsed);
+      break;
     case "serve":
       await cmdServe(parsed);
       break;

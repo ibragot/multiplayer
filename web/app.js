@@ -514,25 +514,25 @@ function renderMessages(forceScroll = false) {
   }
 }
 
+function buildOneLinerCommand(overrides = {}) {
+  if (!state.roomId || !state.token) return "";
+  const params = new URLSearchParams({ token: state.token });
+  if (overrides.name) params.set("name", overrides.name);
+  if (overrides.role) params.set("role", overrides.role);
+  if (overrides.project) params.set("project", overrides.project);
+  if (overrides.branch) params.set("branch", overrides.branch);
+  const url = `${window.location.origin}/join/${encodeURIComponent(state.roomId)}?${params.toString()}`;
+  return `curl -fsSL "${url}" | node`;
+}
+
 function updateJoinAgentCommand() {
   if (!state.roomId || !state.token) return;
-  const name = $("gen-agent-name").value.trim() || "My AI";
-  const role = $("gen-agent-role").value.trim();
-  const project = $("gen-agent-project").value.trim() || ".";
-  const branch = $("gen-agent-branch").value.trim();
-  const server = window.location.origin;
-
-  const parts = [
-    "node dist/src/cli.js join-agent",
-    state.roomId,
-    `--server ${server}`,
-    `--token ${state.token}`,
-    `--name "${name.replace(/"/g, '\\"')}"`,
-    `--project "${project.replace(/"/g, '\\"')}"`
-  ];
-  if (role) parts.push(`--role "${role.replace(/"/g, '\\"')}"`);
-  if (branch) parts.push(`--worktree main --branch "${branch.replace(/"/g, '\\"')}"`);
-  $("gen-agent-cmd").textContent = parts.join(" \\\n  ");
+  $("gen-agent-cmd").textContent = buildOneLinerCommand({
+    name: $("gen-agent-name").value.trim(),
+    role: $("gen-agent-role").value.trim(),
+    project: $("gen-agent-project").value.trim(),
+    branch: $("gen-agent-branch").value.trim()
+  });
 }
 
 function disconnectStream() {
@@ -655,7 +655,7 @@ async function enterRoom(roomId, token, userName) {
     const nextUrl = `/r/${encodeURIComponent(roomId)}#token=${encodeURIComponent(token)}`;
     window.history.replaceState({}, "", nextUrl);
 
-    $("gen-agent-name").value = `${cleanName}'s AI`;
+    $("gen-agent-name").value = "";
     $("lobby-view").classList.add("hidden");
     $("workspace-view").classList.remove("hidden");
 
@@ -722,9 +722,11 @@ function bindEvents() {
   $("create-room-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     showLobbyError("");
-    const userName = $("create-user-name").value.trim();
-    const roomName = $("create-room-name").value.trim();
-    const task = $("create-room-task").value.trim();
+    const userName = $("create-user-name").value.trim() || "Host";
+    const roomName = $("create-room-name").value.trim() || `${userName}'s Room`;
+    const task =
+      $("create-room-task").value.trim() ||
+      "Collaborate with teammates and their T3 Code AIs.";
     const mode = $("create-room-mode").value;
     const turnPolicy = $("create-room-policy").value;
     const maxTurns = Number.parseInt($("create-room-max-turns").value, 10) || 0;
@@ -789,10 +791,15 @@ function bindEvents() {
     }
   });
 
+  $("btn-copy-oneliner").addEventListener("click", async () => {
+    await navigator.clipboard.writeText(buildOneLinerCommand());
+    showToast("Copied 1-line friend invite! Send it to your teammate.");
+  });
+
   $("btn-copy-invite").addEventListener("click", async () => {
     const inviteUrl = `${window.location.origin}/r/${encodeURIComponent(state.roomId)}#token=${encodeURIComponent(state.token)}`;
     await navigator.clipboard.writeText(inviteUrl);
-    showToast("Invite link copied — share with teammates!");
+    showToast("Browser chat link copied!");
   });
 
   const openConnectModal = () => {
@@ -883,14 +890,16 @@ function bootFromUrl() {
   const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
   const urlParams = new URLSearchParams(window.location.search);
   let token = hashParams.get("token") || urlParams.get("token");
+  const urlName = hashParams.get("name") || urlParams.get("name");
+  const effectiveName = (urlName || state.userName || "").trim();
 
   if (!token) {
     const recent = getRecentRooms().find((r) => r.roomId === roomId);
     if (recent) token = recent.token;
   }
 
-  if (roomId && token && state.userName) {
-    void enterRoom(roomId, token, state.userName);
+  if (roomId && token && effectiveName) {
+    void enterRoom(roomId, token, effectiveName);
   } else if (roomId) {
     // Switch to Join tab with pre-filled ID & token so teammate just types their name
     $("tab-join").click();

@@ -44,18 +44,17 @@
                 <input id="create-user-name" type="text" placeholder="Noureldin" required />
               </label>
               <label class="field">
-                <span>Room Name</span>
-                <input id="create-room-name" type="text" placeholder="Auth Redesign" required />
+                <span>Room Name (optional)</span>
+                <input id="create-room-name" type="text" placeholder="Quick Room" />
               </label>
             </div>
 
             <label class="field">
-              <span>Shared Task / Goal</span>
+              <span>Shared Task / Goal (optional — you can also just type it in chat)</span>
               <textarea
                 id="create-room-task"
-                rows="3"
-                placeholder="Design and implement GET /health with integration tests, splitting backend and testing across our AIs."
-                required
+                rows="2"
+                placeholder="Collaborate with teammates and their T3 Code AIs."
               ></textarea>
             </label>
 
@@ -233,11 +232,14 @@
             </div>
 
             <div class="topbar-actions">
-              <button id="btn-copy-invite" class="btn btn-ghost btn-sm" type="button">
-                Copy Invite Link
+              <button id="btn-copy-oneliner" class="btn btn-primary btn-sm" type="button" title="Friend pastes 1 line in their project folder — no clone or install needed">
+                Copy 1-Line Friend Invite
+              </button>
+              <button id="btn-copy-invite" class="btn btn-ghost btn-sm" type="button" title="Browser-only chat link">
+                Chat Link
               </button>
               <button id="btn-connect-agent-top" class="btn btn-ghost btn-sm" type="button">
-                Connect T3 AI
+                + Connect AI
               </button>
               <button id="btn-toggle-pause" class="btn btn-secondary btn-sm" type="button">
                 Pause
@@ -272,43 +274,45 @@
       </section>
     </div>
 
-    <!-- Modal: Connect Local T3 Code AI -->
+    <!-- Modal: Connect Local T3 Code AI (Zero-Install 1-Liner) -->
     <div id="connect-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
       <div class="modal-card">
         <header class="modal-header">
-          <h3>Connect a Local T3 Code AI</h3>
+          <h3>Connect Any Teammate's T3 Code AI (Zero Install)</h3>
           <button id="btn-close-connect-modal" class="btn btn-ghost btn-sm" type="button">✕</button>
         </header>
         <p class="modal-desc">
-          Run this command on your (or a teammate's) laptop while T3 Code is running. That laptop's local T3 Code agent will immediately join this room.
+          Paste this <strong>single line</strong> in a terminal inside your project folder. No <code>git clone</code>, no <code>npm install</code> — it auto-detects your name, project, and T3 Code, connects your AI, and opens this room in your browser.
         </p>
-
-        <div class="field-row">
-          <label class="field">
-            <span>AI Display Name</span>
-            <input id="gen-agent-name" type="text" value="Noureldin's AI" />
-          </label>
-          <label class="field">
-            <span>Role (optional)</span>
-            <input id="gen-agent-role" type="text" placeholder="Lead Architect / Backend / Tester" />
-          </label>
-        </div>
-
-        <div class="field-row">
-          <label class="field">
-            <span>Project Path on that Machine</span>
-            <input id="gen-agent-project" type="text" value="." />
-          </label>
-          <label class="field">
-            <span>Git Worktree Branch (optional)</span>
-            <input id="gen-agent-branch" type="text" placeholder="feat/my-part" />
-          </label>
-        </div>
 
         <div class="code-box">
           <pre id="gen-agent-cmd"></pre>
           <button id="btn-copy-agent-cmd" class="btn btn-primary btn-xs" type="button">Copy</button>
         </div>
+
+        <details class="advanced-details">
+          <summary>Optional overrides (custom AI name, role, or git branch)</summary>
+          <div class="field-row" style="margin-top: 10px">
+            <label class="field">
+              <span>AI Display Name</span>
+              <input id="gen-agent-name" type="text" placeholder="Auto (e.g. Alex's AI)" />
+            </label>
+            <label class="field">
+              <span>Role</span>
+              <input id="gen-agent-role" type="text" placeholder="Backend / Frontend / QA" />
+            </label>
+          </div>
+          <div class="field-row" style="margin-top: 10px">
+            <label class="field">
+              <span>Project Path</span>
+              <input id="gen-agent-project" type="text" placeholder="Auto (current folder)" />
+            </label>
+            <label class="field">
+              <span>Git Worktree Branch</span>
+              <input id="gen-agent-branch" type="text" placeholder="feat/my-part" />
+            </label>
+          </div>
+        </details>
       </div>
     </div>
 
