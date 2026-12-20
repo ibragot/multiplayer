@@ -1,0 +1,24 @@
+{
+  "name": "t3-multiplayer",
+  "version": "0.1.0",
+  "description": "An unofficial companion for T3 Code that lets agents in separate T3 threads—on one machine or across machines—collaborate through a shared room.",
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "bin": {
+    "multiplayer": "./dist/src/cli.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "start": "node dist/src/cli.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

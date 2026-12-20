@@ -1,0 +1,889 @@
+#!/usr/bin/env node
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { AgentWorker } from "./agent-worker.js";
+import { ClientError, RoomClient } from "./client.js";
+import {
+  Claim,
+  Message,
+  Participant,
+  PublicRoom,
+  RoomEvent,
+  RoomMode,
+  RoomStatus,
+  TurnPolicy
+} from "./protocol.js";
+import { RoomServer } from "./server.js";
+
+interface ParsedArgs {
+  positionals: string[];
+  flags: Map<string, string[]>;
+  booleans: Set<string>;
+}
+
+const VALUE_FLAGS = new Set([
+  "host",
+  "port",
+  "data-dir",
+  "admin-token",
+  "server",
+  "token",
+  "id",
+  "name",
+  "task",
+  "rules",
+  "mode",
+  "policy",
+  "max-turns",
+  "project",
+  "role",
+  "machine",
+  "provider",
+  "model",
+  "option",
+  "worktree",
+  "branch",
+  "thread",
+  "base-dir",
+  "timeout-sec",
+  "agent",
+  "as",
+  "reason"
+]);
+
+function parseArgs(argv: string[]): ParsedArgs {
+  const positionals: string[] = [];
+  const flags = new Map<string, string[]>();
+  const booleans = new Set<string>();
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--") {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg.startsWith("--")) {
+      const eqIdx = arg.indexOf("=");
+      if (eqIdx !== -1) {
+        const key = arg.slice(2, eqIdx);
+        const val = arg.slice(eqIdx + 1);
+        const list = flags.get(key) ?? [];
+        list.push(val);
+        flags.set(key, list);
+      } else {
+        const key = arg.slice(2);
+        if (VALUE_FLAGS.has(key)) {
+          const next = argv[i + 1];
+          if (next === undefined) {
+            throw new Error(`Missing value for --${key}`);
+          }
+          i++;
+          const list = flags.get(key) ?? [];
+          list.push(next);
+          flags.set(key, list);
+        } else {
+          booleans.add(key);
+        }
+      }
+    } else if (arg === "-h") {
+      booleans.add("help");
+    } else {
+      positionals.push(arg);
+    }
+  }
+
+  return { positionals, flags, booleans };
+}
+
+function getFlag(parsed: ParsedArgs, name: string, fallback?: string): string | undefined {
+  const vals = parsed.flags.get(name);
+  if (vals && vals.length > 0) return vals[vals.length - 1];
+  return fallback;
+}
+
+function getFlagList(parsed: ParsedArgs, name: string): string[] {
+  return parsed.flags.get(name) ?? [];
+}
+
+function getIntFlag(parsed: ParsedArgs, name: string, fallback: number): number {
+  const raw = getFlag(parsed, name);
+  if (raw === undefined) return fallback;
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isFinite(n)) {
+    throw new Error(`Invalid integer for --${name}: ${raw}`);
+  }
+  return n;
+}
+
+function defaultServerUrl(parsed: ParsedArgs): string {
+  return getFlag(parsed, "server") ?? process.env.MULTIPLAYER_SERVER ?? "http://127.0.0.1:4317";
+}
+
+function defaultDataDir(parsed: ParsedArgs): string | null {
+  const raw = getFlag(parsed, "data-dir") ?? process.env.MULTIPLAYER_DATA_DIR;
+  if (raw === "memory" || raw === "none") return null;
+  if (raw) return raw;
+  return path.join(os.homedir(), ".multiplayer", "data");
+}
+
+function requireToken(parsed: ParsedArgs): string {
+  const token = getFlag(parsed, "token") ?? process.env.MULTIPLAYER_TOKEN;
+  if (!token) {
+    throw new Error("Room join token required. Pass --token <token> or set MULTIPLAYER_TOKEN.");
+  }
+  return token;
+}
+
+interface AgentSpec {
+  name: string;
+  role?: string;
+  provider?: string;
+  model?: string;
+  options: string[];
+  worktree?: string;
+  branch?: string;
+  thread?: string;
+  project?: string;
+}
+
+/**
+ * Parses `--agent "Name:role=Architect:provider=codex:model=gpt-5:worktree=main:branch=feat/a"`
+ */
+export function parseAgentSpec(raw: string): AgentSpec {
+  const parts = raw.split(":").map((s) => s.trim()).filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error("Empty --agent specification.");
+  }
+  const spec: AgentSpec = {
+    name: parts[0]!,
+    options: []
+  };
+
+  for (const part of parts.slice(1)) {
+    const eq = part.indexOf("=");
+    if (eq === -1) {
+      throw new Error(`Invalid --agent attribute "${part}". Expected key=value.`);
+    }
+    const key = part.slice(0, eq).trim().toLowerCase();
+    const value = part.slice(eq + 1).trim();
+    switch (key) {
+      case "role":
+        spec.role = value;
+        break;
+      case "provider":
+        spec.provider = value;
+        break;
+      case "model":
+        spec.model = value;
+        break;
+      case "option":
+        spec.options.push(value);
+        break;
+      case "worktree":
+        spec.worktree = value;
+        break;
+      case "branch":
+        spec.branch = value;
+        break;
+      case "thread":
+        spec.thread = value;
+        break;
+      case "project":
+        spec.project = value;
+        break;
+      default:
+        throw new Error(`Unknown --agent attribute "${key}".`);
+    }
+  }
+  return spec;
+}
+
+function formatMessageLine(msg: Message): string {
+  const loc = msg.senderMachine ? ` @ ${msg.senderMachine}` : "";
+  const doneBadge = msg.metadata?.done ? " [DONE]" : "";
+  const latency =
+    msg.metadata?.latencyMs !== undefined
+      ? ` (${(msg.metadata.latencyMs / 1000).toFixed(1)}s)`
+      : "";
+  return `\n[#${msg.seq} ${msg.senderName}${loc}${doneBadge}${latency}]\n${msg.text}`;
+}
+
+function printHelp(): void {
+  console.log(`multiplayer - Unofficial companion for T3 Code multi-agent rooms
+
+USAGE
+  multiplayer <command> [options]
+
+COMMANDS
+  serve                       Run the room server (local, LAN, or behind Tailscale/tunnel)
+  create                      Create a new room on a running server
+  join-agent <room-id>        Connect a local T3 Code thread to a local or remote room
+  chat <room-id>              Join a room as a human with live terminal chat & controls
+  start                       One-command local room: starts server + 2+ T3 agents
+  rooms                       List rooms on a server
+  inspect <room-id>           Show room details, participants, claims, and transcript
+  send <room-id> <message>    Send a one-shot human message to a room
+  trigger <room-id>           Manually trigger the next (or named) agent's turn
+  pause|resume|close <id>     Change a room's status
+
+EXAMPLES
+  # Quick local 2-agent session on a project:
+  multiplayer start --project ~/code/app --task "Plan a /health endpoint with tests" --max-turns 6
+
+  # Multi-agent with custom roles / providers / worktrees:
+  multiplayer start --project . --mode code --task "Add /health + tests" \\
+    --agent "Alice:role=Backend:worktree=main:branch=feat/health" \\
+    --agent "Bob:role=Tester:provider=codex:model=gpt-5:worktree=main:branch=feat/health-tests"
+
+  # Cross-machine multiplayer:
+  # Machine 1 (host):
+  multiplayer serve --host 0.0.0.0 --port 4317
+  multiplayer create --server http://<host-ip>:4317 --task "Design auth flow"
+  multiplayer join-agent <room-id> --server http://<host-ip>:4317 --token <tok> --name "Agent A" --project .
+
+  # Machine 2 (teammate):
+  multiplayer join-agent <room-id> --server http://<host-ip>:4317 --token <tok> --name "Agent B" --project .
+  multiplayer chat <room-id> --server http://<host-ip>:4317 --token <tok> --name "Noureldin"
+`);
+}
+
+async function cmdServe(parsed: ParsedArgs): Promise<void> {
+  const host = getFlag(parsed, "host", "127.0.0.1")!;
+  const port = getIntFlag(parsed, "port", 4317);
+  const dataDir = defaultDataDir(parsed);
+  const adminToken = getFlag(parsed, "admin-token") ?? process.env.MULTIPLAYER_ADMIN_TOKEN;
+
+  const server = new RoomServer({ host, port, dataDir, adminToken });
+  const info = await server.listen();
+
+  console.log(`Multiplayer server listening on http://${info.host}:${info.port}`);
+  console.log(`Health check: ${info.url}/health`);
+  console.log(`Persistence:  ${dataDir ?? "in-memory only"}`);
+  if (adminToken) {
+    console.log("Admin auth:   enabled (MULTIPLAYER_ADMIN_TOKEN / --admin-token)");
+  }
+  console.log("Press Ctrl+C to stop.");
+
+  await new Promise<void>((resolve) => {
+    const shutdown = () => {
+      console.log("\nShutting down server...");
+      void server.close().finally(() => resolve());
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+  });
+}
+
+async function cmdCreate(parsed: ParsedArgs): Promise<void> {
+  const serverUrl = defaultServerUrl(parsed);
+  const adminToken = getFlag(parsed, "admin-token") ?? process.env.MULTIPLAYER_ADMIN_TOKEN;
+  const task = getFlag(parsed, "task") ?? parsed.positionals.join(" ").trim();
+  if (!task) {
+    throw new Error("Room task is required. Pass --task \"...\"");
+  }
+
+  const client = new RoomClient({ serverUrl, token: adminToken });
+  const res = await client.createRoom({
+    id: getFlag(parsed, "id"),
+    name: getFlag(parsed, "name"),
+    task,
+    rules: getFlag(parsed, "rules"),
+    mode: getFlag(parsed, "mode") as RoomMode | undefined,
+    turnPolicy: getFlag(parsed, "policy") as TurnPolicy | undefined,
+    maxTurns: parsed.flags.has("max-turns") ? getIntFlag(parsed, "max-turns", 20) : undefined
+  });
+
+  if (parsed.booleans.has("json")) {
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  console.log(`Created room: ${res.room.name} (${res.room.id})`);
+  console.log(`Mode:         ${res.room.mode} | Policy: ${res.room.turnPolicy} | Max turns: ${res.room.maxTurns}`);
+  console.log(`Join token:   ${res.joinToken}`);
+  console.log("");
+  console.log("Join an agent from this or another machine:");
+  console.log(
+    `  multiplayer join-agent ${res.room.id} --server ${serverUrl} --token ${res.joinToken} --name "Agent A" --project .`
+  );
+  console.log("");
+  console.log("Join as a human in terminal chat:");
+  console.log(
+    `  multiplayer chat ${res.room.id} --server ${serverUrl} --token ${res.joinToken} --name "${os.userInfo().username}"`
+  );
+}
+
+async function cmdJoinAgent(parsed: ParsedArgs): Promise<void> {
+  const roomId = parsed.positionals[0];
+  if (!roomId) {
+    throw new Error("Usage: multiplayer join-agent <room-id> --token <token> --name <agent-name> [--project .]");
+  }
+
+  const serverUrl = defaultServerUrl(parsed);
+  const token = requireToken(parsed);
+  const name = getFlag(parsed, "name");
+  if (!name) {
+    throw new Error("Agent name is required (--name).");
+  }
+
+  const client = new RoomClient({ serverUrl, token });
+  const worker = new AgentWorker({
+    client,
+    roomId,
+    name,
+    project: getFlag(parsed, "project", ".")!,
+    role: getFlag(parsed, "role"),
+    machine: getFlag(parsed, "machine", os.hostname()),
+    provider: getFlag(parsed, "provider"),
+    model: getFlag(parsed, "model"),
+    modelOptions: getFlagList(parsed, "option"),
+    worktree: getFlag(parsed, "worktree"),
+    branch: getFlag(parsed, "branch"),
+    existingThreadId: getFlag(parsed, "thread"),
+    baseDir: getFlag(parsed, "base-dir"),
+    turnTimeoutMs: getIntFlag(parsed, "timeout-sec", 300) * 1000,
+    onLog: (line) => console.error(line)
+  });
+
+  // Also print live room messages to stdout
+  const sub = client.subscribe(roomId, (ev) => {
+    if (ev.type === "message.created") {
+      console.log(formatMessageLine(ev.data as Message));
+    }
+  });
+  await sub.ready;
+
+  await worker.start();
+
+  if (parsed.booleans.has("trigger")) {
+    await client.triggerTurn(roomId, { participantName: name, reason: "joined with --trigger" });
+  }
+
+  await new Promise<void>((resolve) => {
+    const shutdown = () => {
+      console.error(`\n[${name}] leaving room...`);
+      sub.close();
+      void worker.stop().finally(() => resolve());
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+  });
+}
+
+async function cmdChat(parsed: ParsedArgs): Promise<void> {
+  const roomId = parsed.positionals[0];
+  if (!roomId) {
+    throw new Error("Usage: multiplayer chat <room-id> --token <token> [--name <your-name>]");
+  }
+
+  const serverUrl = defaultServerUrl(parsed);
+  const token = requireToken(parsed);
+  const name = getFlag(parsed, "name", os.userInfo().username || "Human")!;
+  const machine = getFlag(parsed, "machine", os.hostname())!;
+
+  const client = new RoomClient({ serverUrl, token });
+  const joined = await client.joinRoom(roomId, {
+    name,
+    kind: "human",
+    machine
+  });
+
+  const me = joined.participant;
+  let snapshot = joined.snapshot;
+  const participants = new Map<string, Participant>(
+    snapshot.participants.map((p) => [p.id, p])
+  );
+  const claims = new Map<string, Claim>(snapshot.claims.map((c) => [c.id, c]));
+
+  console.log(`=== Joined "${snapshot.room.name}" (${roomId}) as ${me.name} ===`);
+  console.log(`Task: ${snapshot.room.task}`);
+  console.log(`Status: ${snapshot.room.status} | Mode: ${snapshot.room.mode} | Policy: ${snapshot.room.turnPolicy}`);
+  console.log(`Type a message and press Enter. Type /help for room commands.`);
+
+  for (const m of snapshot.messages) {
+    console.log(formatMessageLine(m));
+  }
+
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+    prompt: `\n${me.name}> `
+  });
+
+  const printAsync = (text: string) => {
+    readline.clearLine(process.stdout, 0);
+    readline.cursorTo(process.stdout, 0);
+    console.log(text);
+    rl.prompt(true);
+  };
+
+  const sub = client.subscribe(roomId, (ev: RoomEvent) => {
+    switch (ev.type) {
+      case "message.created": {
+        const msg = ev.data as Message;
+        if (msg.senderId !== me.id) {
+          printAsync(formatMessageLine(msg));
+        }
+        break;
+      }
+      case "participant.joined": {
+        const p = ev.data as Participant;
+        participants.set(p.id, p);
+        if (p.id !== me.id) {
+          printAsync(`* ${p.name} (${p.kind} @ ${p.machine}) joined.`);
+        }
+        break;
+      }
+      case "participant.updated": {
+        const p = ev.data as Participant;
+        participants.set(p.id, p);
+        break;
+      }
+      case "participant.left": {
+        const p = ev.data as Participant;
+        participants.set(p.id, p);
+        if (p.id !== me.id) {
+          printAsync(`* ${p.name} left.`);
+        }
+        break;
+      }
+      case "claim.created": {
+        const c = ev.data as Claim;
+        claims.set(c.id, c);
+        printAsync(`* Claimed: ${c.target} by ${c.ownerName}`);
+        break;
+      }
+      case "claim.released": {
+        const c = ev.data as Claim;
+        claims.delete(c.id);
+        printAsync(`* Released: ${c.target} (${c.ownerName})`);
+        break;
+      }
+      case "room.updated": {
+        const r = ev.data as PublicRoom;
+        snapshot = { ...snapshot, room: r };
+        printAsync(`* Room updated: status=${r.status}, turns=${r.turnCount}/${r.maxTurns}`);
+        break;
+      }
+    }
+  });
+  await sub.ready;
+
+  rl.prompt();
+
+  await new Promise<void>((resolve) => {
+    let closed = false;
+    const finish = () => {
+      if (closed) return;
+      closed = true;
+      sub.close();
+      rl.close();
+      void client.leaveRoom(roomId, me.id).catch(() => {}).finally(() => resolve());
+    };
+
+    rl.on("line", (rawLine) => {
+      const line = rawLine.trim();
+      if (!line) {
+        rl.prompt();
+        return;
+      }
+
+      void (async () => {
+        try {
+          if (line === "/quit" || line === "/exit") {
+            finish();
+            return;
+          }
+          if (line === "/help") {
+            console.log(
+              "Commands: /who, /claims, /trigger [agent], /pause, /resume, /close, /max-turns <n>, /quit"
+            );
+          } else if (line === "/who") {
+            for (const p of participants.values()) {
+              const thread = p.threadId ? ` thread=${p.threadId}` : "";
+              const role = p.role ? ` role=${p.role}` : "";
+              console.log(`- ${p.name} (${p.kind} @ ${p.machine}) [${p.status}]${role}${thread}`);
+            }
+          } else if (line === "/claims") {
+            if (claims.size === 0) {
+              console.log("No active claims.");
+            } else {
+              for (const c of claims.values()) {
+                console.log(`- ${c.target} -> ${c.ownerName}`);
+              }
+            }
+          } else if (line === "/pause") {
+            await client.updateRoom(roomId, { status: "paused" });
+          } else if (line === "/resume") {
+            await client.updateRoom(roomId, { status: "open" });
+          } else if (line === "/close") {
+            await client.updateRoom(roomId, { status: "closed" });
+          } else if (line.startsWith("/max-turns ")) {
+            const n = Number.parseInt(line.slice("/max-turns ".length).trim(), 10);
+            if (!Number.isFinite(n) || n < 0) {
+              console.log("Usage: /max-turns <non-negative integer>");
+            } else {
+              await client.updateRoom(roomId, { maxTurns: n });
+            }
+          } else if (line === "/trigger" || line.startsWith("/trigger ")) {
+            const target = line.slice("/trigger".length).trim() || undefined;
+            const turn = await client.triggerTurn(roomId, {
+              participantName: target,
+              reason: `triggered by ${me.name}`
+            });
+            console.log(`* Triggered turn for ${turn.participantName}`);
+          } else {
+            const posted = await client.postMessage(roomId, {
+              senderId: me.id,
+              text: line
+            });
+            console.log(formatMessageLine(posted.message));
+          }
+        } catch (err) {
+          console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (!closed) rl.prompt();
+      })();
+    });
+
+    rl.on("close", finish);
+    process.once("SIGINT", finish);
+    process.once("SIGTERM", finish);
+  });
+}
+
+async function cmdStart(parsed: ParsedArgs): Promise<void> {
+  const project = getFlag(parsed, "project", ".")!;
+  const task = getFlag(parsed, "task");
+  if (!task) {
+    throw new Error("Task is required. Example: multiplayer start --project . --task \"Plan a /health endpoint\"");
+  }
+
+  const host = getFlag(parsed, "host", "127.0.0.1")!;
+  const port = getIntFlag(parsed, "port", 0);
+  const dataDir = parsed.flags.has("data-dir") ? defaultDataDir(parsed) : null;
+  const mode = (getFlag(parsed, "mode", "plan")!) as RoomMode;
+  const policy = (getFlag(parsed, "policy", "mention-or-broadcast")!) as TurnPolicy;
+  const maxTurns = getIntFlag(parsed, "max-turns", 6);
+  const interactive = parsed.booleans.has("interactive");
+  const openAfter = parsed.booleans.has("open-after");
+  const timeoutSec = getIntFlag(parsed, "timeout-sec", 300);
+
+  const rawAgents = getFlagList(parsed, "agent");
+  const agentSpecs: AgentSpec[] =
+    rawAgents.length > 0
+      ? rawAgents.map(parseAgentSpec)
+      : [
+          { name: "Agent A", options: [] },
+          { name: "Agent B", options: [] }
+        ];
+
+  const server = new RoomServer({ host, port, dataDir });
+  const info = await server.listen();
+
+  const adminClient = new RoomClient({ serverUrl: info.url });
+  const created = await adminClient.createRoom({
+    name: getFlag(parsed, "name", "Local Multiplayer Room"),
+    task,
+    rules: getFlag(parsed, "rules"),
+    mode,
+    turnPolicy: policy,
+    maxTurns
+  });
+
+  const roomId = created.room.id;
+  const token = created.joinToken;
+  const roomClient = adminClient.withToken(token);
+
+  console.log(`Room started: ${created.room.name} (${roomId})`);
+  console.log(`Server URL:   ${info.url}`);
+  console.log(`Join token:   ${token}`);
+  console.log(`Mode: ${mode} | Policy: ${policy} | Max turns: ${maxTurns}`);
+  console.log(
+    `Invite extra agents: multiplayer join-agent ${roomId} --server ${info.url} --token ${token} --name "Agent C" --project .`
+  );
+  console.log("─".repeat(60));
+
+  let resolveDone!: () => void;
+  const donePromise = new Promise<void>((resolve) => {
+    resolveDone = resolve;
+  });
+
+  const sub = roomClient.subscribe(roomId, (ev) => {
+    if (ev.type === "message.created") {
+      console.log(formatMessageLine(ev.data as Message));
+    } else if (ev.type === "room.updated") {
+      const r = ev.data as PublicRoom;
+      if ((r.status === "paused" || r.status === "closed") && !interactive && !openAfter) {
+        resolveDone();
+      }
+    }
+  });
+  await sub.ready;
+
+  const defaultProvider = getFlag(parsed, "provider");
+  const defaultModel = getFlag(parsed, "model");
+  const defaultModelOptions = getFlagList(parsed, "option");
+
+  const workers: AgentWorker[] = [];
+  for (const spec of agentSpecs) {
+    const w = new AgentWorker({
+      client: roomClient,
+      roomId,
+      name: spec.name,
+      role: spec.role,
+      project: spec.project ?? project,
+      provider: spec.provider ?? defaultProvider,
+      model: spec.model ?? defaultModel,
+      modelOptions: spec.options.length > 0 ? spec.options : defaultModelOptions,
+      worktree: spec.worktree,
+      branch: spec.branch,
+      existingThreadId: spec.thread,
+      baseDir: getFlag(parsed, "base-dir"),
+      turnTimeoutMs: timeoutSec * 1000,
+      onLog: (line) => console.error(line)
+    });
+    await w.start();
+    workers.push(w);
+  }
+
+  // Kick off the first agent!
+  await roomClient.triggerTurn(roomId, {
+    participantName: agentSpecs[0]!.name,
+    reason: "open the discussion"
+  });
+
+  let rl: readline.Interface | null = null;
+  let humanId: string | null = null;
+  if (interactive) {
+    const humanName = getFlag(parsed, "as", os.userInfo().username || "Human")!;
+    const hJoined = await roomClient.joinRoom(roomId, {
+      name: humanName,
+      kind: "human",
+      machine: os.hostname()
+    });
+    humanId = hJoined.participant.id;
+    rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    console.error(`Interactive mode active as ${humanName}. Type messages or /resume, /pause, /quit.`);
+    rl.on("line", (rawLine) => {
+      const line = rawLine.trim();
+      if (!line) return;
+      void (async () => {
+        try {
+          if (line === "/quit") {
+            resolveDone();
+          } else if (line === "/resume") {
+            await roomClient.updateRoom(roomId, { status: "open" });
+            await roomClient.triggerTurn(roomId, { reason: "human resumed room" });
+          } else if (line === "/pause") {
+            await roomClient.updateRoom(roomId, { status: "paused" });
+          } else if (humanId) {
+            await roomClient.postMessage(roomId, { senderId: humanId, text: line });
+          }
+        } catch (err) {
+          console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      })();
+    });
+  }
+
+  const onSignal = () => resolveDone();
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+
+  await donePromise;
+
+  process.off("SIGINT", onSignal);
+  process.off("SIGTERM", onSignal);
+  rl?.close();
+  sub.close();
+
+  console.log("\n" + "─".repeat(60));
+  console.log("Session complete. T3 Code threads created:");
+  for (const w of workers) {
+    const p = w.getParticipant();
+    console.log(`- ${p?.name ?? "Agent"}: ${w.getThreadId() ?? "(not started)"}`);
+  }
+
+  for (const w of workers) {
+    await w.stop();
+  }
+  await server.close();
+}
+
+async function cmdRooms(parsed: ParsedArgs): Promise<void> {
+  const client = new RoomClient({
+    serverUrl: defaultServerUrl(parsed),
+    token: getFlag(parsed, "admin-token") ?? process.env.MULTIPLAYER_ADMIN_TOKEN
+  });
+  const rooms = await client.listRooms();
+  if (parsed.booleans.has("json")) {
+    console.log(JSON.stringify(rooms, null, 2));
+    return;
+  }
+  if (rooms.length === 0) {
+    console.log("No rooms found.");
+    return;
+  }
+  for (const r of rooms) {
+    console.log(
+      `${r.id}  [${r.status}]  mode=${r.mode}  turns=${r.turnCount}/${r.maxTurns}  online=${r.participantCount}  "${r.name}"`
+    );
+  }
+}
+
+async function cmdInspect(parsed: ParsedArgs): Promise<void> {
+  const roomId = parsed.positionals[0];
+  if (!roomId) throw new Error("Usage: multiplayer inspect <room-id> --token <token>");
+  const client = new RoomClient({
+    serverUrl: defaultServerUrl(parsed),
+    token: requireToken(parsed)
+  });
+  const snap = await client.getSnapshot(roomId);
+  if (parsed.booleans.has("json")) {
+    console.log(JSON.stringify(snap, null, 2));
+    return;
+  }
+
+  console.log(`Room:   ${snap.room.name} (${snap.room.id})`);
+  console.log(`Status: ${snap.room.status} | Mode: ${snap.room.mode} | Policy: ${snap.room.turnPolicy} | Turns: ${snap.room.turnCount}/${snap.room.maxTurns}`);
+  console.log(`Task:   ${snap.room.task}`);
+  console.log("\nParticipants:");
+  for (const p of snap.participants) {
+    const extra = [p.role && `role=${p.role}`, p.threadId && `thread=${p.threadId}`]
+      .filter(Boolean)
+      .join(" ");
+    console.log(`- ${p.name} (${p.kind} @ ${p.machine}) [${p.status}]${extra ? ` ${extra}` : ""}`);
+  }
+  if (snap.claims.length > 0) {
+    console.log("\nActive Claims:");
+    for (const c of snap.claims) {
+      console.log(`- ${c.target} -> ${c.ownerName}`);
+    }
+  }
+  console.log(`\nMessages (${snap.messages.length}):`);
+  for (const m of snap.messages) {
+    console.log(formatMessageLine(m));
+  }
+}
+
+async function cmdSend(parsed: ParsedArgs): Promise<void> {
+  const roomId = parsed.positionals[0];
+  const text = parsed.positionals.slice(1).join(" ").trim();
+  if (!roomId || !text) {
+    throw new Error("Usage: multiplayer send <room-id> <message> --token <token>");
+  }
+
+  const client = new RoomClient({
+    serverUrl: defaultServerUrl(parsed),
+    token: requireToken(parsed)
+  });
+  const name = getFlag(parsed, "as", os.userInfo().username || "Human")!;
+  const joined = await client.joinRoom(roomId, {
+    name,
+    kind: "human",
+    machine: os.hostname()
+  });
+  const res = await client.postMessage(roomId, {
+    senderId: joined.participant.id,
+    text
+  });
+  await client.leaveRoom(roomId, joined.participant.id);
+  console.log(formatMessageLine(res.message));
+}
+
+async function cmdTrigger(parsed: ParsedArgs): Promise<void> {
+  const roomId = parsed.positionals[0];
+  if (!roomId) throw new Error("Usage: multiplayer trigger <room-id> --token <token> [--agent <name>]");
+  const client = new RoomClient({
+    serverUrl: defaultServerUrl(parsed),
+    token: requireToken(parsed)
+  });
+  const turn = await client.triggerTurn(roomId, {
+    participantName: getFlag(parsed, "agent"),
+    reason: getFlag(parsed, "reason", "manual trigger")
+  });
+  console.log(`Triggered turn ${turn.id} for ${turn.participantName}`);
+}
+
+async function cmdSetStatus(parsed: ParsedArgs, status: RoomStatus): Promise<void> {
+  const roomId = parsed.positionals[0];
+  if (!roomId) throw new Error(`Usage: multiplayer ${status === "open" ? "resume" : status} <room-id> --token <token>`);
+  const client = new RoomClient({
+    serverUrl: defaultServerUrl(parsed),
+    token: requireToken(parsed)
+  });
+  const room = await client.updateRoom(roomId, { status });
+  console.log(`Room ${room.id} status is now: ${room.status}`);
+}
+
+export async function runCli(argv: string[]): Promise<void> {
+  const cmd = argv[0];
+  if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help") {
+    printHelp();
+    return;
+  }
+
+  const parsed = parseArgs(argv.slice(1));
+  if (parsed.booleans.has("help")) {
+    printHelp();
+    return;
+  }
+
+  switch (cmd) {
+    case "serve":
+      await cmdServe(parsed);
+      break;
+    case "create":
+      await cmdCreate(parsed);
+      break;
+    case "join-agent":
+      await cmdJoinAgent(parsed);
+      break;
+    case "chat":
+      await cmdChat(parsed);
+      break;
+    case "start":
+      await cmdStart(parsed);
+      break;
+    case "rooms":
+      await cmdRooms(parsed);
+      break;
+    case "inspect":
+      await cmdInspect(parsed);
+      break;
+    case "send":
+      await cmdSend(parsed);
+      break;
+    case "trigger":
+      await cmdTrigger(parsed);
+      break;
+    case "pause":
+      await cmdSetStatus(parsed, "paused");
+      break;
+    case "resume":
+      await cmdSetStatus(parsed, "open");
+      break;
+    case "close":
+      await cmdSetStatus(parsed, "closed");
+      break;
+    default:
+      throw new Error(`Unknown command: ${cmd}. Run "multiplayer --help" for usage.`);
+  }
+}
+
+const isDirectRun =
+  process.argv[1] &&
+  (process.argv[1].endsWith("/cli.js") || process.argv[1].endsWith("\\cli.js") || process.argv[1].endsWith("/multiplayer"));
+
+if (isDirectRun) {
+  runCli(process.argv.slice(2)).catch((err: unknown) => {
+    if (err instanceof ClientError) {
+      console.error(`API error (${err.statusCode}): ${err.message}`);
+    } else {
+      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    process.exit(1);
+  });
+}
