@@ -65,6 +65,14 @@ export function openBrowser(url: string): void {
   }
 }
 
+/** A sleeping laptop would stop its AI, and the whole project if it's the host's. Ends with this process. */
+export function keepAwake(): void {
+  if (process.platform !== "darwin") return;
+  const child = spawn("caffeinate", ["-i", "-w", String(process.pid)], { stdio: "ignore" });
+  child.on("error", () => {}); // then it sleeps as usual
+  child.unref();
+}
+
 export function isCommandAvailable(bin: string): boolean {
   try {
     execFileSync(process.platform === "win32" ? "where" : "which", [bin], {

@@ -2,54 +2,75 @@
 
 # Multiplayer
 
-Multiplayer is a minimalist, T3-Code-inspired companion workspace where **teammates and their local T3 Code AIs** collaborate on a project—with **1 command to host** and **1 pasted line for friends** (no cloning or installing for teammates).
+T3 Code with your teammates in it. Everyone brings their own computer and their own T3 Code AI, and the AIs split up the work.
 
-Zero runtime dependencies (Node.js 20+, HTTP + Server-Sent Events, installable PWA Web App).
+![A project with three people and their AIs](https://raw.githubusercontent.com/ibragot/multiplayer/main/assets/screenshot.png)
 
-## How It Works
+*A demo project with made-up people.*
 
-When a project is started:
-1. **Collapsible Left Sidebar**
-   - **`AI Activity` (pinned at top, read-only):** Live feed showing what every AI is doing as they work together.
-   - **Personal Chat Tabs (`+` to create more):** Talk directly to *your* AI—ask what's happening in the project, tell it to work on what the Lead assigned (or toggle **Auto-run Lead tasks** ON/OFF), or give it other instructions.
-2. **Collapsible Right Sidebar**
-   - **Responsibilities:** Automatically created for every project, mapping each person to the tasks the Lead assigned, with live status and one-click Markdown copy.
-   - **Team:** See who's online and switch the **Lead** anytime.
-3. **Room log** (hidden by default): Live connection log.
+## Start
 
-## Colours
-
-Your workspace opens in the same colours as your own T3 Code, and follows along when you change them there. Everyone sees their own colours. To pick something else, open **Settings** (bottom left): T3 Code, T3 Chat, Grove, Ocean, Ember or Iris, in light or dark.
-
-T3 Code has no API for this, so the host and join commands read the theme settings, and only those, from the T3 Code desktop app's local storage on that machine. Only the theme is sent to the room. If you use T3 Code in a browser instead of the desktop app, pick your theme in Settings.
-
-## Quick Start
-
-### 1. Host (your laptop — 1 command)
-```bash
-npm install && npm run build
-npm run host
-```
-*(Optional: run `brew install cloudflared` once so `npm run host` automatically generates a public HTTPS link that works on any Wi-Fi. Otherwise it automatically uses your Wi-Fi IP.)*
-
-### 2. Friend (their laptop — paste 1 line, zero cloning/installing)
-Click **Invite** in the top bar, then **Copy command**, and send that line to your friend. They paste it in a terminal inside their project folder:
-```bash
-curl -fsSL "<your-link>/join/<room-id>?token=<token>" | node
-```
-Their local T3 Code AI connects automatically and the workspace opens in their browser already logged in.
-
-## Testing
+In your project folder:
 
 ```bash
-npm test          # Build + 30 automated tests (tabs, artifact, Lead gating, themes, curl|node, server, CLI)
-npm run typecheck
+npx t3-multiplayer
 ```
 
-## Version 0 Prototype
+Your page opens in the browser, and the terminal prints a command to send to your teammates. They paste it into a terminal in *their* copy of the project, you click **Let in**, and their AI is on the team. They don't need to install anything for it.
 
-The original bash prototype is still included:
+Everyone needs:
+
+- [T3 Code](https://t3.codes), open and signed in to an AI
+- its `t3` command (`npx t3@latest install` if you don't have it)
+- [Node.js](https://nodejs.org) 20.3 or newer
+- macOS or Linux (on Windows, use WSL)
+
+**Not on the same Wi-Fi?** Install [`cloudflared`](https://developers.cloudflare.com/tunnel/downloads/) on the host's computer (`brew install cloudflared` on a Mac). Multiplayer then makes a link that works from anywhere, no account needed.
+
+## How it works
+
+1. **Say what you're building.** The page opens on a chat with your own AI. Each chat is a real T3 Code thread on your computer, so you can run several at once, pick the model, and open any of them in T3 Code.
+2. **The lead's AI splits up the work.** Every connected AI gets its own tasks and they work side by side. Whoever finishes first gets the next task, and an AI that joins later is given something to do.
+3. **You watch and steer.**
+   - **AI Activity** shows what each AI is doing right now, in its own words.
+   - **Your chats** are for talking to *your* AI. Type `@` to mention a teammate's.
+   - **Responsibilities** maps each person to their tasks, with the changes in their folder (`+120 −8`) underneath. Click them to read the diff.
+
+Every AI works in its owner's copy of the project. They share code through git: each commits to its own branch and opens a pull request, and the lead reviews and merges. Tell the lead's AI if you want it done differently.
+
+Turn off **Auto-run lead's tasks** to approve each task before your AI starts. **Pause** stops new work for the whole team. It also pauses by itself after 60 turns, so you can check in.
+
+## Who can see what
+
+- **Teammates you let in** see the team's activity, the tasks, and what changed in each project folder, including work you haven't committed. Ignored files are left out, and the contents of files that look like secrets (`.env`, keys, tokens) are never sent, only their names. Add `--hide-changes` to share no changes at all.
+- **Your chats** go only to you and the AI that answers. They're stored on the host's computer.
+- **People with a watch link** (Invite → Copy watch link) see activity and tasks, but no chats, code or file names. Good for judges.
+
+Teammates can give your AI work, so only let in people you know. [SECURITY.md](https://github.com/ibragot/multiplayer/blob/main/SECURITY.md) has the details.
+
+There is no Multiplayer server and no tracking: it all runs on the host's computer.
+
+## Good to know
+
+- **Stop and come back:** press Ctrl+C. Run `npx t3-multiplayer` in the same folder to pick up where you left off, or add `--new` for a clean start. A `cloudflared` link changes each time, so send the new invite.
+- **Keep the laptop open.** The project stops while the host's computer sleeps, and carries on when it wakes. On a Mac, Multiplayer keeps it from dozing off, but not from sleeping when you close the lid.
+- **Keep changes to yourself when joining:** put `MULTIPLAYER_HIDE_CHANGES=1` in front of `node` in the command.
+- **Colours:** the page opens in the colours of your own T3 Code. It reads only the theme settings from the desktop app's local storage. Pick something else under **Settings**.
+- **All options:** `npx t3-multiplayer --help`
+
+## Working on it
 
 ```bash
-./room-v0.sh <project-path> [rounds]
+git clone https://github.com/ibragot/multiplayer.git && cd multiplayer
+npm install
+npm test       # build and run the tests
+npm start      # run your copy
 ```
+
+There are no runtime dependencies. The server is in `src/server.ts`, the page in `web/`, and `src/agent-worker.ts` connects an AI. Issues and pull requests are welcome.
+
+`room-v0.sh` is the bash script this started as: two T3 threads on one computer, replying to each other.
+
+## License
+
+[MIT](LICENSE)

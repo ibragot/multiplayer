@@ -178,7 +178,9 @@ describe("RoomServer HTTP API, auth, persistence & claims", () => {
     await sub.ready;
 
     await client.leaveRoom(room.id, c.id);
-    await new Promise((r) => setTimeout(r, 50));
+    for (let i = 0; i < 200 && !events.some((e) => e.type === "turn.assigned"); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
     sub.close();
 
     const reassigned = events.find((e) => e.type === "turn.assigned");
@@ -193,7 +195,7 @@ describe("RoomServer HTTP API, auth, persistence & claims", () => {
     const snap = await client.getSnapshot(room.id);
     assert.equal(snap.room.status, "paused");
     assert.equal(snap.room.turnCount, 4);
-    assert.ok(snap.messages.some((m) => m.senderKind === "system" && m.text.includes("Max turns reached")));
+    assert.ok(snap.messages.some((m) => m.senderKind === "system" && m.text.includes("paused for you to check in")));
   });
 
   it("auto-pauses the room when all eligible agents pass or fail", async () => {
@@ -215,6 +217,6 @@ describe("RoomServer HTTP API, auth, persistence & claims", () => {
     const snap = await client.getSnapshot(room.id);
     assert.equal(snap.room.status, "paused");
     assert.ok(snap.messages.some((m) => m.text.includes("simulated failure")));
-    assert.ok(snap.messages.some((m) => m.text.includes("All eligible agents passed")));
+    assert.ok(snap.messages.some((m) => m.text.includes("so they paused")));
   });
 });

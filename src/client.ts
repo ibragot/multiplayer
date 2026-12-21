@@ -1,4 +1,5 @@
 import {
+  AccessInfo,
   ChatTab,
   ChatTabMessage,
   Claim,
@@ -10,6 +11,7 @@ import {
   HeartbeatRequest,
   JoinRoomRequest,
   JoinRoomResponse,
+  EventsResponse,
   Message,
   Participant,
   PostMessageRequest,
@@ -22,7 +24,9 @@ import {
   TriggerTurnRequest,
   TurnAssignment,
   UpdateParticipantRequest,
+  PutChangesRequest,
   UpdateRoomRequest,
+  UpdateTabRequest,
   UpdateTaskRequest
 } from "./protocol.js";
 
@@ -47,8 +51,14 @@ export interface EventSubscription {
 }
 
 export interface SubscribeOptions {
-  afterSeq?: number;
+  /** Counts as online for as long as this keeps listening. */
+  participantId?: string;
+  /** Replay everything after this event first (see `JoinRoomResponse.lastEventId`). */
+  lastEventId?: string;
   reconnect?: boolean;
+  onOpen?: () => void;
+  /** Too much was missed to replay it: fetch a fresh snapshot. */
+  onReset?: () => void;
   onError?: (err: Error) => void;
 }
 
@@ -69,22 +79,15 @@ export class RoomClient {
     return new RoomClient({ serverUrl: this.serverUrl, token });
   }
 
-  private headers(extra?: Record<string, string>): Record<string, string> {
-    const h: Record<string, string> = {
-      ...extra
-    };
-    if (this.token) {
-      h["Authorization"] = `Bearer ${this.token}`;
-    }
-    return h;
-  }
-
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
-    const headers = this.headers(body !== undefined ? { "Content-Type": "application/json" } : {});
+  private async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+    const headers: Record<string, string> = {};
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (this.token) headers["Authorization"] = `Bearer ${this.token}`;
     const res = await fetch(`${this.serverUrl}${path}`, {
       method,
       headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal
     });
 
     const text = await res.text();
@@ -130,6 +133,29 @@ export class RoomClient {
     if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
     const qs = params.toString();
     return this.request("GET", `/rooms/${encodeURIComponent(roomId)}${qs ? `?${qs}` : ""}`);
+  }
+
+  /** What this client's key can do. */
+  async getAccess(roomId: string): Promise<AccessInfo> {
+    return this.request("GET", `/rooms/${encodeURIComponent(roomId)}/access`);
+  }
+
+  /** Ask to be let in. The key works once the owner agrees. */
+  async requestAccess(roomId: string, name: string): Promise<{ key: string; name: string }> {
+    return this.request("POST", `/rooms/${encodeURIComponent(roomId)}/access`, { name });
+  }
+
+  async answerRequest(roomId: string, requestId: string, allow: boolean): Promise<void> {
+    await this.request("POST", `/rooms/${encodeURIComponent(roomId)}/access/${encodeURIComponent(requestId)}`, { allow });
+  }
+
+  async removeMember(roomId: string, memberId: string): Promise<AccessInfo> {
+    return this.request("DELETE", `/rooms/${encodeURIComponent(roomId)}/access/${encodeURIComponent(memberId)}`);
+  }
+
+  /** Replaces the invite and watch links. */
+  async resetLinks(roomId: string): Promise<AccessInfo> {
+    return this.request("DELETE", `/rooms/${encodeURIComponent(roomId)}/access/links`);
   }
 
   async updateRoom(roomId: string, patch: UpdateRoomRequest): Promise<PublicRoom> {
@@ -266,6 +292,15 @@ export class RoomClient {
     return res.tab;
   }
 
+  async updateTab(roomId: string, tabId: string, patch: UpdateTabRequest): Promise<void> {
+    await this.request("PATCH", `/rooms/${encodeURIComponent(roomId)}/tabs/${encodeURIComponent(tabId)}`, patch);
+  }
+
+  /** Share what changed in an AI's project folder. */
+  async putChanges(roomId: string, participantId: string, body: PutChangesRequest): Promise<void> {
+    await this.request("PUT", `/rooms/${encodeURIComponent(roomId)}/participants/${encodeURIComponent(participantId)}/changes`, body);
+  }
+
   async deleteTab(roomId: string, tabId: string): Promise<ChatTab> {
     const res = await this.request<{ tab: ChatTab }>(
       "DELETE",
@@ -286,152 +321,74 @@ export class RoomClient {
     );
   }
 
+  /** Listens for what happens in the project, one long request after another. */
   subscribe(
     roomId: string,
     onEvent: (event: RoomEvent) => void,
     opts: SubscribeOptions = {}
   ): EventSubscription {
-    let closed = false;
-    let currentAbort: AbortController | null = null;
-    let lastEventId: string | undefined = undefined;
+    const abort = new AbortController();
+    let after = opts.lastEventId;
     let backoffMs = 500;
-    const reconnect = opts.reconnect ?? true;
+    let connected = false;
 
     let resolveReady!: () => void;
     let rejectReady!: (err: Error) => void;
-    let readySettled = false;
-
     const ready = new Promise<void>((resolve, reject) => {
       resolveReady = resolve;
       rejectReady = reject;
     });
+    // Whoever cares awaits it; otherwise onError is enough.
+    ready.catch(() => {});
 
-    const settleReady = (err?: Error) => {
-      if (readySettled) return;
-      readySettled = true;
-      if (err) rejectReady(err);
-      else resolveReady();
+    const opened = () => {
+      backoffMs = 500;
+      if (connected) return;
+      connected = true;
+      resolveReady();
+      opts.onOpen?.();
     };
 
     const run = async () => {
-      while (!closed) {
-        const abort = new AbortController();
-        currentAbort = abort;
-
+      while (!abort.signal.aborted) {
+        const query = new URLSearchParams();
+        if (opts.participantId) query.set("participant", opts.participantId);
+        if (after) query.set("after", after);
+        // A first quick answer shows that we're through; from then on the server holds on for news.
+        if (!connected) query.set("wait", "0");
         try {
-          const params = new URLSearchParams();
-          if (!lastEventId && opts.afterSeq !== undefined) {
-            params.set("after", String(opts.afterSeq));
-          }
-          const qs = params.toString();
-          const url = `${this.serverUrl}/rooms/${encodeURIComponent(roomId)}/events${qs ? `?${qs}` : ""}`;
-          const headers = this.headers({
-            Accept: "text/event-stream",
-            ...(lastEventId ? { "Last-Event-ID": lastEventId } : {})
-          });
-
-          const res = await fetch(url, {
-            method: "GET",
-            headers,
-            signal: abort.signal
-          });
-
-          if (!res.ok || !res.body) {
-            const errText = await res.text().catch(() => "");
-            const err = new ClientError(res.status, errText || `SSE HTTP ${res.status}`);
-            // Auth / NotFound errors should not retry forever
-            if (res.status === 401 || res.status === 403 || res.status === 404) {
-              settleReady(err);
-              opts.onError?.(err);
-              return;
-            }
-            throw err;
-          }
-
-          backoffMs = 500;
-          settleReady();
-
-          const reader = res.body.getReader();
-          const decoder = new TextDecoder("utf-8");
-          let buffer = "";
-
-          while (!closed) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-
-            // Normalize CRLF -> LF for clean frame splitting
-            buffer = buffer.replace(/\r\n/g, "\n");
-            let boundary: number;
-            while ((boundary = buffer.indexOf("\n\n")) !== -1) {
-              const rawFrame = buffer.slice(0, boundary);
-              buffer = buffer.slice(boundary + 2);
-              this.processSseFrame(rawFrame, (ev) => {
-                if (ev.id && !ev.id.startsWith("replay-")) {
-                  lastEventId = ev.id;
-                }
-                onEvent(ev);
-              });
-            }
-          }
+          const news = await this.request<EventsResponse>(
+            "GET",
+            `/rooms/${encodeURIComponent(roomId)}/events?${query}`,
+            undefined,
+            AbortSignal.any([abort.signal, AbortSignal.timeout(60_000)])
+          );
+          if (abort.signal.aborted) return;
+          opened();
+          after = news.lastEventId;
+          if (news.reset) opts.onReset?.();
+          for (const event of news.events) onEvent(event);
+          continue;
         } catch (err) {
-          if (closed) return;
+          if (abort.signal.aborted) return;
           const error = err instanceof Error ? err : new Error(String(err));
-          if (!reconnect) {
-            settleReady(error);
-            opts.onError?.(error);
-            return;
-          }
+          connected = false;
           opts.onError?.(error);
+          const refused = error instanceof ClientError && [401, 403, 404].includes(error.statusCode);
+          if (refused || opts.reconnect === false) return rejectReady(error);
         }
-
-        if (closed || !reconnect) return;
         await new Promise((r) => setTimeout(r, backoffMs));
         backoffMs = Math.min(backoffMs * 2, 5000);
       }
     };
-
     void run();
 
     return {
       ready,
       close() {
-        closed = true;
-        currentAbort?.abort();
-        settleReady();
+        abort.abort();
+        resolveReady();
       }
     };
-  }
-
-  private processSseFrame(frame: string, onEvent: (event: RoomEvent) => void): void {
-    const lines = frame.split("\n");
-    const dataLines: string[] = [];
-    let id: string | undefined;
-
-    for (const line of lines) {
-      if (!line || line.startsWith(":")) continue;
-      const colonIdx = line.indexOf(":");
-      const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
-      let value = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
-      if (value.startsWith(" ")) value = value.slice(1);
-
-      if (field === "id") {
-        id = value;
-      } else if (field === "data") {
-        dataLines.push(value);
-      }
-    }
-
-    if (dataLines.length === 0) return;
-    const rawData = dataLines.join("\n");
-    try {
-      const parsed = JSON.parse(rawData) as RoomEvent;
-      if (id && !parsed.id) {
-        parsed.id = id;
-      }
-      onEvent(parsed);
-    } catch {
-      // Ignore malformed SSE payloads
-    }
   }
 }

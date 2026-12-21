@@ -17,12 +17,43 @@ export interface Room {
   maxTurns: number;
   turnCount: number;
   status: RoomStatus;
+  /** The owner's key: full control over the project. */
   joinToken: string;
+  /** Only good for asking to be let in. */
+  inviteToken: string;
+  /** Read-only: the team's activity and tasks, without chats, diffs or machine details. */
+  watchToken: string;
   createdAt: string;
   updatedAt: string;
 }
 
-export type PublicRoom = Omit<Room, "joinToken">;
+export type PublicRoom = Omit<Room, "joinToken" | "inviteToken" | "watchToken">;
+
+/** Someone the owner let in. Their key covers both their AI and their page. */
+export interface Member {
+  id: string;
+  name: string;
+}
+
+export interface AccessRequest extends Member {
+  requestedAt: string;
+}
+
+export type AccessRole = "owner" | "member" | "pending" | "declined" | "invited" | "watcher";
+
+/** What a key can do. Which fields are present depends on the role. */
+export interface AccessInfo {
+  role: AccessRole;
+  roomName: string;
+  /** The name the team knows this person by. */
+  name?: string;
+  inviteToken?: string;
+  watchToken?: string;
+  /** Where teammates reach the project, if that differs from the address in use. */
+  shareUrl?: string;
+  requests?: AccessRequest[];
+  members?: Member[];
+}
 
 export interface T3ThemeSlot {
   /** Built-in theme id ("t3-code", "ocean", ...) or the id of a custom theme. */
@@ -40,6 +71,40 @@ export interface T3ThemeInfo {
   dark: T3ThemeSlot;
 }
 
+/** What an AI is doing right now, in team work or in one chat. Present only while it is working. */
+export interface AgentActivity {
+  startedAt: string;
+  /** Notes the AI wrote while working, oldest first. */
+  steps: string[];
+  /** The AI is waiting for its owner to answer something in T3 Code. */
+  needsInput?: boolean;
+}
+
+export interface ActivityUpdate {
+  text?: string;
+  needsInput?: boolean;
+}
+
+export interface ModelChoice {
+  provider: string;
+  model: string;
+}
+
+export interface ChangedFile {
+  path: string;
+  added: number;
+  removed: number;
+  isNew?: boolean;
+}
+
+/** What differs in an AI's project folder from the shared history. */
+export interface ChangesSummary {
+  branch?: string;
+  /** What it is compared with, such as "origin/main". */
+  base?: string;
+  files: ChangedFile[];
+}
+
 export interface Participant {
   id: string;
   roomId: string;
@@ -49,10 +114,20 @@ export interface Participant {
   ownerName?: string;
   autoAcceptLead?: boolean;
   t3Theme?: T3ThemeInfo;
+  /** Whose key this person or AI joined with. Missing for the owner's own. */
+  memberId?: string;
+  /** Since when this AI has been answering in a private chat. */
+  chattingSince?: string;
   machine: string;
   provider?: string;
   model?: string;
   threadId?: string;
+  /** Opens the AI's thread in T3 Code. */
+  threadUrl?: string;
+  activity?: AgentActivity;
+  changes?: ChangesSummary;
+  /** Models used before in this project on the AI's machine. */
+  models?: ModelChoice[];
   worktree?: string;
   branch?: string;
   status: ParticipantStatus;
@@ -66,6 +141,12 @@ export interface MessageMetadata {
   latencyMs?: number;
   claims?: string[];
   releases?: string[];
+  /** Worth knowing, but says nothing about how the work is going. */
+  aside?: boolean;
+  /** The AI could not answer; the text says why. */
+  error?: boolean;
+  /** The AI a system message is about. */
+  participantId?: string;
 }
 
 export interface Message {
@@ -125,6 +206,11 @@ export interface ChatTab {
   ownerName: string;
   agentId?: string;
   agentName?: string;
+  /** Every chat is a T3 Code thread of its own. */
+  threadId?: string;
+  threadUrl?: string;
+  model?: ModelChoice;
+  activity?: AgentActivity;
   messages: ChatTabMessage[];
   createdAt: string;
   updatedAt: string;
@@ -191,13 +277,17 @@ export type RoomEventType =
   | "participant.joined"
   | "participant.updated"
   | "participant.left"
+  | "participant.removed"
+  | "access.updated"
   | "message.created"
   | "claim.created"
   | "claim.released"
   | "task.created"
   | "task.updated"
+  | "task.deleted"
   | "tab.created"
   | "tab.deleted"
+  | "tab.updated"
   | "tab.message"
   | "tab.turn.assigned"
   | "artifact.updated"
@@ -209,6 +299,15 @@ export interface RoomEvent<T = unknown> {
   roomId: string;
   timestamp: string;
   data: T;
+}
+
+export interface EventsResponse {
+  events: RoomEvent[];
+  /** Ask for what comes after this one next. */
+  lastEventId: string;
+  now: string;
+  /** Too much was missed to replay it: fetch a fresh snapshot. */
+  reset?: boolean;
 }
 
 export interface CreateRoomRequest {
@@ -257,10 +356,30 @@ export interface JoinRoomRequest {
 export interface UpdateParticipantRequest {
   status?: ParticipantStatus;
   threadId?: string;
+  threadUrl?: string;
+  activity?: ActivityUpdate;
+  provider?: string;
+  model?: string;
+  models?: ModelChoice[];
   role?: string;
   ownerName?: string;
   autoAcceptLead?: boolean;
   t3Theme?: T3ThemeInfo;
+}
+
+export interface UpdateTabRequest {
+  title?: string;
+  threadId?: string;
+  threadUrl?: string;
+  model?: ModelChoice;
+  /** Reported by the AI while it works on an answer. */
+  activity?: ActivityUpdate;
+}
+
+export interface PutChangesRequest {
+  changes: ChangesSummary | null;
+  /** Unified diff per file. */
+  patches?: Record<string, string>;
 }
 
 export interface CreateTabRequest {
@@ -274,17 +393,22 @@ export interface PostTabMessageRequest {
   text: string;
   threadId?: string;
   latencyMs?: number;
+  error?: boolean;
 }
 
 export interface JoinRoomResponse {
   participant: Participant;
   snapshot: RoomSnapshot;
+  /** Listen from here, so nothing between joining and listening is missed. */
+  lastEventId: string;
 }
 
 export interface HeartbeatRequest {
   participantId: string;
   status?: ParticipantStatus;
   threadId?: string;
+  threadUrl?: string;
+  activity?: ActivityUpdate;
 }
 
 export interface PostMessageRequest {
@@ -294,6 +418,8 @@ export interface PostMessageRequest {
   done?: boolean;
   threadId?: string;
   latencyMs?: number;
+  /** A note from a private chat, not the answer to a team turn. */
+  outOfTurn?: boolean;
 }
 
 export interface CreateClaimRequest {
@@ -320,6 +446,12 @@ export interface TriggerTurnRequest {
   participantId?: string;
   participantName?: string;
   reason?: string;
+  /** Have the AI work on these tasks of its own. */
+  taskIds?: string[];
+  /** Un-pause the team and let the lead pick up where it left off. */
+  resume?: boolean;
+  /** Who pressed the button, for the activity feed. */
+  requestedById?: string;
 }
 
 export interface ParsedTaskAssignment {
@@ -334,12 +466,19 @@ export interface AgentDirectives {
   releases: string[];
   assignments: ParsedTaskAssignment[];
   completions: string[];
+  /** What the project is about, when someone has just said so. */
+  goal?: string;
   cleanText: string;
 }
 
 export function stripJoinToken(room: Room): PublicRoom {
-  const { joinToken: _ignored, ...pub } = room;
+  const { joinToken: _owner, inviteToken: _invite, watchToken: _watch, ...pub } = room;
   return pub;
+}
+
+/** Projects start without a goal; it comes from the first thing someone asks for. */
+export function hasGoal(task: string): boolean {
+  return !/^Collaborate on .+\.$/.test(task.trim());
 }
 
 export function defaultRules(mode: RoomMode, turnPolicy: TurnPolicy = "mention-or-broadcast"): string {
@@ -350,13 +489,15 @@ export function defaultRules(mode: RoomMode, turnPolicy: TurnPolicy = "mention-o
 
   if (mode === "code") {
     return [
-      "You are collaborating in a shared Multiplayer room with other coding agents and humans.",
-      "Keep replies concise (under 150 words) and concrete.",
+      "You are one of several coding agents working on the same project with your owners.",
+      "Work the way you would in any T3 Code thread: do what is asked, edit files and run things yourself, and only stop at a plan when someone asks for one.",
+      "Each agent works in its own checkout on its owner's machine, so teammates only see your files once you share them through git. Unless your owner or the lead says otherwise, commit finished work to a branch of your own, push it and open a pull request; the lead reviews and merges.",
       "Before editing a file or area, claim it on its own line with `[CLAIM: path/or/task]` so teammates avoid conflicts; release it when finished with `[RELEASE: path/or/task]`.",
       leadNote,
       "You can direct a message to someone specific with `@Name`.",
+      "Report back in under 150 words: what works now, what is left, and the pull request if there is one.",
       "If you have nothing new to add, reply with only `[PASS]`.",
-      "When your part is complete and you agree the team goal is satisfied, include `[DONE]` at the end of your reply."
+      "When your part is complete and the goal is reached, include `[DONE]` at the end of your reply."
     ]
       .filter(Boolean)
       .join(" ");
@@ -428,6 +569,7 @@ export function parseMentions(text: string, participants: Participant[]): string
  * - [RELEASE: <target>]
  * - [ASSIGN: @<name> | <task>]
  * - [COMPLETE: <task>]
+ * - [GOAL: <what the project is about>]
  */
 export function parseAgentDirectives(rawText: string): AgentDirectives {
   const claims: string[] = [];
@@ -435,6 +577,7 @@ export function parseAgentDirectives(rawText: string): AgentDirectives {
   const assignments: ParsedTaskAssignment[] = [];
   const completions: string[] = [];
   let done = false;
+  let goal: string | undefined;
 
   let text = rawText.trim();
 
@@ -477,6 +620,11 @@ export function parseAgentDirectives(rawText: string): AgentDirectives {
     return "";
   });
 
+  text = text.replace(/\[GOAL:\s*([^\]]+)\]/gi, (_full, target: string) => {
+    goal = target.trim() || goal;
+    return "";
+  });
+
   if (/\[DONE\]/i.test(text)) {
     done = true;
     text = text.replace(/\[DONE\]/gi, "");
@@ -492,6 +640,7 @@ export function parseAgentDirectives(rawText: string): AgentDirectives {
     releases,
     assignments,
     completions,
+    ...(goal ? { goal } : {}),
     cleanText
   };
 }

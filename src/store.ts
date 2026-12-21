@@ -2,6 +2,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  AccessRequest,
+  ActivityUpdate,
+  AgentActivity,
+  ChangesSummary,
   ChatTab,
   ChatTabMessage,
   Claim,
@@ -10,9 +14,11 @@ import {
   CreateTabRequest,
   CreateTaskRequest,
   JoinRoomRequest,
+  Member,
   Message,
   MessageKind,
   MessageMetadata,
+  ModelChoice,
   Participant,
   ParticipantKind,
   ParticipantStatus,
@@ -29,14 +35,35 @@ import {
   TurnPolicy,
   UpdateParticipantRequest,
   UpdateRoomRequest,
+  UpdateTabRequest,
   UpdateTaskRequest,
   defaultRules,
   parseMentions,
   stripJoinToken
 } from "./protocol.js";
 
+interface StoredMember extends Member {
+  keyHash: string;
+}
+
+interface PendingRequest extends AccessRequest {
+  keyHash: string;
+  declined?: boolean;
+  /** People who stop waiting drop off the list. */
+  seenAt: number;
+}
+
+/** What a token is good for. */
+export type Access =
+  | { role: "owner" }
+  | { role: "member"; member: Member }
+  | { role: "pending" | "declined"; request: AccessRequest }
+  | { role: "invited" }
+  | { role: "watcher" };
+
 interface PersistedRoomState {
   room: Room;
+  members: StoredMember[];
   participants: Participant[];
   claims: Claim[];
   tasks: TaskItem[];
@@ -48,7 +75,11 @@ interface PersistedRoomState {
 interface InMemoryRoomRecord extends PersistedRoomState {
   messages: Message[];
   nextSeq: number;
+  requests: PendingRequest[];
 }
+
+const MAX_REQUESTS = 20;
+const REQUEST_TTL_MS = 60_000;
 
 const THEME_COLOR = /^(?:#[0-9a-f]{3,8}|(?:oklch|oklab|lch|lab|rgba?|hsla?)\([\d\s.,%/a-z-]{1,60}\))$/i;
 
@@ -84,6 +115,48 @@ export function sanitizeT3Theme(input: unknown): T3ThemeInfo | undefined {
   return { mode: raw.mode, light, dark };
 }
 
+const MAX_STEPS = 12;
+const MAX_STEP_LENGTH = 400;
+
+/** Folds a progress update from an AI into what the room already knows about it. */
+function mergeActivity(holder: { activity?: AgentActivity }, update: ActivityUpdate = {}): void {
+  const current = holder.activity ?? { startedAt: nowIso(), steps: [] };
+  holder.activity = current;
+  if (update.needsInput !== undefined) current.needsInput = Boolean(update.needsInput) || undefined;
+
+  const text = typeof update.text === "string" ? update.text.trim().slice(0, MAX_STEP_LENGTH) : "";
+  const last = current.steps[current.steps.length - 1];
+  if (!text || text === last) return;
+  // A note that is still being written grows from one update to the next.
+  if (last && text.startsWith(last)) current.steps[current.steps.length - 1] = text;
+  else current.steps = [...current.steps, text].slice(-MAX_STEPS);
+}
+
+const threadLink = (url: unknown): string | undefined =>
+  typeof url === "string" && /^https:\/\//.test(url) ? url.slice(0, 500) : undefined;
+
+/** Model names end up as command line arguments on someone's machine. */
+function sanitizeModel(input: unknown): ModelChoice | undefined {
+  const { provider, model } = (input ?? {}) as Record<string, unknown>;
+  const ok = (v: unknown): v is string => typeof v === "string" && /^[a-z0-9][\w.:/@[\]-]{0,99}$/i.test(v);
+  return ok(provider) && ok(model) ? { provider, model } : undefined;
+}
+
+function sanitizeChanges(input: ChangesSummary | null): ChangesSummary | undefined {
+  if (!input || !Array.isArray(input.files)) return undefined;
+  const count = (n: unknown) => Math.max(0, Math.trunc(Number(n)) || 0);
+  return {
+    branch: input.branch ? String(input.branch).slice(0, 200) : undefined,
+    base: input.base ? String(input.base).slice(0, 200) : undefined,
+    files: input.files.slice(0, 300).map((f) => ({
+      path: String(f.path).slice(0, 500),
+      added: count(f.added),
+      removed: count(f.removed),
+      isNew: f.isNew ? true : undefined
+    }))
+  };
+}
+
 export class StoreError extends Error {
   readonly statusCode: number;
 
@@ -106,6 +179,14 @@ function generateToken(): string {
   return crypto.randomBytes(24).toString("base64url");
 }
 
+const hashKey = (key: string): string => crypto.createHash("sha256").update(key).digest("base64url");
+
+function sameText(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
 function sanitizeRoomId(raw: string): string {
   const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, "");
   if (!cleaned || cleaned.length > 64) {
@@ -121,7 +202,9 @@ export class RoomStore {
   constructor(dataDir: string | null = null) {
     this.dataDir = dataDir ? path.resolve(dataDir) : null;
     if (this.dataDir) {
-      fs.mkdirSync(path.join(this.dataDir, "rooms"), { recursive: true });
+      // Chats and keys are in here, so other accounts on this computer stay out.
+      fs.mkdirSync(path.join(this.dataDir, "rooms"), { recursive: true, mode: 0o700 });
+      fs.chmodSync(this.dataDir, 0o700);
       this.loadFromDisk();
     }
   }
@@ -157,14 +240,24 @@ export class RoomStore {
         this.rooms.set(parsed.room.id, {
           room: {
             ...parsed.room,
-            leadParticipantId: parsed.room.leadParticipantId ?? null
+            leadParticipantId: parsed.room.leadParticipantId ?? null,
+            inviteToken: parsed.room.inviteToken ?? generateToken(),
+            watchToken: parsed.room.watchToken ?? generateToken()
           },
-          participants: parsed.participants ?? [],
+          members: parsed.members ?? [],
+          requests: [],
+          // Nobody is connected yet right after a restart; they come back online as they reconnect.
+          participants: (parsed.participants ?? []).map((p) => ({
+            ...p,
+            status: "offline" as const,
+            activity: undefined,
+            chattingSince: undefined
+          })),
           claims: parsed.claims ?? [],
           tasks: parsed.tasks ?? [],
-          tabs: parsed.tabs ?? [],
+          tabs: (parsed.tabs ?? []).map((t) => ({ ...t, activity: undefined })),
           artifactSummary: parsed.artifactSummary ?? "",
-          activeTurn: parsed.activeTurn ?? null,
+          activeTurn: null,
           messages,
           nextSeq: maxSeq + 1
         });
@@ -177,11 +270,12 @@ export class RoomStore {
   private persistState(record: InMemoryRoomRecord): void {
     if (!this.dataDir) return;
     const dir = this.roomDir(record.room.id);
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const target = path.join(dir, "room.json");
     const tmp = `${target}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     const payload: PersistedRoomState = {
       room: record.room,
+      members: record.members,
       participants: record.participants,
       claims: record.claims,
       tasks: record.tasks,
@@ -189,16 +283,16 @@ export class RoomStore {
       artifactSummary: record.artifactSummary,
       activeTurn: record.activeTurn
     };
-    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
     fs.renameSync(tmp, target);
   }
 
   private appendMessageToDisk(roomId: string, message: Message): void {
     if (!this.dataDir) return;
     const dir = this.roomDir(roomId);
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const msgFile = path.join(dir, "messages.jsonl");
-    fs.appendFileSync(msgFile, `${JSON.stringify(message)}\n`, "utf8");
+    fs.appendFileSync(msgFile, `${JSON.stringify(message)}\n`, { encoding: "utf8", mode: 0o600 });
   }
 
   private requireRecord(roomId: string): InMemoryRoomRecord {
@@ -253,12 +347,16 @@ export class RoomStore {
       turnCount: 0,
       status: "open",
       joinToken: generateToken(),
+      inviteToken: generateToken(),
+      watchToken: generateToken(),
       createdAt: now,
       updatedAt: now
     };
 
     const record: InMemoryRoomRecord = {
       room,
+      members: [],
+      requests: [],
       participants: [],
       claims: [],
       tasks: [],
@@ -284,13 +382,110 @@ export class RoomStore {
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  verifyRoomToken(roomId: string, token: string | undefined): boolean {
-    const room = this.requireRecord(roomId).room;
-    if (!token) return false;
-    const expected = Buffer.from(room.joinToken, "utf8");
-    const provided = Buffer.from(token, "utf8");
-    if (expected.length !== provided.length) return false;
-    return crypto.timingSafeEqual(expected, provided);
+  /** Works out who a token belongs to, or null if it opens nothing. */
+  resolveAccess(roomId: string, token: string | undefined): Access | null {
+    const { room, members, requests } = this.requireRecord(roomId);
+    if (!token) return null;
+    if (sameText(room.joinToken, token)) return { role: "owner" };
+    if (sameText(room.inviteToken, token)) return { role: "invited" };
+    if (sameText(room.watchToken, token)) return { role: "watcher" };
+    const hash = hashKey(token);
+    const member = members.find((m) => sameText(m.keyHash, hash));
+    if (member) return { role: "member", member: { id: member.id, name: member.name } };
+    const request = requests.find((r) => sameText(r.keyHash, hash));
+    if (!request) return null;
+    request.seenAt = Date.now();
+    const { id, name, requestedAt } = request;
+    return { role: request.declined ? "declined" : "pending", request: { id, name, requestedAt } };
+  }
+
+  /** Someone with the invite asks to be let in. The key starts working once the owner agrees. */
+  requestAccess(roomId: string, rawName: unknown): { key: string; request: AccessRequest } {
+    const record = this.requireRecord(roomId);
+    const name = typeof rawName === "string" ? rawName.replace(/\s+/g, " ").trim().slice(0, 40) : "";
+    if (!name) throw new StoreError(400, "Say who you are, so the host knows who to let in.");
+    this.dropStaleRequests(roomId);
+    if (record.requests.filter((r) => !r.declined).length >= MAX_REQUESTS) {
+      throw new StoreError(429, "Too many people are waiting to be let in. Try again in a minute.");
+    }
+    const key = generateToken();
+    const request = { id: generateId("mb", 5), name, requestedAt: nowIso() };
+    record.requests.push({ ...request, keyHash: hashKey(key), seenAt: Date.now() });
+    return { key, request };
+  }
+
+  dropStaleRequests(roomId: string): boolean {
+    const record = this.requireRecord(roomId);
+    const before = record.requests.length;
+    record.requests = record.requests.filter((r) => Date.now() - r.seenAt < REQUEST_TTL_MS);
+    return record.requests.length !== before;
+  }
+
+  getRequests(roomId: string): AccessRequest[] {
+    return this.requireRecord(roomId)
+      .requests.filter((r) => !r.declined)
+      .map(({ id, name, requestedAt }) => ({ id, name, requestedAt }));
+  }
+
+  getMembers(roomId: string): Member[] {
+    return this.requireRecord(roomId).members.map(({ id, name }) => ({ id, name }));
+  }
+
+  answerRequest(roomId: string, requestId: string, allow: boolean): Member | null {
+    const record = this.requireRecord(roomId);
+    const request = record.requests.find((r) => r.id === requestId && !r.declined);
+    if (!request) throw new StoreError(404, "They stopped waiting. They can ask again.");
+    if (!allow) {
+      request.declined = true;
+      return null;
+    }
+    record.requests = record.requests.filter((r) => r !== request);
+    const member = { id: request.id, name: this.freeName(record, request.name), keyHash: request.keyHash };
+    record.members.push(member);
+    this.persistState(record);
+    return { id: member.id, name: member.name };
+  }
+
+  /** Two people called Sam become "Sam" and "Sam 2". */
+  private freeName(record: InMemoryRoomRecord, name: string): string {
+    const taken = new Set(
+      [...record.members.map((m) => m.name), ...record.participants.flatMap((p) => [p.name, p.ownerName ?? ""])].map((n) =>
+        n.toLowerCase()
+      )
+    );
+    let free = name;
+    for (let n = 2; taken.has(free.toLowerCase()); n++) free = `${name} ${n}`;
+    return free;
+  }
+
+  /** Takes away someone's key and everything they had open. Finished work stays on record. */
+  removeMember(roomId: string, memberId: string): { member: Member; participants: Participant[]; tasks: TaskItem[] } {
+    const record = this.requireRecord(roomId);
+    const member = record.members.find((m) => m.id === memberId);
+    if (!member) throw new StoreError(404, "That person isn't part of the project any more.");
+    record.members = record.members.filter((m) => m !== member);
+    const participants = record.participants.filter((p) => p.memberId === memberId);
+    const gone = new Set(participants.map((p) => p.id));
+    record.participants = record.participants.filter((p) => !gone.has(p.id));
+    record.claims = record.claims.filter((c) => !gone.has(c.ownerId));
+    record.tabs = record.tabs.filter((t) => !gone.has(t.ownerId));
+    const tasks = record.tasks.filter((t) => t.status !== "done" && gone.has(t.assigneeId ?? ""));
+    for (const task of tasks) Object.assign(task, { status: "todo", assigneeId: undefined, assigneeName: undefined });
+    if (gone.has(record.room.leadParticipantId ?? "")) record.room.leadParticipantId = null;
+    if (gone.has(record.activeTurn?.participantId ?? "")) record.activeTurn = null;
+    record.room.updatedAt = nowIso();
+    this.persistState(record);
+    return { member: { id: member.id, name: member.name }, participants, tasks };
+  }
+
+  /** Links sent out so far stop working. People who are already in stay in. */
+  resetLinks(roomId: string): Room {
+    const record = this.requireRecord(roomId);
+    record.room.inviteToken = generateToken();
+    record.room.watchToken = generateToken();
+    record.requests = [];
+    this.persistState(record);
+    return record.room;
   }
 
   updateRoom(roomId: string, patch: UpdateRoomRequest): Room {
@@ -308,11 +503,15 @@ export class RoomStore {
       room.task = trimmed;
     }
     if (patch.rules !== undefined) {
-      room.rules = patch.rules.trim() || defaultRules(patch.mode ?? room.mode);
+      room.rules = patch.rules.trim() || defaultRules(patch.mode ?? room.mode, room.turnPolicy);
     }
     if (patch.mode !== undefined) {
       if (patch.mode !== "plan" && patch.mode !== "code") {
         throw new StoreError(400, `Invalid mode: ${String(patch.mode)}`);
+      }
+      // Built-in rules say whether files may be edited, so they follow the mode. Custom rules stay.
+      if (patch.rules === undefined && room.rules === defaultRules(room.mode, room.turnPolicy)) {
+        room.rules = defaultRules(patch.mode, room.turnPolicy);
       }
       room.mode = patch.mode;
     }
@@ -377,72 +576,62 @@ export class RoomStore {
     return this.requireRecord(roomId).participants.find((p) => p.id === participantId);
   }
 
-  joinParticipant(roomId: string, input: JoinRoomRequest): { participant: Participant; rejoined: boolean } {
+  /** Members can only be themselves: `member` ties what joins to their key. */
+  joinParticipant(
+    roomId: string,
+    input: JoinRoomRequest,
+    member?: Member
+  ): { participant: Participant; rejoined: boolean } {
     const record = this.requireRecord(roomId);
     if (record.room.status === "closed") {
       throw new StoreError(409, "Cannot join a closed room.");
     }
 
-    const name = (input.name ?? "").trim();
+    const name = (member && input.kind === "human" ? member.name : (input.name ?? "")).trim().slice(0, 80);
     if (!name) {
       throw new StoreError(400, "Participant name is required.");
     }
+    const ownerName = member && input.kind === "agent" ? member.name : input.ownerName?.trim();
     if (input.kind !== "agent" && input.kind !== "human") {
       throw new StoreError(400, `Invalid participant kind: ${String(input.kind)}`);
     }
 
     const now = nowIso();
     const existingById = input.participantId
-      ? record.participants.find((p) => p.id === input.participantId)
+      ? record.participants.find((p) => p.id === input.participantId && (!member || p.memberId === member.id))
       : undefined;
 
-    if (existingById) {
-      existingById.name = name;
-      existingById.role = input.role ?? existingById.role;
-      existingById.ownerName = input.ownerName ?? existingById.ownerName;
-      if (input.autoAcceptLead !== undefined) {
-        existingById.autoAcceptLead = input.autoAcceptLead;
-      }
-      existingById.t3Theme = sanitizeT3Theme(input.t3Theme) ?? existingById.t3Theme;
-      existingById.machine = input.machine ?? existingById.machine;
-      existingById.provider = input.provider ?? existingById.provider;
-      existingById.model = input.model ?? existingById.model;
-      existingById.threadId = input.threadId ?? existingById.threadId;
-      existingById.worktree = input.worktree ?? existingById.worktree;
-      existingById.branch = input.branch ?? existingById.branch;
-      existingById.status = "online";
-      existingById.lastSeenAt = now;
-      record.room.updatedAt = now;
-      this.persistState(record);
-      return { participant: existingById, rejoined: true };
+    const existing =
+      existingById ?? record.participants.find((p) => p.name.toLowerCase() === name.toLowerCase());
+    // The same person in a second browser is still the same person.
+    const samePerson = existing?.kind === "human" && input.kind === "human" && existing.memberId === member?.id;
+    if (existing && !existingById && !samePerson) {
+      if (existing.status !== "offline") throw new StoreError(409, `Participant name already active in room: ${name}`);
+      if (member && existing.memberId !== member.id) throw new StoreError(409, `Someone else here is called ${name}.`);
     }
 
-    const existingByName = record.participants.find(
-      (p) => p.name.toLowerCase() === name.toLowerCase()
-    );
-    if (existingByName) {
-      if (existingByName.status === "offline") {
-        // Reclaim offline participant identity
-        existingByName.kind = input.kind;
-        existingByName.role = input.role ?? existingByName.role;
-        existingByName.ownerName = input.ownerName ?? existingByName.ownerName;
-        if (input.autoAcceptLead !== undefined) {
-          existingByName.autoAcceptLead = input.autoAcceptLead;
-        }
-        existingByName.t3Theme = sanitizeT3Theme(input.t3Theme) ?? existingByName.t3Theme;
-        existingByName.machine = input.machine ?? existingByName.machine;
-        existingByName.provider = input.provider ?? existingByName.provider;
-        existingByName.model = input.model ?? existingByName.model;
-        existingByName.threadId = input.threadId ?? existingByName.threadId;
-        existingByName.worktree = input.worktree ?? existingByName.worktree;
-        existingByName.branch = input.branch ?? existingByName.branch;
-        existingByName.status = "online";
-        existingByName.lastSeenAt = now;
-        record.room.updatedAt = now;
-        this.persistState(record);
-        return { participant: existingByName, rejoined: true };
-      }
-      throw new StoreError(409, `Participant name already active in room: ${name}`);
+    if (existing) {
+      Object.assign(existing, {
+        name,
+        kind: input.kind,
+        memberId: member?.id,
+        role: input.role ?? existing.role,
+        ownerName: ownerName ?? existing.ownerName,
+        autoAcceptLead: input.autoAcceptLead ?? existing.autoAcceptLead,
+        t3Theme: sanitizeT3Theme(input.t3Theme) ?? existing.t3Theme,
+        machine: input.machine ?? existing.machine,
+        provider: input.provider ?? existing.provider,
+        model: input.model ?? existing.model,
+        threadId: input.threadId ?? existing.threadId,
+        worktree: input.worktree ?? existing.worktree,
+        branch: input.branch ?? existing.branch,
+        status: "online",
+        activity: undefined,
+        lastSeenAt: now
+      });
+      record.room.updatedAt = now;
+      this.persistState(record);
+      return { participant: existing, rejoined: true };
     }
 
     const participant: Participant = {
@@ -451,7 +640,8 @@ export class RoomStore {
       name,
       kind: input.kind,
       role: input.role?.trim() || undefined,
-      ownerName: input.ownerName?.trim() || undefined,
+      ownerName: ownerName || undefined,
+      memberId: member?.id,
       autoAcceptLead: input.kind === "agent" ? (input.autoAcceptLead ?? true) : undefined,
       t3Theme: sanitizeT3Theme(input.t3Theme),
       machine: input.machine?.trim() || "unknown",
@@ -482,9 +672,25 @@ export class RoomStore {
       throw new StoreError(404, `Participant not found: ${participantId}`);
     }
     if (patch.status !== undefined) {
+      if (patch.status !== "thinking") {
+        participant.activity = undefined;
+      } else if (participant.status !== "thinking") {
+        participant.activity = undefined;
+        mergeActivity(participant);
+      }
       participant.status = patch.status;
     }
+    if (patch.activity && participant.status === "thinking") {
+      mergeActivity(participant, patch.activity);
+    }
+    participant.threadUrl = threadLink(patch.threadUrl) ?? participant.threadUrl;
+    const using = sanitizeModel(patch);
+    if (using) Object.assign(participant, using);
+    if (Array.isArray(patch.models)) {
+      participant.models = patch.models.map(sanitizeModel).filter((m) => m !== undefined).slice(0, 12);
+    }
     if (patch.threadId !== undefined) {
+      if (patch.threadId !== participant.threadId && patch.threadUrl === undefined) participant.threadUrl = undefined;
       participant.threadId = patch.threadId;
     }
     if (patch.role !== undefined) {
@@ -505,6 +711,15 @@ export class RoomStore {
     return participant;
   }
 
+  setChanges(roomId: string, participantId: string, changes: ChangesSummary | null): Participant {
+    const record = this.requireRecord(roomId);
+    const participant = record.participants.find((p) => p.id === participantId);
+    if (!participant) throw new StoreError(404, `Participant not found: ${participantId}`);
+    participant.changes = sanitizeChanges(changes);
+    this.persistState(record);
+    return participant;
+  }
+
   leaveParticipant(roomId: string, participantId: string): Participant {
     const record = this.requireRecord(roomId);
     const participant = record.participants.find((p) => p.id === participantId);
@@ -512,6 +727,11 @@ export class RoomStore {
       throw new StoreError(404, `Participant not found: ${participantId}`);
     }
     participant.status = "offline";
+    participant.activity = undefined;
+    participant.chattingSince = undefined;
+    for (const tab of record.tabs) {
+      if (tab.agentId === participantId) tab.activity = undefined;
+    }
     participant.lastSeenAt = nowIso();
     if (record.activeTurn?.participantId === participantId) {
       record.activeTurn = null;
@@ -656,6 +876,13 @@ export class RoomStore {
       );
     }
 
+    // Leads often repeat an assignment they already made; keep one copy.
+    const repeat = record.tasks.find(
+      (t) =>
+        t.status !== "done" && t.title.toLowerCase() === title.toLowerCase() && t.assigneeId === assignee?.id
+    );
+    if (repeat) return repeat;
+
     const now = nowIso();
     const task: TaskItem = {
       id: generateId("tsk", 5),
@@ -728,11 +955,57 @@ export class RoomStore {
     return task;
   }
 
+  deleteTask(roomId: string, taskId: string): TaskItem {
+    const record = this.requireRecord(roomId);
+    const idx = record.tasks.findIndex((t) => t.id === taskId);
+    if (idx === -1) throw new StoreError(404, `Task not found: ${taskId}`);
+    const [removed] = record.tasks.splice(idx, 1);
+    record.room.updatedAt = nowIso();
+    this.persistState(record);
+    return removed!;
+  }
+
+  /** Tasks this AI still has to do, in the order they were given. */
+  openTasksFor(roomId: string, agent: Participant): TaskItem[] {
+    const name = agent.name.toLowerCase();
+    return this.requireRecord(roomId).tasks.filter(
+      (t) => t.status !== "done" && (t.assigneeId === agent.id || t.assigneeName?.toLowerCase() === name)
+    );
+  }
+
   getTab(roomId: string, tabId: string): ChatTab {
     const record = this.requireRecord(roomId);
     const tab = record.tabs.find((t) => t.id === tabId);
     if (!tab) throw new StoreError(404, `Tab not found: ${tabId}`);
     return tab;
+  }
+
+  /** The AIs on this person's own computer. */
+  ownAgents(roomId: string, person: Participant): Participant[] {
+    const agents = this.requireRecord(roomId).participants.filter((p) => p.kind === "agent" && p.memberId === person.memberId);
+    if (person.memberId) return agents;
+    const name = person.name.toLowerCase();
+    return agents.filter((p) => p.ownerName?.toLowerCase() === name || p.name.toLowerCase().startsWith(`${name}'s`));
+  }
+
+  /** Whose chat this is and who answers it: the only people who may read it. `undefined` is the owner. */
+  tabAudience(roomId: string, tab: ChatTab): Array<string | undefined> {
+    const { participants } = this.requireRecord(roomId);
+    return [tab.ownerId, tab.agentId]
+      .map((id) => participants.find((p) => p.id === id))
+      .filter((p) => p !== undefined)
+      .map((p) => p.memberId);
+  }
+
+  /** Notes that an AI is answering in some chat, without saying which. Returns the AI if that changed. */
+  syncChatting(roomId: string, agentId: string | undefined): Participant | null {
+    const record = this.requireRecord(roomId);
+    const agent = record.participants.find((p) => p.id === agentId);
+    if (!agent) return null;
+    const [since] = record.tabs.flatMap((t) => (t.agentId === agentId && t.activity ? [t.activity.startedAt] : [])).sort();
+    if (agent.chattingSince === since) return null;
+    agent.chattingSince = since;
+    return agent;
   }
 
   createTab(roomId: string, input: CreateTabRequest): ChatTab {
@@ -742,24 +1015,12 @@ export class RoomStore {
       throw new StoreError(404, `Owner participant not found: ${input.ownerId}`);
     }
 
-    let agent: Participant | undefined;
-    if (input.agentId) {
-      agent = record.participants.find((p) => p.id === input.agentId && p.kind === "agent");
-    }
-    if (!agent) {
-      // Auto-match an agent belonging to this human (ownerName match or "<Name>'s AI" match)
-      const ownerLower = owner.name.toLowerCase();
-      agent =
-        record.participants.find(
-          (p) =>
-            p.kind === "agent" &&
-            p.status !== "offline" &&
-            (p.ownerName?.toLowerCase() === ownerLower ||
-              p.name.toLowerCase().startsWith(`${ownerLower}'s`) ||
-              p.name.toLowerCase().startsWith(`${ownerLower} `))
-        ) ??
-        record.participants.find((p) => p.kind === "agent" && p.status !== "offline");
-    }
+    const own = this.ownAgents(roomId, owner);
+    const agent =
+      record.participants.find((p) => p.id === input.agentId && p.kind === "agent" && (!owner.memberId || own.includes(p))) ??
+      own.find((p) => p.status !== "offline") ??
+      record.participants.find((p) => p.id === record.room.leadParticipantId && p.status !== "offline") ??
+      record.participants.find((p) => p.kind === "agent" && p.status !== "offline");
 
     const now = nowIso();
     const existingCount = record.tabs.filter((t) => t.ownerId === owner.id).length;
@@ -773,6 +1034,8 @@ export class RoomStore {
       ownerName: owner.name,
       agentId: agent?.id,
       agentName: agent?.name,
+      // Like T3 Code, a new chat starts with the model used last.
+      model: record.tabs.findLast((t) => t.ownerId === owner.id && t.agentId === agent?.id && t.model)?.model,
       messages: [],
       createdAt: now,
       updatedAt: now
@@ -781,6 +1044,40 @@ export class RoomStore {
     record.tabs.push(tab);
     record.room.updatedAt = now;
     this.persistState(record);
+    return tab;
+  }
+
+  updateTab(roomId: string, tabId: string, patch: UpdateTabRequest): ChatTab {
+    const tab = this.getTab(roomId, tabId);
+    if (patch.title !== undefined) {
+      const title = patch.title.trim().slice(0, 120);
+      if (!title) throw new StoreError(400, "A chat needs a name.");
+      tab.title = title;
+    }
+    if (patch.model !== undefined) {
+      const model = sanitizeModel(patch.model);
+      if (!model) throw new StoreError(400, "That is not a valid model.");
+      tab.model = model;
+    }
+    if (patch.threadId !== undefined) tab.threadId = patch.threadId;
+    tab.threadUrl = threadLink(patch.threadUrl) ?? tab.threadUrl;
+    if (patch.activity) mergeActivity(tab, patch.activity);
+    this.persistState(this.requireRecord(roomId));
+    return tab;
+  }
+
+  /** Another AI answers this chat from now on. Its thread lives on another machine, so it starts afresh. */
+  rebindTab(roomId: string, tabId: string, agent: Participant): ChatTab {
+    const tab = this.getTab(roomId, tabId);
+    Object.assign(tab, {
+      agentId: agent.id,
+      agentName: agent.name,
+      threadId: undefined,
+      threadUrl: undefined,
+      model: undefined,
+      activity: undefined
+    });
+    this.persistState(this.requireRecord(roomId));
     return tab;
   }
 
@@ -823,6 +1120,7 @@ export class RoomStore {
       createdAt: now
     };
     tab.messages.push(msg);
+    if (input.senderKind === "agent") tab.activity = undefined;
     tab.updatedAt = now;
     record.room.updatedAt = now;
     this.persistState(record);

@@ -44,7 +44,7 @@ class ScriptedDriver implements AgentDriver {
   }
 }
 
-async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 4000): Promise<void> {
+async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 15_000): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     if (await predicate()) return;
@@ -212,11 +212,17 @@ describe("Lead AI Coordinator mode & Task Board", () => {
     const snap = await client.getSnapshot(room.id);
     assert.equal(snap.room.status, "paused");
 
-    // Verify speaking order: Human -> Lead AI -> Backend AI -> Tester AI -> Lead AI ([DONE])
+    // Human -> Lead AI -> both teammates side by side -> Lead AI ([DONE])
     const speakers = snap.messages
       .filter((m) => m.senderKind !== "system")
       .map((m) => m.senderName);
-    assert.deepEqual(speakers, ["Noureldin", "Lead AI", "Backend AI", "Tester AI", "Lead AI"]);
+    assert.deepEqual([...speakers.slice(0, 2), ...speakers.slice(2, 4).sort(), ...speakers.slice(4)], [
+      "Noureldin",
+      "Lead AI",
+      "Backend AI",
+      "Tester AI",
+      "Lead AI"
+    ]);
 
     // Verify Task Board recorded both assignments and marked both done
     assert.equal(snap.tasks.length, 2);

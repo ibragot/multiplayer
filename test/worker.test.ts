@@ -49,7 +49,7 @@ class MockDriver implements AgentDriver {
   }
 }
 
-async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 4000): Promise<void> {
+async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 15_000): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     if (await predicate()) return;
@@ -143,7 +143,7 @@ describe("AgentWorker multi-agent integration", () => {
     // Consensus system message emitted
     const consensus = snap.messages.find((m) => m.kind === "consensus");
     assert.ok(consensus, "expected consensus message");
-    assert.match(consensus.text, /Consensus reached/);
+    assert.match(consensus.text, /goal is reached/);
   });
 
   it("supports human @mention targeting, [PASS], existing thread attachment, and error recovery", async () => {

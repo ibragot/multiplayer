@@ -5,6 +5,7 @@ import { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  AccessInfo,
   CreateClaimRequest,
   CreateRoomRequest,
   CreateTabRequest,
@@ -12,49 +13,78 @@ import {
   HeartbeatRequest,
   JoinRoomRequest,
   Message,
+  MessageMetadata,
+  ChatTab,
   Participant,
+  PutChangesRequest,
   PostMessageRequest,
   PostTabMessageRequest,
   Room,
   RoomEvent,
   RoomEventType,
+  RoomSnapshot,
   TabTurnAssignment,
+  TaskItem,
   TriggerTurnRequest,
   TurnAssignment,
   UpdateParticipantRequest,
   UpdateRoomRequest,
+  UpdateTabRequest,
   UpdateTaskRequest,
+  hasGoal,
   stripJoinToken
 } from "./protocol.js";
 import { renderJoinScript } from "./join-script.js";
-import { RoomStore, StoreError } from "./store.js";
+import { Access, RoomStore, StoreError } from "./store.js";
 
 export interface RoomServerOptions {
   host?: string;
   port?: number;
   dataDir?: string | null;
   webDir?: string | null;
+  /** When set, only this token can create or list projects. */
   adminToken?: string;
-  keepaliveMs?: number;
+  /** How long to hold a request for news before answering that there is none. */
+  pollHoldMs?: number;
+  /** How long someone may be disconnected before they count as gone. */
+  presenceGraceMs?: number;
+  /** How long to wait for more reports before handing the lead its turn. */
+  reportWindowMs?: number;
 }
 
-interface SseClient {
-  id: string;
-  res: ServerResponse;
+/** Whose events these are, by member id; `undefined` is the owner. Without an audience everyone gets them. */
+type Audience = Array<string | undefined>;
+
+/** Someone waiting to hear what happens next. */
+interface Listener {
+  access: Access;
+  participantId?: string;
+  answer(): void;
 }
 
 interface RoomRuntime {
   eventSeq: number;
-  eventLog: Array<{ numericId: number; event: RoomEvent }>;
-  sseClients: Set<SseClient>;
+  eventLog: Array<{ numericId: number; event: RoomEvent; audience?: Audience }>;
+  /** Events up to here are no longer in the log. */
+  forgotten: number;
+  listeners: Set<Listener>;
   pendingTurnQueue: Array<{ participantId: string; reason: string; triggeredBySeq: number }>;
   passedOnSeq: Map<number, Set<string>>;
   lastAgentSpeakerId: string | null;
+  /** Lead mode runs AIs side by side: how many turns each one still has to answer. */
+  busy: Map<string, number>;
+  reportTimer: NodeJS.Timeout | null;
+  answering: NodeJS.Timeout | null;
+  goneTimers: Map<string, NodeJS.Timeout>;
+  /** What each AI changed, per file. Only kept while the server runs. */
+  patches: Map<string, Record<string, string>>;
 }
 
+/** Turns the AIs may take before pausing so a person can check in. */
+export const TURN_BATCH = 60;
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_EVENT_LOG = 500;
-const SERVER_VERSION = "0.2.0";
+const SERVER_VERSION = "0.1.0"; // same as package.json
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -92,23 +122,71 @@ function timingSafeMatch(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function setCorsHeaders(res: ServerResponse): void {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Last-Event-ID");
+const PAGE_POLICY = [
+  "default-src 'self'",
+  "style-src 'self' 'unsafe-inline'", // avatar hues and theme previews
+  "img-src 'self' data:",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "frame-ancestors 'none'"
+].join("; ");
+
+/** Pages of other sites can't frame, read or sniff anything here. */
+function setSecurityHeaders(res: ServerResponse): void {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Content-Security-Policy", PAGE_POLICY);
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
-  setCorsHeaders(res);
   const payload = JSON.stringify(body);
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
-    "Content-Length": Buffer.byteLength(payload)
+    "Content-Length": Buffer.byteLength(payload),
+    "Cache-Control": "no-store"
   });
   res.end(payload);
 }
 
+/* ---------- Who may see and do what ---------- */
+
+const scopeOf = (access: Access): string | undefined => (access.role === "member" ? access.member.id : undefined);
+
+/** People who only watch learn who does what, not which machines, files or threads are involved. */
+function watchedParticipant(p: Participant): Participant {
+  const { id, roomId, name, kind, role, ownerName, model, activity, chattingSince, status, joinedAt, lastSeenAt } = p;
+  return { id, roomId, name, kind, role, ownerName, model, activity, chattingSince, status, joinedAt, lastSeenAt, machine: "" };
+}
+
+function watchedMessage({ senderMachine: _machine, metadata, ...message }: Message): Message {
+  return { ...message, metadata: metadata && { ...metadata, threadId: undefined } };
+}
+
+function eventFor(access: Access, event: RoomEvent, audience?: Audience): RoomEvent | null {
+  if (audience) {
+    const isTeam = access.role === "owner" || access.role === "member";
+    return isTeam && audience.includes(scopeOf(access)) ? event : null;
+  }
+  if (access.role !== "watcher") return event;
+  if (event.type === "turn.assigned") return null;
+  if (event.type === "message.created") return { ...event, data: watchedMessage(event.data as Message) };
+  if (/^participant\.(?:joined|updated|left)$/.test(event.type)) {
+    return { ...event, data: watchedParticipant(event.data as Participant) };
+  }
+  return event;
+}
+
+function ownerOnly(access: Access): void {
+  if (access.role !== "owner") throw new StoreError(403, "Only the host can do that.");
+}
+
 async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
+  // Web pages elsewhere can post forms and text here, but not JSON.
+  if (!/^application\/json\b/i.test(req.headers["content-type"] ?? "application/json")) {
+    throw new StoreError(415, "Send JSON.");
+  }
   const chunks: Buffer[] = [];
   let total = 0;
 
@@ -126,7 +204,9 @@ async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
     return {} as T;
   }
   try {
-    return JSON.parse(raw) as T;
+    const body: unknown = JSON.parse(raw);
+    if (!body || typeof body !== "object") throw new Error("not an object");
+    return body as T;
   } catch {
     throw new StoreError(400, "Invalid JSON request body.");
   }
@@ -144,22 +224,30 @@ function extractToken(req: IncomingMessage, url: URL): string | undefined {
 
 export class RoomServer {
   readonly store: RoomStore;
+  /** The address teammates use, when it isn't the one the owner's page is on. */
+  shareUrl?: string;
   private readonly host: string;
   private readonly requestedPort: number;
   private readonly webDir: string | null;
   private readonly adminToken?: string;
-  private readonly keepaliveMs: number;
+  private readonly pollHoldMs: number;
+  private readonly presenceGraceMs?: number;
+  private readonly reportWindowMs: number;
   private readonly startedAt = Date.now();
   private readonly runtimes = new Map<string, RoomRuntime>();
   private server: http.Server | null = null;
-  private keepaliveTimer: NodeJS.Timeout | null = null;
+  private readonly extraServers: http.Server[] = [];
+  private requestsTimer: NodeJS.Timeout | null = null;
 
   constructor(options: RoomServerOptions = {}) {
     this.host = options.host ?? "127.0.0.1";
     this.requestedPort = options.port ?? 4317;
     this.webDir = options.webDir === undefined ? resolveDefaultWebDir() : options.webDir;
     this.adminToken = options.adminToken;
-    this.keepaliveMs = options.keepaliveMs ?? 15_000;
+    // Proxies such as Cloudflare give up on a request after 100 seconds.
+    this.pollHoldMs = options.pollHoldMs ?? 25_000;
+    this.presenceGraceMs = options.presenceGraceMs;
+    this.reportWindowMs = options.reportWindowMs ?? 1_500;
     this.store = new RoomStore(options.dataDir ?? null);
   }
 
@@ -195,13 +283,22 @@ export class RoomServer {
   private getRuntime(roomId: string): RoomRuntime {
     let rt = this.runtimes.get(roomId);
     if (!rt) {
+      const now = Date.now();
       rt = {
-        eventSeq: 0,
+        // Counting on from the clock keeps ids growing across restarts, so clients that
+        // reconnect to a restarted server still get everything since.
+        eventSeq: now,
         eventLog: [],
-        sseClients: new Set(),
+        forgotten: now,
+        listeners: new Set(),
         pendingTurnQueue: [],
         passedOnSeq: new Map(),
-        lastAgentSpeakerId: null
+        lastAgentSpeakerId: null,
+        busy: new Map(),
+        reportTimer: null,
+        answering: null,
+        goneTimers: new Map(),
+        patches: new Map()
       };
       this.runtimes.set(roomId, rt);
     }
@@ -222,15 +319,83 @@ export class RoomServer {
     }
   }
 
-  private requireRoomAuth(roomId: string, req: IncomingMessage, url: URL): void {
+  private resolveAccess(roomId: string, req: IncomingMessage, url: URL): Access {
     const token = extractToken(req, url);
-    if (this.isAdmin(token)) return;
-    if (!this.store.verifyRoomToken(roomId, token)) {
-      throw new StoreError(401, "Invalid or missing room join token.");
+    const access = this.isAdmin(token) ? ({ role: "owner" } as const) : this.store.resolveAccess(roomId, token);
+    if (!access) throw new StoreError(401, "This link doesn't work any more.");
+    return access;
+  }
+
+  /** Members speak and act for themselves and their own AI only. */
+  private mustOwn(roomId: string, access: Access, participantId: string | undefined): void {
+    if (access.role === "owner") return;
+    const participant = this.store.getParticipant(roomId, participantId ?? "");
+    if (access.role !== "member" || participant?.memberId !== access.member.id) {
+      throw new StoreError(403, "You can only do that for yourself or your own AI.");
     }
   }
 
-  private emit<T>(roomId: string, type: RoomEventType, data: T): RoomEvent<T> {
+  private accessInfo(roomId: string, access: Access): AccessInfo {
+    const room = this.store.getRoom(roomId);
+    const info: AccessInfo = { role: access.role, roomName: room.name };
+    if (access.role === "member") info.name = access.member.name;
+    if (access.role === "pending" || access.role === "declined") info.name = access.request.name;
+    if (access.role === "owner" || access.role === "member") {
+      info.inviteToken = room.inviteToken;
+      info.shareUrl = this.shareUrl;
+    }
+    if (access.role === "owner") {
+      info.watchToken = room.watchToken;
+      info.requests = this.store.getRequests(roomId);
+      info.members = this.store.getMembers(roomId);
+    }
+    return info;
+  }
+
+  private emitAccess(roomId: string): void {
+    this.emit(roomId, "access.updated", this.accessInfo(roomId, { role: "owner" }), [undefined]);
+  }
+
+  /** Chats go to the person having them and the AI answering, nobody else. */
+  private snapshotFor(roomId: string, access: Access, opts?: { afterSeq?: number; limit?: number }): RoomSnapshot {
+    const snapshot = this.store.getSnapshot(roomId, opts);
+    const scope = scopeOf(access);
+    if (access.role !== "watcher") {
+      return { ...snapshot, tabs: snapshot.tabs.filter((t) => this.store.tabAudience(roomId, t).includes(scope)) };
+    }
+    return {
+      ...snapshot,
+      participants: snapshot.participants.map(watchedParticipant),
+      messages: snapshot.messages.map(watchedMessage),
+      tabs: [],
+      activeTurn: null
+    };
+  }
+
+  /** Ends the live streams of people who no longer have access. */
+  private disconnect(roomId: string, whom: (access: Access) => boolean): void {
+    // Their next request is refused.
+    for (const listener of [...this.getRuntime(roomId).listeners]) if (whom(listener.access)) listener.answer();
+  }
+
+  private removeMember(roomId: string, memberId: string): void {
+    for (const p of this.store.getParticipants(roomId)) {
+      if (p.memberId === memberId && p.status !== "offline") this.removeParticipant(roomId, p.id);
+    }
+    const { member, participants, tasks } = this.store.removeMember(roomId, memberId);
+    this.disconnect(roomId, (access) => scopeOf(access) === memberId);
+    for (const p of participants) {
+      this.getRuntime(roomId).patches.delete(p.id);
+      this.emit(roomId, "participant.removed", { participantId: p.id });
+    }
+    for (const task of tasks) this.emit(roomId, "task.updated", task);
+    this.emit(roomId, "room.updated", stripJoinToken(this.store.getRoom(roomId)));
+    this.emitArtifact(roomId);
+    this.emitAccess(roomId);
+    this.postSystemMessage(roomId, `${member.name} was removed from the project.`, "system", { aside: true });
+  }
+
+  private emit<T>(roomId: string, type: RoomEventType, data: T, audience?: Audience): RoomEvent<T> {
     const rt = this.getRuntime(roomId);
     const numericId = ++rt.eventSeq;
     const event: RoomEvent<T> = {
@@ -241,18 +406,19 @@ export class RoomServer {
       data
     };
 
-    rt.eventLog.push({ numericId, event });
+    rt.eventLog.push({ numericId, event, audience });
     if (rt.eventLog.length > MAX_EVENT_LOG) {
-      rt.eventLog.shift();
+      rt.forgotten = rt.eventLog.shift()!.numericId;
     }
 
-    const frame = `id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
-    for (const client of [...rt.sseClients]) {
-      try {
-        client.res.write(frame);
-      } catch {
-        rt.sseClients.delete(client);
-      }
+    // One thing often leads to another, so give the rest a moment to go out together.
+    if (rt.listeners.size > 0 && !rt.answering) {
+      rt.answering = setTimeout(() => {
+        rt.answering = null;
+        for (const listener of [...rt.listeners]) {
+          if (rt.eventLog.some((e) => e.numericId >= numericId && eventFor(listener.access, e.event, e.audience))) listener.answer();
+        }
+      }, 10);
     }
 
     return event;
@@ -269,14 +435,16 @@ export class RoomServer {
   private postSystemMessage(
     roomId: string,
     text: string,
-    kind: "system" | "consensus" = "system"
+    kind: "system" | "consensus" = "system",
+    metadata?: MessageMetadata
   ): Message {
     const msg = this.store.appendMessage(roomId, {
       senderId: "system",
       senderName: "System",
       senderKind: "system",
       kind,
-      text
+      text,
+      metadata
     });
     this.emit(roomId, "message.created", msg);
     return msg;
@@ -303,6 +471,205 @@ export class RoomServer {
     }
     this.emit(roomId, "turn.assigned", turn);
     return turn;
+  }
+
+  private pauseRoom(roomId: string, why: string, kind: "system" | "consensus" = "system"): void {
+    this.clearTurns(roomId);
+    const updated = this.store.updateRoom(roomId, { status: "paused" });
+    this.emit(roomId, "room.updated", stripJoinToken(updated));
+    this.postSystemMessage(roomId, why, kind);
+  }
+
+  /** Un-pause, with room for another batch of turns if the last one ran out. */
+  private openRoom(roomId: string): void {
+    const room = this.store.getRoom(roomId);
+    if (room.status === "closed") throw new StoreError(409, "This project is closed.");
+    const spent = room.maxTurns > 0 && room.turnCount >= room.maxTurns;
+    if (room.status === "open" && !spent) return;
+    const updated = this.store.updateRoom(roomId, {
+      status: "open",
+      ...(spent ? { maxTurns: room.turnCount + TURN_BATCH } : {})
+    });
+    this.emit(roomId, "room.updated", stripJoinToken(updated));
+  }
+
+  private clearTurns(roomId: string): void {
+    const rt = this.getRuntime(roomId);
+    rt.pendingTurnQueue = [];
+    rt.busy.clear();
+    if (rt.reportTimer) clearTimeout(rt.reportTimer);
+    rt.reportTimer = null;
+  }
+
+  /** The agent answered (or gave up on) one of its turns. */
+  private settleTurn(roomId: string, participantId: string): void {
+    const { busy } = this.getRuntime(roomId);
+    const left = (busy.get(participantId) ?? 0) - 1;
+    if (left > 0) busy.set(participantId, left);
+    else busy.delete(participantId);
+  }
+
+  private wake(roomId: string, agent: Participant): void {
+    if (agent.status !== "done") return;
+    this.emit(roomId, "participant.updated", this.store.updateParticipant(roomId, agent.id, { status: "online" }));
+  }
+
+  /**
+   * Lead mode: give an AI a turn without waiting for the others. One turn may wait
+   * behind the running one; since an AI reads everything new when its turn starts,
+   * more than that would only repeat work.
+   */
+  private assignParallel(
+    roomId: string,
+    agent: Participant,
+    seq: number,
+    reason: string
+  ): TurnAssignment[] {
+    const { busy } = this.getRuntime(roomId);
+    const queued = busy.get(agent.id) ?? 0;
+    if (queued >= 2) return [];
+    busy.set(agent.id, queued + 1);
+    this.wake(roomId, agent);
+    return [this.assignTurn(roomId, agent, seq, reason, false)];
+  }
+
+  private startTasks(roomId: string, agent: Participant, ids?: string[]): TaskItem[] {
+    const tasks = this.store
+      .openTasksFor(roomId, agent)
+      .filter((t) => (ids ? ids.includes(t.id) : t.status === "todo"));
+    for (const task of tasks) {
+      if (task.status === "in_progress") continue;
+      this.emit(roomId, "task.updated", this.store.updateTask(roomId, task.id, { status: "in_progress" }));
+    }
+    if (tasks.length > 0) this.emitArtifact(roomId);
+    return tasks;
+  }
+
+  /** Hands the lead a turn once reports stop coming in, so three AIs finishing together cost one turn. */
+  private reportToLead(roomId: string, seq: number, reason: string): TurnAssignment[] {
+    const rt = this.getRuntime(roomId);
+    if (rt.reportTimer) clearTimeout(rt.reportTimer);
+    rt.reportTimer = null;
+
+    const deliver = (): TurnAssignment[] => {
+      const room = this.store.getRoom(roomId);
+      const participants = this.store.getParticipants(roomId);
+      const lead = this.resolveLeadAgent(room, participants);
+      if (!lead || room.status !== "open") return [];
+      const working = participants.filter((p) => p.id !== lead.id && rt.busy.has(p.id)).map((p) => p.name);
+      const rest = working.length > 0 ? `; still working: ${working.join(", ")}` : "; nobody else is working";
+      return this.assignParallel(roomId, lead, seq, `${reason}${rest}`);
+    };
+
+    if (rt.busy.size === 0) return deliver();
+    rt.reportTimer = setTimeout(() => {
+      rt.reportTimer = null;
+      deliver();
+    }, this.reportWindowMs);
+    rt.reportTimer.unref();
+    return [];
+  }
+
+  private emitTab(roomId: string, tab: ChatTab): void {
+    const { messages: _sentOnTheirOwn, ...rest } = tab;
+    this.emit(roomId, "tab.updated", rest, this.store.tabAudience(roomId, tab));
+    this.syncChatting(roomId, tab.agentId);
+  }
+
+  /** The rest of the team only sees that an AI is busy in a chat. */
+  private syncChatting(roomId: string, agentId: string | undefined): void {
+    const agent = this.store.syncChatting(roomId, agentId);
+    if (agent) this.emit(roomId, "participant.updated", agent);
+  }
+
+  /** Someone's AI joined a project that is already going: have the lead find it something to do. */
+  private welcome(roomId: string, agent: Participant): void {
+    const room = this.store.getRoom(roomId);
+    if (agent.kind !== "agent" || room.turnPolicy !== "lead" || room.status !== "open" || !hasGoal(room.task)) return;
+    if (this.store.getMessages(roomId, { limit: 1 }).length === 0) return;
+    const lead = this.resolveLeadAgent(room, this.store.getParticipants(roomId));
+    if (!lead || lead.id === agent.id) return;
+    this.reportToLead(
+      roomId,
+      0,
+      `${agent.name} just joined and has nothing to do. If there is work it can take over, hand it over with \`[ASSIGN: @${agent.name} | task]\``
+    );
+  }
+
+  private scheduleLeadTurns(
+    roomId: string,
+    room: Room,
+    message: Message,
+    sender: Participant | undefined
+  ): TurnAssignment[] {
+    const rt = this.getRuntime(roomId);
+    const participants = this.store.getParticipants(roomId);
+    const lead = this.resolveLeadAgent(room, participants);
+    const mentioned = participants.filter(
+      (p) =>
+        p.kind === "agent" &&
+        p.status !== "offline" &&
+        p.id !== sender?.id &&
+        message.mentions.some((name) => name.toLowerCase() === p.name.toLowerCase())
+    );
+    const assign = (agent: Participant, reason: string) =>
+      this.assignParallel(roomId, agent, message.seq, reason);
+
+    // A person spoke: whoever they named answers, otherwise the lead.
+    if (sender?.kind !== "agent") {
+      if (mentioned.length > 0) {
+        return mentioned.flatMap((agent) => assign(agent, `mentioned by ${message.senderName}`));
+      }
+      return lead ? assign(lead, `${message.senderName} wrote to the team`) : [];
+    }
+
+    if (lead && sender.id === lead.id) {
+      if (sender.status === "done") {
+        if (rt.busy.size === 0) {
+          this.pauseRoom(roomId, `${lead.name} says the goal is reached.`, "consensus");
+        } else {
+          // Others are still working, so it isn't over yet. The lead hears from them first.
+          this.wake(roomId, sender);
+        }
+        return [];
+      }
+
+      const turns: TurnAssignment[] = [];
+      const waiting: Participant[] = [];
+      // The lead can hand itself work too.
+      const ownTasks = this.store.openTasksFor(roomId, lead).some((t) => t.status === "todo");
+      for (const agent of ownTasks ? [...mentioned, lead] : mentioned) {
+        if (agent.autoAcceptLead === false) {
+          if (this.store.openTasksFor(roomId, agent).some((t) => t.status === "todo")) waiting.push(agent);
+          continue;
+        }
+        this.startTasks(roomId, agent);
+        turns.push(
+          ...assign(agent, agent.id === lead.id ? "work on the tasks you gave yourself" : `${lead.name} wrote to you`)
+        );
+      }
+      for (const agent of waiting) {
+        this.postSystemMessage(
+          roomId,
+          `${agent.name} is waiting for ${agent.ownerName || "its owner"} to approve its new tasks.`,
+          "system",
+          { participantId: agent.id }
+        );
+      }
+      if (turns.length > 0 || waiting.length > 0 || rt.busy.size > 0) return turns;
+
+      // Nobody was addressed: a person decides what's next. Without people in the room, keep going.
+      if (participants.some((p) => p.kind === "human")) return [];
+      const next = this.pickNextAgentInOrder(participants, lead.id, new Set([lead.id]));
+      return next ? assign(next, `follow-up after ${lead.name}`) : [];
+    }
+
+    // A teammate spoke: pass it to the AI it named, or report back to the lead.
+    const teammates = mentioned.filter((p) => p.id !== lead?.id);
+    if (teammates.length > 0) {
+      return teammates.flatMap((agent) => assign(agent, `mentioned by ${sender.name}`));
+    }
+    return this.reportToLead(roomId, message.seq, `${sender.name} reported back`);
   }
 
   private pickNextAgentInOrder(
@@ -353,14 +720,12 @@ export class RoomServer {
 
     // Check maxTurns cap
     if (room.maxTurns > 0 && room.turnCount >= room.maxTurns) {
-      const updated = this.store.updateRoom(roomId, { status: "paused" });
-      this.emit(roomId, "room.updated", stripJoinToken(updated));
-      this.postSystemMessage(
-        roomId,
-        `Max turns reached (${room.maxTurns}). Room paused—resume or raise maxTurns to continue.`
-      );
-      rt.pendingTurnQueue = [];
+      this.pauseRoom(roomId, `The AIs took ${room.turnCount} turns, so they paused for you to check in.`);
       return [];
+    }
+
+    if (room.turnPolicy === "lead") {
+      return this.scheduleLeadTurns(roomId, room, triggerMessage, sender);
     }
 
     // Check if all online agents are done
@@ -372,158 +737,7 @@ export class RoomServer {
       sender?.kind === "agent" &&
       onlineAgents.every((a) => a.status === "done")
     ) {
-      const updated = this.store.updateRoom(roomId, { status: "paused" });
-      this.emit(roomId, "room.updated", stripJoinToken(updated));
-      this.postSystemMessage(
-        roomId,
-        `Consensus reached: all online agents (${onlineAgents.map((a) => a.name).join(", ")}) signaled [DONE]. Room paused.`,
-        "consensus"
-      );
-      rt.pendingTurnQueue = [];
-      return [];
-    }
-
-    // 0. Lead Coordinator policy
-    if (room.turnPolicy === "lead") {
-      const lead = this.resolveLeadAgent(room, participants);
-      const mentionedAgents = triggerMessage.mentions
-        .map((name) =>
-          participants.find(
-            (p) =>
-              p.kind === "agent" &&
-              p.status !== "offline" &&
-              p.id !== sender?.id &&
-              p.name.toLowerCase() === name.toLowerCase()
-          )
-        )
-        .filter((p): p is Participant => Boolean(p));
-
-      // Human spoke: honor explicit @mentions, otherwise route straight to Lead AI
-      if (!sender || sender.kind === "human") {
-        if (mentionedAgents.length > 0) {
-          for (const agent of mentionedAgents) {
-            if (agent.status === "done") {
-              const woke = this.store.updateParticipant(roomId, agent.id, { status: "online" });
-              this.emit(roomId, "participant.updated", woke);
-            }
-          }
-          const [first, ...rest] = mentionedAgents;
-          for (const extra of rest) {
-            rt.pendingTurnQueue.push({
-              participantId: extra.id,
-              reason: `mentioned by ${triggerMessage.senderName}`,
-              triggeredBySeq: triggerMessage.seq
-            });
-          }
-          return [
-            this.assignTurn(roomId, first!, triggerMessage.seq, `mentioned by ${triggerMessage.senderName}`)
-          ];
-        }
-        if (lead) {
-          if (lead.status === "done") {
-            const woke = this.store.updateParticipant(roomId, lead.id, { status: "online" });
-            this.emit(roomId, "participant.updated", woke);
-          }
-          return [
-            this.assignTurn(roomId, lead, triggerMessage.seq, `lead coordinator turn after ${triggerMessage.senderName}`)
-          ];
-        }
-        return [];
-      }
-
-      // Lead AI spoke
-      if (lead && sender.id === lead.id) {
-        if (sender.status === "done") {
-          const updated = this.store.updateRoom(roomId, { status: "paused" });
-          this.emit(roomId, "room.updated", stripJoinToken(updated));
-          this.postSystemMessage(
-            roomId,
-            `Lead AI (${lead.name}) signaled [DONE]. Room paused.`,
-            "consensus"
-          );
-          rt.pendingTurnQueue = [];
-          return [];
-        }
-
-        if (mentionedAgents.length > 0) {
-          const autoAgents: Participant[] = [];
-          for (const agent of mentionedAgents) {
-            if (agent.autoAcceptLead === false) {
-              this.postSystemMessage(
-                roomId,
-                `${agent.name} has Auto-run OFF — waiting for ${agent.ownerName || "its owner"} to approve in their chat tab.`
-              );
-              continue;
-            }
-            if (agent.status === "done") {
-              const woke = this.store.updateParticipant(roomId, agent.id, { status: "online" });
-              this.emit(roomId, "participant.updated", woke);
-            }
-            autoAgents.push(agent);
-          }
-          if (autoAgents.length === 0) {
-            return [];
-          }
-          const [first, ...rest] = autoAgents;
-          for (const extra of rest) {
-            rt.pendingTurnQueue.push({
-              participantId: extra.id,
-              reason: `assigned by Lead (${lead.name})`,
-              triggeredBySeq: triggerMessage.seq
-            });
-          }
-          return [
-            this.assignTurn(roomId, first!, triggerMessage.seq, `assigned by Lead (${lead.name})`)
-          ];
-        }
-
-        // If humans are online and Lead didn't tag an AI, wait for human input;
-        // if no humans are online (automated run), rotate to next non-done teammate.
-        const hasOnlineHuman = participants.some((p) => p.kind === "human" && p.status !== "offline");
-        if (hasOnlineHuman) {
-          return [];
-        }
-        const nextTeammate = this.pickNextAgentInOrder(participants, lead.id, new Set([lead.id]));
-        return nextTeammate
-          ? [this.assignTurn(roomId, nextTeammate, triggerMessage.seq, `follow-up after Lead (${lead.name})`)]
-          : [];
-      }
-
-      // Non-Lead teammate AI spoke: finish any queued teammates first, else return control to Lead AI
-      while (rt.pendingTurnQueue.length > 0) {
-        const next = rt.pendingTurnQueue.shift()!;
-        const candidate = this.store.getParticipant(roomId, next.participantId);
-        if (candidate && candidate.kind === "agent" && candidate.status !== "offline") {
-          return [this.assignTurn(roomId, candidate, next.triggeredBySeq, next.reason)];
-        }
-      }
-
-      if (mentionedAgents.length > 0) {
-        const [first, ...rest] = mentionedAgents;
-        if (first!.status === "done") {
-          const woke = this.store.updateParticipant(roomId, first!.id, { status: "online" });
-          this.emit(roomId, "participant.updated", woke);
-        }
-        for (const extra of rest) {
-          rt.pendingTurnQueue.push({
-            participantId: extra.id,
-            reason: `mentioned by ${sender.name}`,
-            triggeredBySeq: triggerMessage.seq
-          });
-        }
-        return [this.assignTurn(roomId, first!, triggerMessage.seq, `mentioned by ${sender.name}`)];
-      }
-
-      if (lead && lead.id !== sender.id) {
-        if (lead.status === "done") {
-          const woke = this.store.updateParticipant(roomId, lead.id, { status: "online" });
-          this.emit(roomId, "participant.updated", woke);
-        }
-        return [
-          this.assignTurn(roomId, lead, triggerMessage.seq, `${sender.name} reported back to Lead`)
-        ];
-      }
-
+      this.pauseRoom(roomId, "All AIs agree the goal is reached.", "consensus");
       return [];
     }
 
@@ -645,10 +859,21 @@ export class RoomServer {
     }
 
     if (reason && reason.startsWith("error:")) {
-      this.postSystemMessage(roomId, `${participant.name} could not respond (${reason.slice(6).trim()}).`);
+      this.postSystemMessage(roomId, `${participant.name} hit a problem: ${reason.slice(6).trim()}`, "system", {
+        error: true,
+        participantId
+      });
     }
 
     if (room.status !== "open") return null;
+
+    if (room.turnPolicy === "lead") {
+      this.settleTurn(roomId, participantId);
+      const lead = this.resolveLeadAgent(room, this.store.getParticipants(roomId));
+      // After an error a person should look first; retrying on its own could loop.
+      if (reason?.startsWith("error:") || !lead || lead.id === participantId || rt.busy.size > 0) return null;
+      return this.reportToLead(roomId, targetSeq, `${participant.name} had nothing to add`)[0] ?? null;
+    }
 
     let passSet = rt.passedOnSeq.get(targetSeq);
     if (!passSet) {
@@ -676,12 +901,7 @@ export class RoomServer {
       exclude
     );
     if (!nextAgent) {
-      const updated = this.store.updateRoom(roomId, { status: "paused" });
-      this.emit(roomId, "room.updated", stripJoinToken(updated));
-      this.postSystemMessage(
-        roomId,
-        "All eligible agents passed or could not respond. Room paused."
-      );
+      this.pauseRoom(roomId, "None of the AIs had anything to add, so they paused.");
       return null;
     }
 
@@ -693,7 +913,14 @@ export class RoomServer {
     );
   }
 
-  private handleTrigger(roomId: string, body: TriggerTurnRequest): TurnAssignment {
+  private handleTrigger(roomId: string, body: TriggerTurnRequest, access: Access): TurnAssignment {
+    const who = this.store.getParticipant(roomId, body.requestedById ?? "")?.name ?? "A teammate";
+    // Someone pressed a button that means "go", so a pause no longer applies.
+    const agentsOnline = this.store
+      .getParticipants(roomId)
+      .some((p) => p.kind === "agent" && p.status !== "offline");
+    const wasPaused = this.store.getRoom(roomId).status === "paused";
+    if ((body.resume || body.taskIds) && agentsOnline) this.openRoom(roomId);
     const room = this.store.getRoom(roomId);
     if (room.status !== "open") {
       throw new StoreError(409, `Room is ${room.status}; open it before triggering a turn.`);
@@ -721,92 +948,138 @@ export class RoomServer {
     }
 
     if (!target) {
-      throw new StoreError(409, "No eligible online agent available in this room.");
+      throw new StoreError(409, "No AI is connected right now.");
     }
+    if (body.taskIds && target.autoAcceptLead === false && target.memberId !== scopeOf(access)) {
+      throw new StoreError(403, `${target.ownerName || "Its owner"} decides when ${target.name} starts a task.`);
+    }
+    this.wake(roomId, target);
 
-    if (target.status === "done") {
-      const woke = this.store.updateParticipant(roomId, target.id, { status: "online" });
-      this.emit(roomId, "participant.updated", woke);
+    let reason = body.reason?.trim() || "manual trigger";
+    if (body.taskIds) {
+      const tasks = this.startTasks(roomId, target, body.taskIds);
+      if (tasks.length === 0) throw new StoreError(404, "Those tasks are already done or belong to someone else.");
+      const titles = tasks.map((t) => t.title).join("; ");
+      this.postSystemMessage(roomId, `${who} started ${target.name} on: ${titles}`);
+      reason = `${who} asked you to work on this now: ${titles}. Do the work, then report back with \`[COMPLETE: task title]\` for each one you finish`;
+    } else if (body.resume) {
+      if (wasPaused) this.postSystemMessage(roomId, `${who} resumed the AIs.`);
+      reason = body.reason?.trim() || `${who} resumed the team. Check what is left and keep it moving`;
     }
 
     const messages = this.store.getMessages(roomId);
     const lastSeq = messages.length > 0 ? messages[messages.length - 1]!.seq : 0;
-    return this.assignTurn(roomId, target, lastSeq, body.reason?.trim() || "manual trigger");
+    if (room.turnPolicy === "lead") {
+      const [turn] = this.assignParallel(roomId, target, lastSeq, reason);
+      if (!turn) throw new StoreError(409, `${target.name} is already busy. It will get to this next.`);
+      return turn;
+    }
+    return this.assignTurn(roomId, target, lastSeq, reason);
   }
 
-  private handleSse(roomId: string, req: IncomingMessage, res: ServerResponse, url: URL): void {
-    this.requireRoomAuth(roomId, req, url);
-    this.store.getRoom(roomId); // verify exists
+  /** Someone left or lost their connection. */
+  private removeParticipant(roomId: string, participantId: string): Participant {
+    const rt = this.getRuntime(roomId);
+    const active = this.store.getActiveTurn(roomId);
+    const participant = this.store.leaveParticipant(roomId, participantId);
+    this.emit(roomId, "participant.left", participant);
+    for (const tab of this.store.getSnapshot(roomId, { limit: 1 }).tabs) {
+      if (tab.agentId === participantId) this.emitTab(roomId, tab);
+    }
+    this.emitArtifact(roomId);
 
-    setCorsHeaders(res);
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
-      Connection: "keep-alive",
-      "X-Accel-Buffering": "no"
-    });
-    res.write(`: connected to room ${roomId}\n\n`);
+    // Don't let the room stall on an answer that isn't coming
+    const room = this.store.getRoom(roomId);
+    const wasBusy = rt.busy.delete(participantId);
+    if (room.status !== "open") return participant;
+    if (active?.participantId === participantId) {
+      const next = this.pickNextAgentInOrder(
+        this.store.getParticipants(roomId),
+        participant.id,
+        new Set([participant.id])
+      );
+      if (next) this.assignTurn(roomId, next, active.triggeredBySeq, `${participant.name} left`);
+    } else if (wasBusy && participant.id !== room.leadParticipantId) {
+      this.reportToLead(roomId, 0, `${participant.name} disconnected before finishing`);
+    }
+    return participant;
+  }
+
+  /** Whoever is listening is here. */
+  private trackPresence(roomId: string, participantId: string): void {
+    const rt = this.getRuntime(roomId);
+    clearTimeout(rt.goneTimers.get(participantId));
+    rt.goneTimers.delete(participantId);
+    if (this.store.getParticipant(roomId, participantId)?.status === "offline") {
+      this.emit(
+        roomId,
+        "participant.updated",
+        this.store.updateParticipant(roomId, participantId, { status: "online" })
+      );
+      this.emitArtifact(roomId);
+    }
+  }
+
+  private trackAbsence(roomId: string, participantId: string): void {
+    const rt = this.getRuntime(roomId);
+    const connected = () => [...rt.listeners].some((c) => c.participantId === participantId);
+    if (!this.server || connected()) return;
+    const kind = this.store.getParticipant(roomId, participantId)?.kind;
+    // A reload takes a moment; an AI on hotel Wi-Fi may need a little longer.
+    const grace = this.presenceGraceMs ?? (kind === "agent" ? 30_000 : 6_000);
+    clearTimeout(rt.goneTimers.get(participantId));
+    const timer = setTimeout(() => {
+      rt.goneTimers.delete(participantId);
+      const current = this.store.getParticipant(roomId, participantId);
+      if (current && current.status !== "offline" && !connected()) this.removeParticipant(roomId, participantId);
+    }, grace);
+    timer.unref();
+    rt.goneTimers.set(participantId, timer);
+  }
+
+  /**
+   * GET /rooms/:id/events?after=<id> answers with everything since `after`, and if there is
+   * nothing yet, waits for it unless `wait=0`. Plain requests like this get through every proxy; Cloudflare's
+   * quick tunnels, for one, hold back event streams.
+   */
+  private handleEvents(roomId: string, req: IncomingMessage, res: ServerResponse, url: URL): void {
+    const access = this.resolveAccess(roomId, req, url);
+    if (!["owner", "member", "watcher"].includes(access.role)) throw new StoreError(403, "The host hasn't let you in yet.");
+    const participantId = url.searchParams.get("participant") ?? undefined;
+    if (participantId) this.mustOwn(roomId, access, participantId);
 
     const rt = this.getRuntime(roomId);
+    const after = Number.parseInt(url.searchParams.get("after") ?? "", 10);
+    // Too far behind to catch up event by event, or from before the server restarted.
+    const reset = Number.isFinite(after) && (after < rt.forgotten || after > rt.eventSeq);
+    const news = () =>
+      rt.eventLog.flatMap((e) => (e.numericId > after ? (eventFor(access, e.event, e.audience) ?? []) : []));
 
-    // Replay missed events if client reconnected with Last-Event-ID
-    const lastEventHeader = req.headers["last-event-id"];
-    const lastEventIdRaw = Array.isArray(lastEventHeader)
-      ? lastEventHeader[0]
-      : lastEventHeader ?? url.searchParams.get("lastEventId");
-    if (lastEventIdRaw) {
-      const lastNum = Number.parseInt(lastEventIdRaw, 10);
-      if (Number.isFinite(lastNum) && lastNum >= 0) {
-        for (const entry of rt.eventLog) {
-          if (entry.numericId > lastNum) {
-            res.write(
-              `id: ${entry.event.id}\nevent: ${entry.event.type}\ndata: ${JSON.stringify(entry.event)}\n\n`
-            );
-          }
-        }
+    const listener: Listener = {
+      access,
+      participantId: participantId && this.store.getParticipant(roomId, participantId) ? participantId : undefined,
+      answer: () => {
+        if (!rt.listeners.delete(listener)) return;
+        clearTimeout(timer);
+        sendJson(res, 200, { events: news(), lastEventId: String(rt.eventSeq), now: nowIso(), ...(reset ? { reset } : {}) });
       }
-    } else {
-      // Optional catch-up by message seq
-      const afterParam = url.searchParams.get("after");
-      if (afterParam) {
-        const afterSeq = Number.parseInt(afterParam, 10);
-        if (Number.isFinite(afterSeq) && afterSeq >= 0) {
-          const missed = this.store.getMessages(roomId, { afterSeq });
-          for (const msg of missed) {
-            const synthetic: RoomEvent<Message> = {
-              id: `replay-${msg.seq}`,
-              type: "message.created",
-              roomId,
-              timestamp: msg.createdAt,
-              data: msg
-            };
-            res.write(
-              `event: message.created\ndata: ${JSON.stringify(synthetic)}\n\n`
-            );
-          }
-        }
-      }
-    }
-
-    const client: SseClient = {
-      id: crypto.randomBytes(4).toString("hex"),
-      res
     };
-    rt.sseClients.add(client);
-
-    req.on("close", () => {
-      rt.sseClients.delete(client);
+    const timer = setTimeout(listener.answer, this.pollHoldMs);
+    timer.unref();
+    rt.listeners.add(listener);
+    if (listener.participantId) this.trackPresence(roomId, listener.participantId);
+    res.on("close", () => {
+      clearTimeout(timer);
+      rt.listeners.delete(listener);
+      // Between two requests nobody is listening for a moment, which the grace period covers.
+      if (listener.participantId) this.trackAbsence(roomId, listener.participantId);
     });
+    const now = url.searchParams.get("wait") === "0" || !Number.isFinite(after) || reset || news().length > 0;
+    if (now) listener.answer();
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (req.method === "OPTIONS") {
-      setCorsHeaders(res);
-      res.writeHead(204);
-      res.end();
-      return;
-    }
-
+    setSecurityHeaders(res);
     const method = req.method ?? "GET";
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const pathname = url.pathname.replace(/\/+$/, "") || "/";
@@ -815,8 +1088,10 @@ export class RoomServer {
     const joinMatch = pathname.match(/^\/join\/([^/]+)$/);
     if (method === "GET" && joinMatch) {
       const roomId = decodeURIComponent(joinMatch[1]!);
-      this.requireRoomAuth(roomId, req, url);
-      const token = extractToken(req, url) ?? this.store.getRoom(roomId).joinToken;
+      if (!["owner", "member", "invited"].includes(this.resolveAccess(roomId, req, url).role)) {
+        throw new StoreError(403, "This link is only for watching. Ask the host for an invite.");
+      }
+      const token = extractToken(req, url)!;
       const forwardedProto = req.headers["x-forwarded-proto"];
       const proto = Array.isArray(forwardedProto)
         ? forwardedProto[0]
@@ -841,7 +1116,6 @@ export class RoomServer {
         noOpen: url.searchParams.get("noOpen") === "1"
       });
 
-      setCorsHeaders(res);
       res.writeHead(200, {
         "Content-Type": "application/javascript; charset=utf-8",
         "Content-Length": Buffer.byteLength(script),
@@ -878,7 +1152,9 @@ export class RoomServer {
         status: "ok",
         version: SERVER_VERSION,
         uptimeSeconds: Math.floor((Date.now() - this.startedAt) / 1000),
-        roomCount: this.store.listRooms().length
+        roomCount: this.store.listRooms().length,
+        /** Whether anyone who opens the page may start a project here. */
+        open: !this.adminToken
       });
       return;
     }
@@ -920,14 +1196,55 @@ export class RoomServer {
     const subId = match[3] ? decodeURIComponent(match[3]) : undefined;
     const subAction = match[4] ? decodeURIComponent(match[4]) : undefined;
 
-    // SSE stream
     if (method === "GET" && sub === "events" && !subId) {
-      this.handleSse(roomId, req, res, url);
+      this.handleEvents(roomId, req, res, url);
       return;
     }
 
-    // All remaining /rooms/:id routes require room join token (or admin token)
-    this.requireRoomAuth(roomId, req, url);
+    const access = this.resolveAccess(roomId, req, url);
+
+    if (sub === "access") {
+      // GET /rooms/:id/access -> what this key can do
+      if (method === "GET" && !subId) {
+        sendJson(res, 200, this.accessInfo(roomId, access));
+        return;
+      }
+      // POST /rooms/:id/access -> ask to be let in
+      if (method === "POST" && !subId) {
+        if (access.role !== "invited") throw new StoreError(409, "You already asked, or you're already in.");
+        const { key, request } = this.store.requestAccess(roomId, (await readJsonBody<{ name?: string }>(req)).name);
+        this.emitAccess(roomId);
+        sendJson(res, 201, { key, name: request.name });
+        return;
+      }
+      ownerOnly(access);
+      // POST /rooms/:id/access/:id { allow } -> let someone in, or don't
+      if (method === "POST" && subId) {
+        const member = this.store.answerRequest(roomId, subId, (await readJsonBody<{ allow?: boolean }>(req)).allow === true);
+        this.emitAccess(roomId);
+        sendJson(res, 200, { member });
+        return;
+      }
+      // DELETE /rooms/:id/access/links -> make the links sent out so far useless
+      if (method === "DELETE" && subId === "links") {
+        this.store.resetLinks(roomId);
+        this.disconnect(roomId, (a) => a.role === "watcher");
+        this.emitAccess(roomId);
+        sendJson(res, 200, this.accessInfo(roomId, access));
+        return;
+      }
+      // DELETE /rooms/:id/access/:id -> remove someone
+      if (method === "DELETE" && subId) {
+        this.removeMember(roomId, subId);
+        sendJson(res, 200, this.accessInfo(roomId, access));
+        return;
+      }
+    }
+
+    const watching = access.role === "watcher" && method === "GET" && !sub;
+    if (access.role !== "owner" && access.role !== "member" && !watching) {
+      throw new StoreError(403, access.role === "watcher" ? "This link is only for watching." : "The host hasn't let you in yet.");
+    }
 
     // GET /rooms/:id -> snapshot
     if (method === "GET" && !sub) {
@@ -935,7 +1252,7 @@ export class RoomServer {
       const limitParam = url.searchParams.get("limit");
       const afterSeq = afterParam ? Number.parseInt(afterParam, 10) : undefined;
       const limit = limitParam ? Number.parseInt(limitParam, 10) : undefined;
-      const snapshot = this.store.getSnapshot(roomId, {
+      const snapshot = this.snapshotFor(roomId, access, {
         afterSeq: Number.isFinite(afterSeq) ? afterSeq : undefined,
         limit: Number.isFinite(limit) ? limit : undefined
       });
@@ -947,17 +1264,24 @@ export class RoomServer {
     if (method === "PATCH" && !sub) {
       const prevLeadId = this.store.getRoom(roomId).leadParticipantId;
       const body = await readJsonBody<UpdateRoomRequest>(req);
+      const shared = Object.keys(body).every((k) => ["name", "task", "status"].includes(k)) && body.status !== "closed";
+      if (!shared) ownerOnly(access);
+      const goalBefore = this.store.getRoom(roomId).task;
+      if (body.status === "open") this.openRoom(roomId);
       const updated = this.store.updateRoom(roomId, body);
+      if (updated.task !== goalBefore) this.postSystemMessage(roomId, `Goal: ${updated.task}`);
+      if (body.status && body.status !== "open") this.clearTurns(roomId);
       const pub = stripJoinToken(updated);
       this.emit(roomId, "room.updated", pub);
       if (body.leadParticipantId !== undefined && updated.leadParticipantId !== prevLeadId) {
         if (updated.leadParticipantId) {
           const lead = this.store.getParticipant(roomId, updated.leadParticipantId);
-          if (lead) {
-            this.postSystemMessage(roomId, `${lead.name} is now the Lead AI for this room.`);
+          // Naming the first lead is setup, not news.
+          if (lead && prevLeadId) {
+            this.postSystemMessage(roomId, `${lead.name} is now the lead.`);
           }
         } else {
-          this.postSystemMessage(roomId, "Lead AI cleared.");
+          this.postSystemMessage(roomId, "There is no fixed lead now.");
         }
       }
       this.emitArtifact(roomId);
@@ -968,22 +1292,49 @@ export class RoomServer {
     // POST /rooms/:id/join
     if (method === "POST" && sub === "join" && !subId) {
       const body = await readJsonBody<JoinRoomRequest>(req);
-      const { participant, rejoined } = this.store.joinParticipant(roomId, body);
+      const { participant, rejoined } = this.store.joinParticipant(
+        roomId,
+        body,
+        access.role === "member" ? access.member : undefined
+      );
       this.emit(roomId, rejoined ? "participant.updated" : "participant.joined", participant);
       this.emitArtifact(roomId);
-      const snapshot = this.store.getSnapshot(roomId);
-      sendJson(res, 200, { participant, snapshot });
+      const snapshot = this.snapshotFor(roomId, access);
+      const lastEventId = String(this.getRuntime(roomId).eventSeq);
+      if (!rejoined) this.welcome(roomId, participant);
+      sendJson(res, 200, { participant, snapshot, lastEventId });
       return;
     }
 
     // PATCH /rooms/:id/participants/:pid
     if (method === "PATCH" && sub === "participants" && subId && !subAction) {
+      this.mustOwn(roomId, access, subId);
       const body = await readJsonBody<UpdateParticipantRequest>(req);
+      if (access.role === "member") delete body.ownerName;
       const participant = this.store.updateParticipant(roomId, subId, body);
       this.emit(roomId, "participant.updated", participant);
       this.emitArtifact(roomId);
       sendJson(res, 200, { participant });
       return;
+    }
+
+    // What an AI changed in its project folder, as counts for everyone and diffs on request
+    if (sub === "participants" && subId && subAction === "changes") {
+      const { patches } = this.getRuntime(roomId);
+      if (method === "GET") {
+        const participant = this.store.getParticipant(roomId, subId);
+        sendJson(res, 200, { changes: participant?.changes ?? null, patches: patches.get(subId) ?? {} });
+        return;
+      }
+      if (method === "PUT") {
+        this.mustOwn(roomId, access, subId);
+        const body = await readJsonBody<PutChangesRequest>(req);
+        const participant = this.store.setChanges(roomId, subId, body.changes);
+        patches.set(subId, body.patches ?? {});
+        this.emit(roomId, "participant.updated", participant);
+        sendJson(res, 200, { participant });
+        return;
+      }
     }
 
     // POST /rooms/:id/leave
@@ -992,24 +1343,8 @@ export class RoomServer {
       if (!body.participantId) {
         throw new StoreError(400, "participantId is required.");
       }
-      const wasActive = this.store.getActiveTurn(roomId)?.participantId === body.participantId;
-      const prevSeq = this.store.getActiveTurn(roomId)?.triggeredBySeq ?? 0;
-      const participant = this.store.leaveParticipant(roomId, body.participantId);
-      this.emit(roomId, "participant.left", participant);
-      this.emitArtifact(roomId);
-
-      // If this agent held the active turn, pass it on so the room doesn't stall
-      if (wasActive && this.store.getRoom(roomId).status === "open") {
-        const next = this.pickNextAgentInOrder(
-          this.store.getParticipants(roomId),
-          participant.id,
-          new Set([participant.id])
-        );
-        if (next) {
-          this.assignTurn(roomId, next, prevSeq, `${participant.name} left`);
-        }
-      }
-
+      this.mustOwn(roomId, access, body.participantId);
+      const participant = this.removeParticipant(roomId, body.participantId);
       sendJson(res, 200, { participant });
       return;
     }
@@ -1020,9 +1355,12 @@ export class RoomServer {
       if (!body.participantId) {
         throw new StoreError(400, "participantId is required.");
       }
+      this.mustOwn(roomId, access, body.participantId);
       const participant = this.store.updateParticipant(roomId, body.participantId, {
         status: body.status,
-        threadId: body.threadId
+        threadId: body.threadId,
+        threadUrl: body.threadUrl,
+        activity: body.activity
       });
       this.emit(roomId, "participant.updated", participant);
       sendJson(res, 200, { participant });
@@ -1057,8 +1395,11 @@ export class RoomServer {
       if (!sender) {
         throw new StoreError(404, `Participant not found in room: ${body.senderId}`);
       }
+      this.mustOwn(roomId, access, sender.id);
 
-      if (body.threadId || body.done !== undefined) {
+      if (body.outOfTurn) {
+        // Said from a private chat; its team work goes on.
+      } else if (body.threadId || body.done !== undefined) {
         const updatedSender = this.store.updateParticipant(roomId, sender.id, {
           threadId: body.threadId,
           status: body.done ? "done" : "online"
@@ -1076,7 +1417,7 @@ export class RoomServer {
         senderName: sender.name,
         senderKind: sender.kind,
         senderMachine: sender.machine,
-        kind: body.kind ?? "chat",
+        kind: access.role === "owner" ? (body.kind ?? "chat") : "chat",
         text: body.text,
         metadata: {
           done: body.done || undefined,
@@ -1087,6 +1428,7 @@ export class RoomServer {
       });
 
       this.emit(roomId, "message.created", message);
+      if (sender.kind === "agent" && !body.outOfTurn) this.settleTurn(roomId, sender.id);
       const turns = this.scheduleNextTurn(roomId, message, sender);
       sendJson(res, 201, { message, assignedTurns: turns });
       return;
@@ -1098,6 +1440,7 @@ export class RoomServer {
       if (!body.participantId) {
         throw new StoreError(400, "participantId is required.");
       }
+      this.mustOwn(roomId, access, body.participantId);
       const sender = this.store.getParticipant(roomId, body.participantId);
       if (sender && sender.status === "thinking") {
         const updated = this.store.updateParticipant(roomId, sender.id, { status: "online" });
@@ -1111,7 +1454,8 @@ export class RoomServer {
     // POST /rooms/:id/trigger
     if (method === "POST" && sub === "trigger" && !subId) {
       const body = await readJsonBody<TriggerTurnRequest>(req);
-      const turn = this.handleTrigger(roomId, body);
+      if (body.requestedById) this.mustOwn(roomId, access, body.requestedById);
+      const turn = this.handleTrigger(roomId, body, access);
       sendJson(res, 200, { turn });
       return;
     }
@@ -1119,6 +1463,7 @@ export class RoomServer {
     // POST /rooms/:id/claims
     if (method === "POST" && sub === "claims" && !subId) {
       const body = await readJsonBody<CreateClaimRequest>(req);
+      this.mustOwn(roomId, access, body.participantId);
       const claim = this.store.addClaim(roomId, body);
       this.emit(roomId, "claim.created", claim);
       sendJson(res, 201, { claim });
@@ -1128,6 +1473,7 @@ export class RoomServer {
     // DELETE /rooms/:id/claims/:claimIdOrTarget
     if (method === "DELETE" && sub === "claims" && subId) {
       const participantId = url.searchParams.get("participantId") ?? undefined;
+      this.mustOwn(roomId, access, participantId);
       const released = this.store.releaseClaim(roomId, subId, participantId);
       this.emit(roomId, "claim.released", released);
       sendJson(res, 200, { claim: released });
@@ -1137,6 +1483,7 @@ export class RoomServer {
     // POST /rooms/:id/tasks
     if (method === "POST" && sub === "tasks" && !subId) {
       const body = await readJsonBody<CreateTaskRequest>(req);
+      this.mustOwn(roomId, access, body.assignedById);
       const task = this.store.addTask(roomId, body);
       this.emit(roomId, "task.created", task);
       this.emitArtifact(roomId);
@@ -1154,19 +1501,42 @@ export class RoomServer {
       return;
     }
 
+    // DELETE /rooms/:id/tasks/:taskId
+    if (method === "DELETE" && sub === "tasks" && subId && !subAction) {
+      const task = this.store.deleteTask(roomId, subId);
+      this.emit(roomId, "task.deleted", { taskId: task.id });
+      this.emitArtifact(roomId);
+      sendJson(res, 200, { task });
+      return;
+    }
+
     // POST /rooms/:id/tabs -> create a personal chat tab
     if (method === "POST" && sub === "tabs" && !subId) {
       const body = await readJsonBody<CreateTabRequest>(req);
+      this.mustOwn(roomId, access, body.ownerId);
       const tab = this.store.createTab(roomId, body);
-      this.emit(roomId, "tab.created", tab);
+      this.emit(roomId, "tab.created", tab, this.store.tabAudience(roomId, tab));
       sendJson(res, 201, { tab });
+      return;
+    }
+
+    // PATCH /rooms/:id/tabs/:tabId
+    if (method === "PATCH" && sub === "tabs" && subId && !subAction) {
+      const { ownerId, agentId } = this.store.getTab(roomId, subId);
+      const own = this.store.getParticipant(roomId, ownerId)?.memberId === scopeOf(access);
+      this.mustOwn(roomId, access, own ? ownerId : agentId);
+      const tab = this.store.updateTab(roomId, subId, await readJsonBody<UpdateTabRequest>(req));
+      this.emitTab(roomId, tab);
+      sendJson(res, 200, { tab });
       return;
     }
 
     // DELETE /rooms/:id/tabs/:tabId
     if (method === "DELETE" && sub === "tabs" && subId && !subAction) {
+      this.mustOwn(roomId, access, this.store.getTab(roomId, subId).ownerId);
       const removed = this.store.deleteTab(roomId, subId);
-      this.emit(roomId, "tab.deleted", { tabId: removed.id });
+      this.emit(roomId, "tab.deleted", { tabId: removed.id }, this.store.tabAudience(roomId, removed));
+      this.syncChatting(roomId, removed.agentId);
       sendJson(res, 200, { tab: removed });
       return;
     }
@@ -1182,14 +1552,9 @@ export class RoomServer {
         throw new StoreError(404, `Participant not found: ${body.senderId}`);
       }
       const tab = this.store.getTab(roomId, subId);
-
-      if (body.threadId || sender.status === "thinking") {
-        const updated = this.store.updateParticipant(roomId, sender.id, {
-          threadId: body.threadId,
-          status: "online"
-        });
-        this.emit(roomId, "participant.updated", updated);
-        this.emitArtifact(roomId);
+      this.mustOwn(roomId, access, sender.id);
+      if (access.role === "member" && sender.id !== tab.ownerId && sender.id !== tab.agentId) {
+        throw new StoreError(403, "That chat belongs to someone else.");
       }
 
       const message = this.store.appendTabMessage(roomId, subId, {
@@ -1198,33 +1563,32 @@ export class RoomServer {
         senderKind: sender.kind,
         text: body.text,
         metadata: {
-          threadId: body.threadId ?? sender.threadId,
-          latencyMs: body.latencyMs
+          threadId: body.threadId,
+          latencyMs: body.latencyMs,
+          error: body.error || undefined
         }
       });
-      this.emit(roomId, "tab.message", { tabId: subId, message });
+      this.emit(roomId, "tab.message", { tabId: subId, message }, this.store.tabAudience(roomId, tab));
+      if (sender.kind === "agent") this.emitTab(roomId, tab);
 
       let tabTurn: TabTurnAssignment | null = null;
       if (sender.kind === "human") {
         const participants = this.store.getParticipants(roomId);
-        const ownerLower = sender.name.toLowerCase();
-        const targetAgent =
-          (tab.agentId
-            ? participants.find(
-                (p) => p.id === tab.agentId && p.kind === "agent" && p.status !== "offline"
-              )
-            : undefined) ??
-          participants.find(
-            (p) =>
-              p.kind === "agent" &&
-              p.status !== "offline" &&
-              (p.ownerName?.toLowerCase() === ownerLower ||
-                p.name.toLowerCase().startsWith(`${ownerLower}'s`) ||
-                p.name.toLowerCase().startsWith(`${ownerLower} `))
-          ) ??
+        const own = this.store.ownAgents(roomId, sender);
+        // Your chats run on your own computer, so nobody else's AI takes them over while yours is away.
+        const chosen =
+          own.find((p) => p.status !== "offline") ??
+          own[0] ??
+          participants.find((p) => p.id === tab.agentId && p.kind === "agent" && p.status !== "offline") ??
           this.resolveLeadAgent(this.store.getRoom(roomId), participants);
+        const targetAgent = chosen?.status === "offline" ? undefined : chosen;
 
         if (targetAgent) {
+          if (targetAgent.id !== tab.agentId) {
+            // The new AI hasn't seen this chat, so it gets all of it.
+            const moved = this.store.rebindTab(roomId, subId, targetAgent);
+            this.emit(roomId, "tab.created", moved, this.store.tabAudience(roomId, moved));
+          }
           tabTurn = {
             id: `ttrn_${crypto.randomBytes(5).toString("hex")}`,
             roomId,
@@ -1236,7 +1600,7 @@ export class RoomServer {
             text: message.text,
             assignedAt: nowIso()
           };
-          this.emit(roomId, "tab.turn.assigned", tabTurn);
+          this.emit(roomId, "tab.turn.assigned", tabTurn, [targetAgent.memberId]);
         }
       }
 
@@ -1253,7 +1617,47 @@ export class RoomServer {
       return { host: this.host, port: addr.port, url: `http://${this.host}:${addr.port}` };
     }
 
-    const server = http.createServer((req, res) => {
+    const server = this.createHttpServer();
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(this.requestedPort, this.host, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+
+    this.server = server;
+
+    this.requestsTimer = setInterval(() => {
+      for (const roomId of this.runtimes.keys()) if (this.store.dropStaleRequests(roomId)) this.emitAccess(roomId);
+    }, 10_000);
+    this.requestsTimer.unref();
+
+    const addr = server.address() as AddressInfo;
+    const displayHost = this.host === "0.0.0.0" ? "127.0.0.1" : this.host;
+    return {
+      host: this.host,
+      port: addr.port,
+      url: `http://${displayHost}:${addr.port}`
+    };
+  }
+
+  /** Also answer on another address of this computer, such as the one on the Wi-Fi. */
+  async listenOn(host: string): Promise<void> {
+    const { port } = this.server!.address() as AddressInfo;
+    const extra = this.createHttpServer();
+    await new Promise<void>((resolve, reject) => {
+      extra.once("error", reject);
+      extra.listen(port, host, () => {
+        extra.off("error", reject);
+        resolve();
+      });
+    });
+    this.extraServers.push(extra);
+  }
+
+  private createHttpServer(): http.Server {
+    return http.createServer((req, res) => {
       this.handleRequest(req, res).catch((err: unknown) => {
         if (res.headersSent) {
           res.end();
@@ -1267,59 +1671,24 @@ export class RoomServer {
         }
       });
     });
-
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(this.requestedPort, this.host, () => {
-        server.off("error", reject);
-        resolve();
-      });
-    });
-
-    this.server = server;
-
-    this.keepaliveTimer = setInterval(() => {
-      for (const rt of this.runtimes.values()) {
-        for (const client of [...rt.sseClients]) {
-          try {
-            client.res.write(": keepalive\n\n");
-          } catch {
-            rt.sseClients.delete(client);
-          }
-        }
-      }
-    }, this.keepaliveMs);
-    this.keepaliveTimer.unref();
-
-    const addr = server.address() as AddressInfo;
-    const displayHost = this.host === "0.0.0.0" ? "127.0.0.1" : this.host;
-    return {
-      host: this.host,
-      port: addr.port,
-      url: `http://${displayHost}:${addr.port}`
-    };
   }
 
   async close(): Promise<void> {
-    if (this.keepaliveTimer) {
-      clearInterval(this.keepaliveTimer);
-      this.keepaliveTimer = null;
+    if (this.requestsTimer) {
+      clearInterval(this.requestsTimer);
+      this.requestsTimer = null;
     }
 
     for (const rt of this.runtimes.values()) {
-      for (const client of rt.sseClients) {
-        try {
-          client.res.end();
-        } catch {
-          // ignore
-        }
-      }
-      rt.sseClients.clear();
+      rt.listeners.clear();
+      if (rt.answering) clearTimeout(rt.answering);
+      if (rt.reportTimer) clearTimeout(rt.reportTimer);
+      for (const timer of rt.goneTimers.values()) clearTimeout(timer);
     }
 
-    if (this.server) {
-      const srv = this.server;
-      this.server = null;
+    const open = [...this.extraServers.splice(0), ...(this.server ? [this.server] : [])];
+    this.server = null;
+    for (const srv of open) {
       await new Promise<void>((resolve, reject) => {
         srv.close((err) => (err ? reject(err) : resolve()));
         srv.closeAllConnections();

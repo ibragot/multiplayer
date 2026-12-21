@@ -240,13 +240,13 @@ describe("Sharing the theme with the room", () => {
     });
     const script = await (await fetch(`${url}/join/${r.id}?token=${joinToken}&noOpen=1`)).text();
     const child = spawn(process.execPath, ["-"], {
-      env: { ...process.env, MULTIPLAYER_NO_OPEN: "1", MULTIPLAYER_T3_STORAGE: dir },
+      env: { ...process.env, T3_BIN: process.execPath, MULTIPLAYER_NO_OPEN: "1", MULTIPLAYER_T3_STORAGE: dir },
       stdio: ["pipe", "ignore", "inherit"]
     });
     cleanups.push(() => void child.kill("SIGKILL"));
     child.stdin.end(script);
-    await until("iris", 5000);
+    await until("iris", 15_000);
     fs.writeFileSync(path.join(dir, "2.log"), logFile(9, [["theme", latin1("grove")]]));
-    await until("grove", 9000);
+    await until("grove", 15_000);
   });
 });

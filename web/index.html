@@ -16,9 +16,11 @@
       <defs>
         <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16" /></symbol>
         <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M15 4v16" /></symbol>
-        <symbol id="i-drawer" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M3 15h18" /></symbol>
+        <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 6v12M15 6v12" /></symbol>
+        <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.500v13l10.500-6.500Z" /></symbol>
+        <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+        <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 5h5v5M19 5l-8 8M17 14v3a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h3" /></symbol>
         <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4" /></symbol>
-        <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5c-1.3 0-2.5-.3-3.6-.9L4 19.500l1.400-4.400A7.500 7.500 0 1 1 20 11.500Z" /></symbol>
         <symbol id="i-new" viewBox="0 0 24 24"><path d="M12 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-6" /><path d="m18.500 3.500 2 2L13 13l-2.700.7.7-2.700Z" /></symbol>
         <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9" /><circle cx="16" cy="7" r="2.500" /><circle cx="8" cy="17" r="2.500" /></symbol>
         <symbol id="i-invite" viewBox="0 0 24 24"><circle cx="10" cy="8" r="3.500" /><path d="M3.500 20c.5-3.700 3-6 6.500-6 1.700 0 3.100.5 4.200 1.400M18.500 14v6M15.500 17h6" /></symbol>
@@ -40,6 +42,13 @@
           <p id="lobby-lead">One workspace for your team and everyone's T3 Code AI.</p>
         </header>
 
+        <section id="lobby-wait" class="lobby-wait" role="status" hidden>
+          <h2><span class="dot" data-status="thinking"></span>Waiting for the host to let you in</h2>
+          <p id="lobby-wait-text"></p>
+          <button id="btn-stop-waiting" class="btn btn-quiet" type="button">Cancel</button>
+        </section>
+
+        <div id="lobby-forms" class="lobby-forms">
         <div class="segmented" role="tablist" id="lobby-tabs">
           <button id="tab-create" type="button" role="tab" aria-selected="true">New project</button>
           <button id="tab-join" type="button" role="tab" aria-selected="false">Join a team</button>
@@ -53,10 +62,6 @@
           <label class="field">
             <span>Project name</span>
             <input id="create-room-name" type="text" placeholder="Hackathon MVP" />
-          </label>
-          <label class="field">
-            <span>What are you building?</span>
-            <textarea id="create-room-task" rows="3" placeholder="The lead's AI uses this to split up the work."></textarea>
           </label>
           <button type="submit" class="btn btn-primary btn-lg">Start project</button>
         </form>
@@ -72,6 +77,7 @@
           </label>
           <button type="submit" class="btn btn-primary btn-lg">Join project</button>
         </form>
+        </div>
 
         <p id="lobby-error" class="form-error" role="alert" hidden></p>
 
@@ -109,7 +115,7 @@
             <span id="activity-dot" class="dot"></span>
           </button>
 
-          <div class="sidebar-label">
+          <div class="sidebar-label needs-member">
             <span>Your chats</span>
             <button id="btn-new-tab" class="icon-btn icon-btn-sm" type="button" aria-label="New chat with your AI" title="New chat with your AI">
               <svg class="i"><use href="#i-new" /></svg>
@@ -136,32 +142,39 @@
           </button>
           <div class="crumbs">
             <span id="project-monogram" class="monogram" aria-hidden="true"></span>
-            <span id="top-project-name" class="crumb-project"></span>
+            <button id="top-project-name" class="crumb-project" type="button" title="Edit project name and goal"></button>
             <span class="crumb-sep" aria-hidden="true">/</span>
             <span id="top-active-view" class="crumb-view"></span>
+            <span class="watching-tag">Watching</span>
           </div>
-          <button class="btn btn-quiet" type="button" data-open-invite>
+          <a id="link-open-thread" class="btn btn-quiet" target="_blank" rel="noopener noreferrer" title="Open this AI's thread in T3 Code" hidden>
+            <svg class="i"><use href="#i-external" /></svg>
+            <span>Open in T3 Code</span>
+          </a>
+          <button id="btn-pause" class="needs-member btn btn-quiet" type="button" hidden></button>
+          <button class="btn btn-quiet needs-member" type="button" data-open-invite title="Invite a teammate">
             <svg class="i"><use href="#i-invite" /></svg>
             <span>Invite</span>
-          </button>
-          <button id="btn-toggle-bottom" class="icon-btn" type="button" aria-label="Room log" title="Room log">
-            <svg class="i"><use href="#i-drawer" /></svg>
           </button>
           <button id="btn-toggle-right" class="icon-btn" type="button" aria-label="Responsibilities and team" title="Responsibilities and team">
             <svg class="i"><use href="#i-panel" /></svg>
           </button>
         </header>
 
+        <!-- Whatever needs this person right now -->
+        <div id="attention" class="attention" role="status" hidden></div>
+
         <!-- AI Activity: read-only -->
         <main id="view-ai-activity" class="pane">
-          <div id="activity-now" class="now" aria-label="What each AI is doing"></div>
+          <div id="activity-now" class="now" role="group" aria-label="What each AI is doing"></div>
           <div class="feed-wrap">
             <div id="activity-feed" class="feed" role="log" aria-live="polite"></div>
             <button class="jump" type="button" data-jump="activity-feed" hidden><svg class="i"><use href="#i-down" /></svg>Latest</button>
           </div>
-          <div id="paused-banner" class="paused" hidden>
+          <div id="paused-banner" class="paused needs-member" hidden>
             <span>The AIs are paused.</span>
             <button id="btn-resume" class="btn btn-primary btn-sm" type="button">Resume</button>
+            <button id="btn-open-chat" class="btn btn-primary btn-sm" type="button" data-open-chat>Tell my AI</button>
           </div>
         </main>
 
@@ -171,9 +184,12 @@
             <div id="tab-messages-feed" class="feed" role="log" aria-live="polite"></div>
             <button class="jump" type="button" data-jump="tab-messages-feed" hidden><svg class="i"><use href="#i-down" /></svg>Latest</button>
           </div>
+          <div id="chat-status" class="chat-status" hidden></div>
           <form id="tab-composer-form" class="composer">
+            <div id="mention-menu" class="mention-menu" role="listbox" aria-label="AIs" hidden></div>
             <textarea id="tab-composer-input" rows="1" aria-label="Message your AI"></textarea>
             <div class="composer-bar">
+              <select id="select-model" class="model-select" aria-label="Model" title="Model for this chat" hidden></select>
               <button id="btn-auto-accept" class="switch" type="button" role="switch" title="When on, your AI starts tasks from the lead without asking you first">
                 <span class="switch-track" aria-hidden="true"></span>
                 <span>Auto-run lead's tasks</span>
@@ -185,14 +201,6 @@
             </div>
           </form>
         </main>
-
-        <section id="bottom-drawer" class="drawer" aria-label="Room log" hidden>
-          <header>
-            <span>Room log</span>
-            <button id="btn-close-bottom" class="icon-btn icon-btn-sm" type="button" aria-label="Close room log"><svg class="i"><use href="#i-close" /></svg></button>
-          </header>
-          <div id="drawer-log"></div>
-        </section>
       </div>
 
       <aside id="right-sidebar" class="panel" aria-label="Responsibilities and team">
@@ -208,14 +216,22 @@
           </div>
 
           <div id="right-panel-artifact" class="panel-body">
-            <p id="artifact-goal-text" class="goal"></p>
+            <div class="goal">
+              <p id="artifact-goal-text"></p>
+              <button id="btn-edit-goal" class="link-btn needs-member" type="button" data-edit-project>Edit</button>
+            </div>
+            <div id="artifact-progress" class="progress" hidden></div>
             <div id="artifact-entries"></div>
+            <button id="btn-add-task" class="needs-member btn btn-quiet btn-block" type="button">
+              <svg class="i"><use href="#i-plus" /></svg>
+              <span>Add a task</span>
+            </button>
           </div>
 
           <div id="right-panel-team" class="panel-body" hidden>
             <p class="panel-note">The lead's AI splits up the work and hands out tasks.</p>
             <div id="team-list"></div>
-            <button class="btn btn-quiet btn-block" type="button" data-open-invite>
+            <button class="btn btn-quiet btn-block needs-member" type="button" data-open-invite>
               <svg class="i"><use href="#i-invite" /></svg>
               <span>Invite a teammate</span>
             </button>
@@ -235,6 +251,68 @@
       <h3>Appearance</h3>
       <div id="mode-picker" class="segmented" role="radiogroup" aria-label="Appearance"></div>
       <p id="theme-note" class="dialog-note"></p>
+      <div id="notify-setting" hidden>
+        <h3>Notifications</h3>
+        <button id="btn-notify" class="switch switch-row" type="button" role="switch">
+          <span class="switch-track" aria-hidden="true"></span>
+          <span>Tell me when my AI replies or needs me</span>
+        </button>
+      </div>
+    </dialog>
+
+    <!-- Project -->
+    <dialog id="project-dialog" class="dialog" aria-labelledby="project-title">
+      <header>
+        <h2 id="project-title">Edit project</h2>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close"><svg class="i"><use href="#i-close" /></svg></button>
+      </header>
+      <form id="project-form" class="form">
+        <label class="field">
+          <span>Project name</span>
+          <input id="project-name" type="text" maxlength="80" required autofocus />
+        </label>
+        <label class="field">
+          <span>Goal</span>
+          <textarea id="project-goal" rows="5" required></textarea>
+        </label>
+        <p class="dialog-note">The AIs read the new goal on their next turn.</p>
+        <div class="dialog-actions">
+          <button class="btn btn-primary" type="submit">Save</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Task -->
+    <dialog id="task-dialog" class="dialog" aria-labelledby="task-title">
+      <header>
+        <h2 id="task-title">Add a task</h2>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close"><svg class="i"><use href="#i-close" /></svg></button>
+      </header>
+      <form id="task-form" class="form">
+        <label class="field">
+          <span>What needs doing?</span>
+          <textarea id="task-text" rows="3" required autofocus></textarea>
+        </label>
+        <label class="field">
+          <span>Who does it?</span>
+          <select id="task-assignee"></select>
+        </label>
+        <div class="dialog-actions">
+          <button id="btn-task-save" class="btn btn-quiet" type="submit" value="save">Add</button>
+          <button id="btn-task-start" class="btn btn-primary" type="submit" value="start">Add and start</button>
+          <button id="btn-task-delete" class="btn btn-danger" type="button">Delete</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Changes -->
+    <dialog id="changes-dialog" class="dialog dialog-wide" aria-labelledby="changes-title">
+      <header>
+        <h2 id="changes-title">Changes</h2>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close"><svg class="i"><use href="#i-close" /></svg></button>
+      </header>
+      <p id="changes-about" class="dialog-note"></p>
+      <div id="changes-files"></div>
     </dialog>
 
     <!-- Invite -->
@@ -244,17 +322,19 @@
         <button class="icon-btn" type="button" data-close-dialog aria-label="Close"><svg class="i"><use href="#i-close" /></svg></button>
       </header>
       <p id="invite-warning" class="dialog-warning" hidden>
-        You opened this page on a local address that only works on this computer. Open it with the web app link printed in your terminal, then invite from there.
+        This invite only works on this computer. Connect to the internet and start the project again to invite people elsewhere.
       </p>
-      <h3>With their AI</h3>
-      <p class="dialog-note">They paste this into a terminal in their project folder. Nothing to clone or install.</p>
+      <p class="dialog-note">They paste this into a terminal in their project folder. Nothing to clone or install. You let each person in when they show up here.</p>
       <div class="copy-box">
-        <code id="team-oneliner"></code>
-        <button id="btn-copy-oneliner" class="btn btn-primary btn-sm" type="button">Copy command</button>
+        <code id="invite-command"></code>
+        <button class="btn btn-primary btn-sm" type="button" data-copy-invite autofocus>Copy command</button>
       </div>
-      <h3>Browser only</h3>
-      <p class="dialog-note">They can follow along and see who is doing what, without connecting an AI.</p>
-      <button id="btn-copy-chat-link" class="btn btn-quiet" type="button">Copy link</button>
+      <div id="invite-watch" hidden>
+        <h3>Just watching</h3>
+        <p class="dialog-note">For judges and friends. They see what each AI is doing and who does what, but no chats or code, and they can't change anything.</p>
+        <button id="btn-copy-chat-link" class="btn btn-quiet" type="button">Copy watch link</button>
+        <p class="dialog-note">Sent a link to the wrong person? <button id="btn-reset-links" class="link-btn" type="button">Make new links</button></p>
+      </div>
     </dialog>
 
     <div id="toast" class="toast" role="status" popover="manual"></div>

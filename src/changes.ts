@@ -1,0 +1,102 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { ChangedFile, ChangesSummary } from "./protocol.js";
+
+export interface LocalChanges {
+  summary: ChangesSummary;
+  /** Unified diff per file. Left out for binary, very large and secret-looking files. */
+  patches: Record<string, string>;
+}
+
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const MAX_FILES = 300;
+const MAX_PATCH = 30_000;
+const MAX_TOTAL = 400_000;
+/** Listed by name only: their contents never leave the machine. */
+const PRIVATE_FILE =
+  /(^|\/)(\.env[^/]*|\.npmrc|\.netrc|id_[a-z0-9]+|[^/]*(?:secret|credential|password|token)[^/]*|[^/]+\.(?:pem|key|p12|pfx|keystore|jks))$/i;
+
+function git(cwd: string, args: string[]): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(
+      "git",
+      ["-c", "core.quotePath=false", ...args],
+      { cwd, maxBuffer: 32 * 1024 * 1024, timeout: 15_000, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } },
+      (err, stdout) => resolve(err ? null : stdout)
+    );
+  });
+}
+
+/** Where this checkout left the shared history, so committed work counts as a change too. */
+async function findBase(cwd: string): Promise<{ commit: string; label: string }> {
+  const remote = (await git(cwd, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]))?.trim();
+  for (const ref of [remote, "origin/main", "origin/master"]) {
+    if (!ref) continue;
+    const commit = (await git(cwd, ["merge-base", "HEAD", ref]))?.trim();
+    if (commit) return { commit, label: ref };
+  }
+  const head = (await git(cwd, ["rev-parse", "--verify", "HEAD"]))?.trim();
+  return head ? { commit: head, label: "last commit" } : { commit: EMPTY_TREE, label: "" };
+}
+
+/** What changed in a project folder, like the Changes panel in T3 Code. Null outside a git repo. */
+export async function readChanges(project: string): Promise<LocalChanges | null> {
+  // Someone who keeps their home folder in git didn't mean to share all of it.
+  if (path.resolve(project) === os.homedir()) return null;
+  if ((await git(project, ["rev-parse", "--is-inside-work-tree"]))?.trim() !== "true") return null;
+  const base = await findBase(project);
+  const branch = (await git(project, ["branch", "--show-current"]))?.trim() || undefined;
+
+  const files: ChangedFile[] = [];
+  const patches: Record<string, string> = {};
+  let total = 0;
+  const keep = (file: string, patch: string | undefined) => {
+    if (!patch || patch.length > MAX_PATCH || total + patch.length > MAX_TOTAL) return;
+    total += patch.length;
+    patches[file] = patch;
+  };
+
+  const diff = ["diff", "--no-color", "--no-ext-diff", "--no-renames", "--relative"];
+  const numstat = (await git(project, [...diff, "--numstat", "-z", base.commit, "--"])) ?? "";
+  const whole = (await git(project, [...diff, "--src-prefix=a/", "--dst-prefix=b/", base.commit, "--"])) ?? "";
+  const byFile = new Map<string, string>();
+  for (const part of whole.split(/^(?=diff --git )/m)) {
+    // Without renames both sides name the same file: "diff --git a/x b/x".
+    const names = part.slice("diff --git a/".length, part.indexOf("\n"));
+    byFile.set(names.slice(0, (names.length - " b/".length) / 2), part);
+  }
+  for (const row of numstat.split("\0")) {
+    const match = row.match(/^(\d+|-)\t(\d+|-)\t([\s\S]+)$/);
+    if (!match || files.length >= MAX_FILES) continue;
+    const [, added, removed, file] = match as unknown as [string, string, string, string];
+    files.push({ path: file, added: Number(added) || 0, removed: Number(removed) || 0 });
+    if (added === "-" || PRIVATE_FILE.test(file)) continue;
+    keep(file, byFile.get(file));
+  }
+
+  const untracked = (await git(project, ["ls-files", "--others", "--exclude-standard", "-z"])) ?? "";
+  for (const file of untracked.split("\0")) {
+    if (!file || files.length >= MAX_FILES) continue;
+    const entry: ChangedFile = { path: file, added: 0, removed: 0, isNew: true };
+    files.push(entry);
+    try {
+      const full = path.join(project, file);
+      const stat = fs.lstatSync(full);
+      if (!stat.isFile() || stat.size > 1_000_000) continue;
+      const text = fs.readFileSync(full, "utf8");
+      if (text.includes("\0")) continue;
+      const lines = text.replace(/\n$/, "").split("\n");
+      entry.added = text ? lines.length : 0;
+      if (text && !PRIVATE_FILE.test(file)) {
+        keep(file, `@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join("\n")}\n`);
+      }
+    } catch {
+      // deleted or unreadable meanwhile
+    }
+  }
+
+  files.sort((a, b) => a.path.localeCompare(b.path));
+  return { summary: { branch, base: base.label || undefined, files }, patches };
+}

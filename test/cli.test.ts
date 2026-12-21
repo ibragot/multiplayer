@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { RoomServer } from "../src/server.js";
 
 const execFileAsync = promisify(execFile);
-const cliPath = path.resolve(process.cwd(), "dist/src/cli.js");
+const cliPath = path.resolve(process.cwd(), "dist/src/bin.js");
 
 const servers: RoomServer[] = [];
 

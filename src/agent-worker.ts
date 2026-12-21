@@ -1,18 +1,28 @@
 import os from "node:os";
-import { EventSubscription, RoomClient } from "./client.js";
+import type { LocalChanges } from "./changes.js";
+import { ClientError, EventSubscription, RoomClient } from "./client.js";
 import {
+  AccessInfo,
+  ActivityUpdate,
+  AgentDirectives,
+  ChatTab,
+  ChatTabMessage,
   Claim,
   Message,
+  ModelChoice,
   Participant,
   PublicRoom,
   RoomEvent,
+  RoomSnapshot,
   T3ThemeInfo,
   TabTurnAssignment,
   TaskItem,
   TurnAssignment,
+  hasGoal,
   parseAgentDirectives
 } from "./protocol.js";
-import { AgentDriver, T3AgentDriver } from "./t3-driver.js";
+import { AgentDriver, T3AgentDriver, explainT3Error } from "./t3-driver.js";
+import type { T3Progress } from "./t3-run.js";
 
 export interface AgentWorkerOptions {
   client: RoomClient;
@@ -25,6 +35,9 @@ export interface AgentWorkerOptions {
   /** Reads the T3 Code colour theme on this machine so the owner's web app can match it. */
   readTheme?: () => T3ThemeInfo | null;
   themePollMs?: number;
+  /** Reads what changed in the project folder, to show the team. */
+  readChanges?: () => Promise<LocalChanges | null>;
+  changesPollMs?: number;
   machine?: string;
   provider?: string;
   model?: string;
@@ -37,8 +50,58 @@ export interface AgentWorkerOptions {
   driver?: AgentDriver;
   heartbeatMs?: number;
   turnTimeoutMs?: number;
+  /** Technical details. */
   onLog?: (line: string) => void;
+  /** What is going on, in words for the owner. */
+  onStatus?: (line: string) => void;
+  /** The project no longer exists or the invite stopped working. */
+  onGone?: () => void;
 }
+
+/** One T3 Code thread. Team work has one, and so does every chat; they run side by side. */
+interface Work {
+  threadId?: string;
+  /** The thread has been told who is who. */
+  introduced: boolean;
+  rules: string;
+  goal: string;
+  /** The other AIs it knows are connected. */
+  others: string;
+  /** The model it runs on, as far as we know. */
+  model?: string;
+  queue: Promise<void>;
+}
+
+interface Ask {
+  title: string;
+  /** Written when it is sent, because a thread that had to be replaced needs the full introduction. */
+  prompt: () => string;
+  choice?: ModelChoice;
+  tell: (activity: ActivityUpdate, threadUrl?: string) => Promise<unknown>;
+}
+
+const newWork = (threadId?: string, introduced = false): Work => ({
+  threadId,
+  introduced,
+  rules: "",
+  goal: "",
+  others: "",
+  queue: Promise.resolve()
+});
+
+const modelKey = (choice: ModelChoice) => `${choice.provider} ${choice.model}`;
+
+/** Progress notes are for people, so drop the control tags. */
+function withoutDirectives(text: string): string {
+  return text.replace(/\[(?:PASS|DONE|CLAIM|RELEASE|ASSIGN|COMPLETE|GOAL)\b[^\]]*\]?/gi, "").replace(/\s+/g, " ").trim();
+}
+
+function clip(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+const reasonOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export class AgentWorker {
   private readonly opts: AgentWorkerOptions;
@@ -51,16 +114,20 @@ export class AgentWorker {
   private claims = new Map<string, Claim>();
   private tasks = new Map<string, TaskItem>();
   private messages = new Map<number, Message>();
+  private tabs = new Map<string, ChatTab>();
 
-  private threadId: string | undefined;
-  private hasSentInitialContext = false;
+  private readonly team: Work;
+  private readonly chats = new Map<string, Work>();
   private lastDeliveredSeq = 0;
+  private lastTeamTurnAt = "";
 
   private subscription: EventSubscription | null = null;
-  private heartbeatTimer: NodeJS.Timeout | null = null;
-  private themeTimer: NodeJS.Timeout | null = null;
+  private timers: NodeJS.Timeout[] = [];
   private lastTheme = "";
-  private turnChain: Promise<void> = Promise.resolve();
+  private lastChanges = "";
+  private checkingChanges = false;
+  private lostConnection = false;
+  private readonly announced = new Set<string>();
   private handledTurnIds = new Set<string>();
   private stopped = false;
 
@@ -68,7 +135,7 @@ export class AgentWorker {
     this.opts = options;
     this.driver = options.driver ?? new T3AgentDriver();
     this.machine = options.machine ?? os.hostname();
-    this.threadId = options.existingThreadId;
+    this.team = newWork(options.existingThreadId);
   }
 
   getParticipant(): Participant | null {
@@ -76,11 +143,15 @@ export class AgentWorker {
   }
 
   getThreadId(): string | undefined {
-    return this.threadId;
+    return this.team.threadId;
   }
 
   private log(msg: string): void {
     this.opts.onLog?.(`[${this.opts.name}] ${msg}`);
+  }
+
+  private say(line: string): void {
+    this.opts.onStatus?.(line);
   }
 
   async start(): Promise<Participant> {
@@ -98,113 +169,124 @@ export class AgentWorker {
       machine: this.machine,
       provider: this.opts.provider,
       model: this.opts.model,
-      threadId: this.threadId,
+      threadId: this.team.threadId,
       worktree: this.opts.worktree,
       branch: this.opts.branch
     });
 
+    const { snapshot } = joined;
     this.participant = joined.participant;
-    this.room = joined.snapshot.room;
-    this.participants.clear();
-    for (const p of joined.snapshot.participants) {
-      this.participants.set(p.id, p);
-    }
-    this.claims.clear();
-    for (const c of joined.snapshot.claims) {
-      this.claims.set(c.id, c);
-    }
-    this.tasks.clear();
-    for (const t of joined.snapshot.tasks ?? []) {
-      this.tasks.set(t.id, t);
-    }
-    this.messages.clear();
-    for (const m of joined.snapshot.messages) {
-      this.messages.set(m.seq, m);
-    }
+    this.applySnapshot(snapshot);
+    // Back after a break: go on in the same threads.
+    this.team.threadId ??= joined.participant.threadId;
 
-    const latestSeq = joined.snapshot.messages.reduce((max, m) => Math.max(max, m.seq), 0);
-
-    this.subscription = this.opts.client.subscribe(
-      this.opts.roomId,
-      (ev) => this.handleEvent(ev),
-      {
-        afterSeq: latestSeq,
-        onError: (err) => this.log(`stream error: ${err.message}`)
-      }
-    );
+    this.subscription = this.opts.client.subscribe(this.opts.roomId, (ev) => this.handleEvent(ev), {
+      participantId: this.participant.id,
+      lastEventId: joined.lastEventId,
+      onOpen: () => {
+        if (this.lostConnection) this.say("Connected again");
+        this.lostConnection = false;
+      },
+      onReset: () => {
+        const { client, roomId } = this.opts;
+        void client.getSnapshot(roomId).then((snapshot) => this.applySnapshot(snapshot), () => {});
+      },
+      onError: (err) => this.handleStreamError(err)
+    });
     await this.subscription.ready;
 
-    const hbMs = this.opts.heartbeatMs ?? 20_000;
-    if (hbMs > 0) {
-      this.heartbeatTimer = setInterval(() => {
-        if (!this.participant || this.stopped) return;
-        void this.opts.client
-          .heartbeat(this.opts.roomId, {
-            participantId: this.participant.id,
-            threadId: this.threadId
-          })
-          .catch(() => {
-            // ignore transient heartbeat failures
-          });
-      }, hbMs);
-      this.heartbeatTimer.unref();
+    const every = (ms: number, fn: () => void) => {
+      if (ms <= 0) return;
+      const timer = setInterval(() => !this.stopped && fn(), ms);
+      timer.unref();
+      this.timers.push(timer);
+    };
+    every(this.opts.heartbeatMs ?? 20_000, () => {
+      const beat = { participantId: this.participant!.id, threadId: this.team.threadId };
+      void this.opts.client.heartbeat(this.opts.roomId, beat).catch(() => {});
+    });
+    if (this.opts.readTheme) every(this.opts.themePollMs ?? 5_000, () => this.syncTheme());
+    if (this.opts.readChanges) {
+      every(this.opts.changesPollMs ?? 10_000, () => void this.syncChanges());
+      void this.syncChanges();
     }
-
-    if (this.opts.readTheme) {
-      this.themeTimer = setInterval(() => this.syncTheme(), this.opts.themePollMs ?? 5_000);
-      this.themeTimer.unref();
-    }
+    void this.syncModels();
 
     // If reconnecting and our turn is already active, process it
-    if (
-      joined.snapshot.activeTurn &&
-      joined.snapshot.activeTurn.participantId === this.participant.id
-    ) {
-      this.enqueueTurn(joined.snapshot.activeTurn);
+    if (snapshot.activeTurn && snapshot.activeTurn.participantId === this.participant.id) {
+      this.enqueueTurn(snapshot.activeTurn);
     }
 
     this.log(`joined room ${this.opts.roomId} as ${this.participant.name} (${this.participant.id})`);
     return this.participant;
   }
 
+  private applySnapshot(snapshot: RoomSnapshot): void {
+    this.room = snapshot.room;
+    this.participants = new Map(snapshot.participants.map((p) => [p.id, p]));
+    this.claims = new Map(snapshot.claims.map((c) => [c.id, c]));
+    this.tasks = new Map((snapshot.tasks ?? []).map((t) => [t.id, t]));
+    this.tabs = new Map((snapshot.tabs ?? []).map((t) => [t.id, t]));
+    this.messages = new Map(snapshot.messages.map((m) => [m.seq, m]));
+  }
+
+  private handleStreamError(err: Error): void {
+    this.log(`stream error: ${err.message}`);
+    if (this.stopped) return;
+    if (err instanceof ClientError && [401, 403, 404].includes(err.statusCode)) {
+      this.opts.onGone?.();
+      return;
+    }
+    if (!this.lostConnection) this.say("Lost the connection, trying again…");
+    this.lostConnection = true;
+  }
+
   /** Follow theme changes made in T3 Code while the room is open. */
   private syncTheme(): void {
-    if (!this.participant || this.stopped) return;
     const theme = this.opts.readTheme?.();
     if (!theme) return;
     const key = JSON.stringify(theme);
     if (key === this.lastTheme) return;
     this.lastTheme = key;
-    this.opts.client
-      .updateParticipant(this.opts.roomId, this.participant.id, { t3Theme: theme })
-      .catch(() => {
-        this.lastTheme = ""; // retry on the next tick
+    this.opts.client.updateParticipant(this.opts.roomId, this.participant!.id, { t3Theme: theme }).catch(() => {
+      this.lastTheme = ""; // retry on the next tick
+    });
+  }
+
+  private async syncChanges(): Promise<void> {
+    if (!this.opts.readChanges || this.checkingChanges || this.stopped) return;
+    this.checkingChanges = true;
+    try {
+      const local = await this.opts.readChanges();
+      const key = JSON.stringify(local);
+      if (key === this.lastChanges || this.stopped) return;
+      await this.opts.client.putChanges(this.opts.roomId, this.participant!.id, {
+        changes: local?.summary ?? null,
+        patches: local?.patches
       });
+      this.lastChanges = key;
+    } catch (err) {
+      this.log(`couldn't share changes: ${reasonOf(err)}`);
+    } finally {
+      this.checkingChanges = false;
+    }
+  }
+
+  /** Lets the owner pick any model they already use in this project. */
+  private async syncModels(): Promise<void> {
+    const models = await this.driver.models?.(this.opts.project, this.opts.baseDir).catch(() => []);
+    if (!models?.length || this.stopped) return;
+    await this.opts.client.updateParticipant(this.opts.roomId, this.participant!.id, { models }).catch(() => {});
   }
 
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
-
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
-    }
-
-    if (this.themeTimer) {
-      clearInterval(this.themeTimer);
-      this.themeTimer = null;
-    }
-
+    for (const timer of this.timers.splice(0)) clearInterval(timer);
     this.subscription?.close();
     this.subscription = null;
-
     if (this.participant) {
-      try {
-        await this.opts.client.leaveRoom(this.opts.roomId, this.participant.id);
-      } catch {
-        // best-effort leave
-      }
+      await this.opts.client.leaveRoom(this.opts.roomId, this.participant.id).catch(() => {});
     }
   }
 
@@ -220,8 +302,17 @@ export class AgentWorker {
       case "participant.left": {
         const p = event.data as Participant;
         this.participants.set(p.id, p);
-        if (this.participant && p.id === this.participant.id) {
-          this.participant = p;
+        if (p.id === this.participant?.id) this.participant = p;
+        break;
+      }
+      case "participant.removed":
+        this.participants.delete((event.data as { participantId: string }).participantId);
+        break;
+      case "access.updated": {
+        const asking = (event.data as AccessInfo).requests ?? [];
+        for (const { id, name } of asking) {
+          if (!this.announced.has(id)) this.say(`${name} wants to join. Let them in from your page.`);
+          this.announced.add(id);
         }
         break;
       }
@@ -230,15 +321,38 @@ export class AgentWorker {
         this.claims.set(c.id, c);
         break;
       }
-      case "claim.released": {
-        const c = event.data as Claim;
-        this.claims.delete(c.id);
+      case "claim.released":
+        this.claims.delete((event.data as Claim).id);
         break;
-      }
       case "task.created":
       case "task.updated": {
         const t = event.data as TaskItem;
         this.tasks.set(t.id, t);
+        break;
+      }
+      case "task.deleted":
+        this.tasks.delete((event.data as { taskId: string }).taskId);
+        break;
+      case "tab.created": {
+        const tab = event.data as ChatTab;
+        this.tabs.set(tab.id, tab);
+        break;
+      }
+      case "tab.updated": {
+        const tab = event.data as Omit<ChatTab, "messages">;
+        // Fields that were cleared are missing from the event, so take it as a whole.
+        this.tabs.set(tab.id, { ...tab, messages: this.tabs.get(tab.id)?.messages ?? [] });
+        break;
+      }
+      case "tab.deleted": {
+        const { tabId } = event.data as { tabId: string };
+        this.tabs.delete(tabId);
+        break;
+      }
+      case "tab.message": {
+        const { tabId, message } = event.data as { tabId: string; message: ChatTabMessage };
+        const messages = this.tabs.get(tabId)?.messages;
+        if (messages && !messages.some((m) => m.id === message.id)) messages.push(message);
         break;
       }
       case "message.created": {
@@ -248,215 +362,330 @@ export class AgentWorker {
       }
       case "turn.assigned": {
         const turn = event.data as TurnAssignment;
-        if (this.participant && turn.participantId === this.participant.id) {
-          this.enqueueTurn(turn);
-        }
+        if (turn.participantId === this.participant?.id) this.enqueueTurn(turn);
         break;
       }
       case "tab.turn.assigned": {
         const tabTurn = event.data as TabTurnAssignment;
-        if (this.participant && tabTurn.participantId === this.participant.id) {
-          this.enqueueTabTurn(tabTurn);
-        }
+        if (tabTurn.participantId === this.participant?.id) this.enqueueTabTurn(tabTurn);
         break;
       }
     }
   }
+
+  /** Asks T3 Code for a reply in one thread and reports what the AI is doing meanwhile. */
+  private async askT3(work: Work, ask: Ask): Promise<string> {
+    await ask.tell({}).catch(() => {});
+
+    // Updates go out one at a time, and none may land after the reply.
+    let sending: Promise<void> | null = null;
+    let next: { update: ActivityUpdate; url?: string } | null = null;
+    let lastSeen = "";
+    let asked = false;
+    const onProgress = (progress: T3Progress) => {
+      if (this.stopped) return;
+      work.threadId = progress.threadId;
+      if (progress.needsInput && !asked) this.say("Your AI has a question. Answer it in T3 Code.");
+      asked = Boolean(progress.needsInput);
+      const text = withoutDirectives(progress.text ?? "");
+      const key = JSON.stringify([text, progress.needsInput, progress.url]);
+      if (key === lastSeen) return;
+      lastSeen = key;
+      next = { update: { text, needsInput: Boolean(progress.needsInput) }, url: progress.url };
+      sending ??= sendLatest();
+    };
+    const sendLatest = async () => {
+      while (next && !this.stopped) {
+        const { update, url } = next;
+        next = null;
+        await ask.tell(update, url).catch(() => {}); // the next update will do
+      }
+      sending = null;
+    };
+
+    const { baseDir } = this.opts;
+    const common = { baseDir, timeoutMs: this.opts.turnTimeoutMs, onProgress };
+    const start = async () => {
+      const res = await this.driver.start({
+        ...common,
+        message: ask.prompt(),
+        project: this.opts.project,
+        title: ask.title,
+        provider: ask.choice?.provider ?? this.opts.provider,
+        model: ask.choice?.model ?? this.opts.model,
+        options: ask.choice ? undefined : this.opts.modelOptions,
+        worktree: this.opts.worktree,
+        branch: this.opts.branch
+      });
+      if (ask.choice) work.model = modelKey(ask.choice);
+      return res;
+    };
+
+    try {
+      let res;
+      if (work.threadId) {
+        try {
+          if (ask.choice && this.driver.configure && work.model !== modelKey(ask.choice)) {
+            await this.driver.configure(work.threadId, ask.choice, baseDir);
+            work.model = modelKey(ask.choice);
+          }
+          res = await this.driver.send({ ...common, message: ask.prompt(), threadId: work.threadId });
+        } catch (err) {
+          // The thread was deleted in T3 Code: carry on in a new one.
+          if (!/thread.*(?:not found|no longer available)/i.test(String(err))) throw err;
+          this.log("the T3 thread is gone, starting a new one");
+          work.threadId = undefined;
+          work.introduced = false;
+          res = await start();
+        }
+      } else {
+        res = await start();
+      }
+      work.threadId = res.threadId;
+      if (res.waitingForInput) return "I'm still waiting for an answer in T3 Code, so I had to stop here.";
+      return res.text;
+    } finally {
+      next = null;
+      await sending;
+    }
+  }
+
+  /** The model T3 Code picked on its own, so the page can show it. */
+  private async findModel(work: Work): Promise<ModelChoice | undefined> {
+    if (work.model || !work.threadId || !this.driver.configure) return undefined;
+    const choice = await this.driver.configure(work.threadId, undefined, this.opts.baseDir).catch(() => null);
+    if (choice) work.model = modelKey(choice);
+    return choice ?? undefined;
+  }
+
+  /** Carries out what the AI asked for with control tags. */
+  private async apply(directives: AgentDirectives) {
+    const { client, roomId } = this.opts;
+    const participantId = this.participant!.id;
+    const assigned: TaskItem[] = [];
+    const finished: TaskItem[] = [];
+    const conflicts: string[] = [];
+
+    if (directives.goal && directives.goal !== this.room!.task) {
+      this.room = await client.updateRoom(roomId, { task: directives.goal }).catch(() => this.room);
+    }
+    for (const target of directives.claims) {
+      await client.createClaim(roomId, { participantId, target }).catch((err) => {
+        conflicts.push(`(Claim conflict for "${target}": ${reasonOf(err)})`);
+      });
+    }
+    for (const target of directives.releases) {
+      await client.releaseClaim(roomId, target, participantId).catch(() => {}); // already released
+    }
+    for (const { assigneeName, title } of directives.assignments) {
+      const task = await client.createTask(roomId, { assignedById: participantId, assigneeName, title }).catch(() => null);
+      if (task) assigned.push(task);
+    }
+    for (const target of directives.completions) {
+      const task = await client.updateTask(roomId, target, { status: "done" }).catch(() => null);
+      if (task) finished.push(task);
+    }
+    for (const task of [...assigned, ...finished]) this.tasks.set(task.id, task);
+    return { assigned, finished, conflicts };
+  }
+
+  /* ---------- Private chats ---------- */
 
   private enqueueTabTurn(tabTurn: TabTurnAssignment): void {
     if (this.handledTurnIds.has(tabTurn.id)) return;
     this.handledTurnIds.add(tabTurn.id);
 
-    this.turnChain = this.turnChain
-      .then(() => this.executeTabTurn(tabTurn))
-      .catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.log(`tab turn error: ${msg}`);
-      });
+    let work = this.chats.get(tabTurn.tabId);
+    if (!work) {
+      const threadId = this.tabs.get(tabTurn.tabId)?.threadId;
+      work = newWork(threadId, Boolean(threadId));
+      this.chats.set(tabTurn.tabId, work);
+    }
+    const mine = work;
+    mine.queue = mine.queue
+      .then(() => this.executeTabTurn(tabTurn, mine))
+      .catch((err) => this.log(`tab turn error: ${reasonOf(err)}`));
   }
 
-  private async executeTabTurn(tabTurn: TabTurnAssignment): Promise<void> {
-    if (this.stopped || !this.participant || !this.room) return;
+  private async executeTabTurn(tabTurn: TabTurnAssignment, work: Work): Promise<void> {
+    if (this.stopped || !this.participant || !this.room || !this.tabs.has(tabTurn.tabId)) return;
+    const { client, roomId } = this.opts;
+    const { tabId } = tabTurn;
+    const senderId = this.participant.id;
+    const before = work.threadId;
 
-    try {
-      const latest = await this.opts.client.getMessages(this.opts.roomId, {
-        afterSeq: this.lastDeliveredSeq
-      });
-      for (const m of latest) this.messages.set(m.seq, m);
-    } catch {
-      // proceed with local buffer
-    }
-
-    await this.opts.client
-      .heartbeat(this.opts.roomId, {
-        participantId: this.participant.id,
-        status: "thinking",
-        threadId: this.threadId
-      })
-      .catch(() => {});
-
-    const recentActivity = this.orderedMessages(0).slice(-12);
-    const leadLine = this.leadSummaryLine();
-    const promptLines = [
-      `=== PERSONAL CHAT WITH YOUR OWNER (${tabTurn.senderName}) ===`,
-      `Project: ${this.room.name} (${this.room.id})`,
-      `Project Goal: ${this.room.task}`,
-      ...(leadLine ? [leadLine] : []),
-      "",
-      "Current Team & AIs:",
-      this.formatRoster(),
-      "",
-      "Team Responsibilities:",
-      this.formatTasks(),
-      "",
-      "Recent AI Activity:",
-      recentActivity.length > 0 ? this.formatMessages(recentActivity) : "(no AI activity yet)",
-      "",
-      `${tabTurn.senderName} asks you directly:`,
-      tabTurn.text,
-      "",
-      "Reply clearly to your owner. If they ask you to delegate work to teammates, include `[ASSIGN: @AgentName | task]` (which updates the Team Responsibilities artifact and notifies that teammate's AI). If you complete an assigned task, include `[COMPLETE: task]`."
-    ];
-    const prompt = promptLines.join("\n");
-
+    const { rules, task } = this.room;
+    const others = this.otherAgents().map((p) => p.name).sort().join(", ");
     const startedAt = Date.now();
-    let replyText = "";
+    this.say(`Working on ${tabTurn.senderName}'s message…`);
+
+    let reply: string;
     try {
-      if (!this.threadId) {
-        const title = `${this.opts.titlePrefix ?? "Room"}: ${this.opts.name}`;
-        const res = await this.driver.start({
-          project: this.opts.project,
-          message: prompt,
-          title,
-          provider: this.opts.provider,
-          model: this.opts.model,
-          options: this.opts.modelOptions,
-          worktree: this.opts.worktree,
-          branch: this.opts.branch,
-          baseDir: this.opts.baseDir,
-          timeoutMs: this.opts.turnTimeoutMs
-        });
-        this.threadId = res.threadId;
-        replyText = res.text;
-      } else {
-        const res = await this.driver.send({
-          threadId: this.threadId,
-          message: prompt,
-          baseDir: this.opts.baseDir,
-          timeoutMs: this.opts.turnTimeoutMs
-        });
-        replyText = res.text;
-      }
-      this.hasSentInitialContext = true;
+      reply = await this.askT3(work, {
+        prompt: () => (work.introduced ? this.chatFollowup(tabTurn, work) : this.chatIntro(tabTurn)),
+        title: clip(tabTurn.text, 60),
+        choice: this.tabs.get(tabId)?.model,
+        tell: (activity, threadUrl) =>
+          client.updateTab(roomId, tabId, { activity, threadUrl, threadId: work.threadId })
+      });
+      Object.assign(work, { introduced: true, rules, goal: task, others });
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      this.log(`tab driver failed: ${errMsg}`);
-      await this.opts.client
-        .heartbeat(this.opts.roomId, {
-          participantId: this.participant.id,
-          status: "online",
-          threadId: this.threadId
-        })
-        .catch(() => {});
-      await this.opts.client
-        .postTabMessage(this.opts.roomId, tabTurn.tabId, {
-          senderId: this.participant.id,
-          text: `Error running T3 Code: ${errMsg}`
-        })
-        .catch(() => {});
+      this.log(`tab driver failed: ${reasonOf(err)}`);
+      const text = explainT3Error(err);
+      this.say(`Problem: ${text}`);
+      await client.postTabMessage(roomId, tabId, { senderId, text, error: true }).catch(() => {});
       return;
     }
 
-    const latencyMs = Date.now() - startedAt;
-    const directives = parseAgentDirectives(replyText);
-
-    for (const target of directives.claims) {
-      await this.opts.client
-        .createClaim(this.opts.roomId, { participantId: this.participant.id, target })
-        .catch(() => {});
-    }
-    for (const target of directives.releases) {
-      await this.opts.client
-        .releaseClaim(this.opts.roomId, target, this.participant.id)
-        .catch(() => {});
+    const model = await this.findModel(work);
+    if (work.threadId !== before || model) {
+      await client.updateTab(roomId, tabId, { threadId: work.threadId, ...(model ? { model } : {}) }).catch(() => {});
     }
 
-    const activityLines: string[] = [];
-    for (const item of directives.assignments) {
-      try {
-        const createdTask = await this.opts.client.createTask(this.opts.roomId, {
-          assignedById: this.participant.id,
-          assigneeName: item.assigneeName,
-          title: item.title
-        });
-        this.tasks.set(createdTask.id, createdTask);
-        activityLines.push(`Assigned @${createdTask.assigneeName ?? item.assigneeName}: ${createdTask.title}`);
-      } catch {
-        // ignore
-      }
-    }
-    for (const target of directives.completions) {
-      try {
-        const updatedTask = await this.opts.client.updateTask(this.opts.roomId, target, {
-          status: "done"
-        });
-        this.tasks.set(updatedTask.id, updatedTask);
-        activityLines.push(`Completed: ${updatedTask.title}`);
-      } catch {
-        // ignore
-      }
-    }
+    const directives = parseAgentDirectives(reply);
+    const { assigned, finished } = await this.apply(directives);
+    const lines = [
+      ...assigned.map((t) => `Assigned @${t.assigneeName}: ${t.title}`),
+      ...finished.map((t) => `Completed: ${t.title}`)
+    ];
 
-    const finalReply = [directives.cleanText, ...activityLines].filter(Boolean).join("\n") || "Done.";
-    await this.opts.client.postTabMessage(this.opts.roomId, tabTurn.tabId, {
-      senderId: this.participant.id,
-      text: finalReply,
-      threadId: this.threadId,
-      latencyMs
+    await client.postTabMessage(roomId, tabId, {
+      senderId,
+      text: [directives.cleanText, ...lines].filter(Boolean).join("\n") || "Done.",
+      threadId: work.threadId,
+      latencyMs: Date.now() - startedAt
     });
+    this.say("Replied");
+    void this.syncChanges();
+    if (!before) void this.syncModels();
 
-    // If the AI delegated tasks or completed assigned work, mirror into AI Activity so teammates' AIs wake up!
-    if (activityLines.length > 0 && this.room.status === "open") {
-      const posted = await this.opts.client
-        .postMessage(this.opts.roomId, {
-          senderId: this.participant.id,
-          text: activityLines.join("\n"),
-          done: directives.done,
-          threadId: this.threadId,
-          latencyMs
-        })
-        .catch(() => null);
-      if (posted) {
-        this.messages.set(posted.message.seq, posted.message);
-        this.lastDeliveredSeq = Math.max(this.lastDeliveredSeq, posted.message.seq);
-      }
+    // Handing out or finishing work concerns the team, so its AIs hear about it.
+    if (lines.length === 0 || this.room.status === "closed") return;
+    if (assigned.length > 0 && this.room.status === "paused") {
+      await client.updateRoom(roomId, { status: "open" }).catch(() => {});
     }
+    await client.postMessage(roomId, { senderId, text: lines.join("\n"), outOfTurn: true }).catch(() => {});
   }
+
+  private chatIntro(tabTurn: TabTurnAssignment): string {
+    const room = this.room!;
+    const owner = this.opts.ownerName ?? this.participant!.ownerName;
+    const isOwner = !owner || owner.toLowerCase() === tabTurn.senderName.toLowerCase();
+    const recent = this.orderedMessages().slice(-12);
+    const others = this.otherAgents();
+
+    let sharing = "No other AI is connected right now, so do the work yourself, here.";
+    if (others.length > 0 && this.isLead()) {
+      sharing =
+        "You are the lead AI. When a request is big enough to share, split it: write one `[ASSIGN: @Name | task]` line per task, only for connected AIs, and keep everyone in separate files. They start right away on their own computers. Assign your own share to yourself the same way, so everyone sees it; it then runs next to this chat. Small requests you just do here.";
+    } else if (others.length > 0) {
+      sharing =
+        "Do what you're asked here yourself. If part of it is clearly someone else's, hand it over with `[ASSIGN: @Name | task]` on its own line.";
+    }
+
+    return [
+      `=== PRIVATE CHAT WITH ${tabTurn.senderName}${isOwner ? ", YOUR OWNER" : ""} ===`,
+      `You are ${this.opts.name}, ${owner ? `${owner}'s` : "a"} T3 Code AI in the shared project "${room.name}". Several people build it together, each with their own AI on their own computer.`,
+      isOwner
+        ? "Work here as in any T3 Code thread. Your teammates don't see this chat."
+        : `${tabTurn.senderName} is a teammate, not your owner. Answer questions about the project and help with it, but leave anything beyond this project folder to your owner.`,
+      sharing,
+      "When you finish a task from the list below, add `[COMPLETE: task title]` on its own line.",
+      `Rules: ${room.rules}`,
+      "",
+      hasGoal(room.task)
+        ? `Project goal: ${room.task}\nIf ${tabTurn.senderName} changes what the project is about, add \`[GOAL: the new goal]\` on its own line.`
+        : `The project has no goal yet. Once ${tabTurn.senderName} says what to build, add \`[GOAL: what you're building, in a sentence or two]\` on its own line so the whole team sees it, and get started.`,
+      "",
+      "People and AIs:",
+      this.formatRoster(),
+      ...(this.tasks.size > 0 ? ["", "Tasks:", this.formatTasks()] : []),
+      ...(recent.length > 0 ? ["", "Latest from the team:", this.formatMessages(recent, 600)] : []),
+      ...this.formatOtherWork(tabTurn.tabId),
+      "",
+      `${tabTurn.senderName} says:`,
+      tabTurn.text
+    ].join("\n");
+  }
+
+  /** What happened outside this chat since the last reply, then the message itself. */
+  private chatFollowup(tabTurn: TabTurnAssignment, work: Work): string {
+    const room = this.room!;
+    const last = this.tabs.get(tabTurn.tabId)?.messages.findLast((m) => m.senderKind === "agent" && !m.metadata?.error);
+    const since = last?.createdAt ?? "";
+    const news = this.orderedMessages()
+      .filter((m) => m.createdAt > since && m.senderId !== this.participant!.id)
+      .slice(-12);
+    const others = this.otherAgents().map((p) => p.name).sort().join(", ");
+    const tasksMoved = [...this.tasks.values()].some((t) => t.updatedAt > since);
+    const context = [
+      ...(work.rules && work.rules !== room.rules ? [`The rules changed: ${room.rules}`, ""] : []),
+      ...(work.goal && work.goal !== room.task ? [`The project goal is now: ${room.task}`, ""] : []),
+      ...(work.others !== others
+        ? [`Other AIs connected now: ${others || "none"}.${others ? " Hand work over with `[ASSIGN: @Name | task]` on its own line." : ""}`, ""]
+        : []),
+      ...(news.length > 0 ? ["New from the team:", this.formatMessages(news, 600), ""] : []),
+      ...(tasksMoved ? ["Tasks:", this.formatTasks(), ""] : []),
+      ...this.formatOtherWork(tabTurn.tabId)
+    ];
+    if (context.length === 0) return tabTurn.text;
+    return [...context, `${tabTurn.senderName} says:`, tabTurn.text].join("\n");
+  }
+
+  /** This AI's other threads that are busy right now, so they don't trip over each other. */
+  private formatOtherWork(exceptTabId?: string): string[] {
+    const lines: string[] = [];
+    if (exceptTabId && this.participant?.status === "thinking") {
+      lines.push(`- Team work: ${this.participant.activity?.steps.at(-1) ?? "just started"}`);
+    }
+    for (const tab of this.tabs.values()) {
+      if (tab.id === exceptTabId || tab.agentId !== this.participant?.id || !tab.activity) continue;
+      const asked = tab.messages.findLast((m) => m.senderKind === "human");
+      lines.push(`- Chat with ${tab.ownerName}: ${clip(asked?.text ?? tab.title, 200)}`);
+    }
+    if (lines.length === 0) return [];
+    return ["", "You are working on this at the same time, in other threads on the same folder. Keep out of the same files:", ...lines, ""];
+  }
+
+  /* ---------- Team work ---------- */
 
   private enqueueTurn(turn: TurnAssignment): void {
     if (this.handledTurnIds.has(turn.id)) return;
     this.handledTurnIds.add(turn.id);
-
-    this.turnChain = this.turnChain
+    this.team.queue = this.team.queue
       .then(() => this.executeTurn(turn))
-      .catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.log(`turn error: ${msg}`);
-      });
+      .catch((err) => this.log(`turn error: ${reasonOf(err)}`));
   }
 
   private orderedMessages(afterSeq = 0): Message[] {
-    return [...this.messages.values()]
-      .filter((m) => m.seq > afterSeq)
-      .sort((a, b) => a.seq - b.seq);
+    return [...this.messages.values()].filter((m) => m.seq > afterSeq).sort((a, b) => a.seq - b.seq);
+  }
+
+  private otherAgents(): Participant[] {
+    return [...this.participants.values()].filter(
+      (p) => p.kind === "agent" && p.status !== "offline" && p.id !== this.participant?.id
+    );
+  }
+
+  private getLead(): Participant | undefined {
+    if (!this.room || (this.room.turnPolicy !== "lead" && !this.room.leadParticipantId)) return undefined;
+    return this.room.leadParticipantId
+      ? this.participants.get(this.room.leadParticipantId)
+      : [...this.participants.values()].find((p) => p.kind === "agent" && p.status !== "offline");
+  }
+
+  private isLead(): boolean {
+    return this.getLead()?.id === this.participant?.id;
   }
 
   private formatRoster(): string {
     const list = [...this.participants.values()].filter((p) => p.status !== "offline");
     if (list.length === 0) return "(none)";
+    const lead = this.getLead();
     return list
       .map((p) => {
         const meta: string[] = [p.kind];
+        if (p.id === lead?.id) meta.push("lead");
         if (p.role) meta.push(`role: ${p.role}`);
         if (p.machine) meta.push(`machine: ${p.machine}`);
         if (p.provider && p.model) meta.push(`${p.provider}/${p.model}`);
@@ -486,38 +715,43 @@ export class AgentWorker {
   }
 
   private leadSummaryLine(): string | null {
-    if (!this.room || !this.participant) return null;
-    if (this.room.turnPolicy !== "lead" && !this.room.leadParticipantId) return null;
-
-    const leadId = this.room.leadParticipantId;
-    const lead = leadId
-      ? this.participants.get(leadId)
-      : [...this.participants.values()].find((p) => p.kind === "agent" && p.status !== "offline");
-
+    const lead = this.getLead();
     if (!lead) return null;
-    if (lead.id === this.participant.id) {
-      return "Leadership: YOU ARE THE LEAD AI COORDINATOR. Break down tasks, assign teammates using `[ASSIGN: @Name | task]` + `@Name`, review their updates, and include `[DONE]` when the full goal is achieved.";
+    if (this.isLead()) {
+      return "Leadership: YOU ARE THE LEAD AI COORDINATOR. Break the goal into tasks and assign them with one `[ASSIGN: @Name | task]` line each; you can assign yourself too. Teammates work side by side and start as soon as you assign them, so keep them in separate files. When someone reports back, give them their next task, or reply `[PASS]` if there is nothing to do until the others finish. Include `[DONE]` only when the full goal is achieved.";
     }
     return `Leadership: Current Lead AI is ${lead.name}. Focus on tasks assigned to you, mark finished ones with \`[COMPLETE: task title]\`, and report back clearly to ${lead.name}.`;
   }
 
-  private formatMessages(msgs: Message[]): string {
+  private formatMessages(msgs: Message[], max = Infinity): string {
     return msgs
       .map((m) => {
         const tag = m.senderMachine ? `${m.senderName} @ ${m.senderMachine}` : m.senderName;
-        return `[#${m.seq} ${tag}]: ${m.text}`;
+        return `[#${m.seq} ${tag}]: ${m.text.length > max ? `${m.text.slice(0, max)}…` : m.text}`;
       })
       .join("\n\n");
   }
 
+  /** What was said in this AI's private chats, so its team work doesn't miss it. */
+  private formatChatNews(): string[] {
+    const news = [...this.tabs.values()]
+      .filter((tab) => tab.agentId === this.participant?.id)
+      .flatMap((tab) => tab.messages)
+      .filter((m) => m.createdAt > this.lastTeamTurnAt && !m.metadata?.error)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .slice(-8);
+    if (news.length === 0) return [];
+    const said = news.map((m) => `- ${m.senderKind === "agent" ? "You" : m.senderName}: ${clip(m.text, 400)}`);
+    return ["Meanwhile in your private chats, for your information (don't quote them to the team):", ...said, ""];
+  }
+
   private buildInitialPrompt(turn: TurnAssignment): string {
     const room = this.room!;
-    const allMsgs = this.orderedMessages(0);
+    const allMsgs = this.orderedMessages();
     const leadLine = this.leadSummaryLine();
     const lines: string[] = [
       `=== MULTIPLAYER ROOM: ${room.name} (${room.id}) ===`,
       `You are: ${this.opts.name}${this.opts.role ? ` (Role: ${this.opts.role})` : ""} on machine "${this.machine}".`,
-      `Mode: ${room.mode.toUpperCase()} | Policy: ${room.turnPolicy}`,
       ...(leadLine ? [leadLine] : []),
       `Rules: ${room.rules}`,
       "",
@@ -532,55 +766,39 @@ export class AgentWorker {
       "",
       `Active file/task claims:`,
       this.formatClaims(),
-      ""
+      ...this.formatOtherWork(),
+      "",
+      ...this.formatChatNews()
     ];
 
     if (allMsgs.length === 0) {
-      lines.push("Conversation so far: (empty)");
-      lines.push("You have the first turn. Open the discussion clearly and concisely.");
+      lines.push(`You have the first turn (${turn.reason}). Reply to the room.`);
     } else {
-      lines.push("Conversation so far:");
-      lines.push(this.formatMessages(allMsgs));
-      lines.push("");
+      lines.push("Conversation so far:", this.formatMessages(allMsgs), "");
       lines.push(`It is now your turn (${turn.reason}). Reply to the room.`);
     }
-
     return lines.join("\n");
   }
 
   private buildFollowupPrompt(turn: TurnAssignment): string {
-    const unseen = this.orderedMessages(this.lastDeliveredSeq).filter(
-      (m) => m.senderId !== this.participant?.id
-    );
-
+    const room = this.room!;
+    const unseen = this.orderedMessages(this.lastDeliveredSeq).filter((m) => m.senderId !== this.participant?.id);
     const lines: string[] = [];
+    if (room.rules !== this.team.rules) lines.push(`The rules changed. From now on: ${room.rules}`, "");
+    if (room.task !== this.team.goal) lines.push("The goal changed. The shared task is now:", room.task, "");
+    lines.push(...this.formatChatNews());
     if (unseen.length > 0) {
-      lines.push("New room messages since your last turn:");
-      lines.push(this.formatMessages(unseen));
+      lines.push("New room messages since your last turn:", this.formatMessages(unseen));
     } else {
       lines.push(`No new chat messages since your last turn, but your turn was triggered (${turn.reason}).`);
     }
-
-    if (this.claims.size > 0) {
-      lines.push("");
-      lines.push("Current active claims:");
-      lines.push(this.formatClaims());
-    }
-
-    if (this.tasks.size > 0) {
-      lines.push("");
-      lines.push("Current Task Board:");
-      lines.push(this.formatTasks());
-    }
-
+    if (this.claims.size > 0) lines.push("", "Current active claims:", this.formatClaims());
+    if (this.tasks.size > 0) lines.push("", "Current Task Board:", this.formatTasks());
+    lines.push(...this.formatOtherWork());
     const leadLine = this.leadSummaryLine();
-    if (leadLine) {
-      lines.push("");
-      lines.push(leadLine);
-    }
-
-    lines.push("");
+    if (leadLine) lines.push("", leadLine);
     lines.push(
+      "",
       `It is your turn (${turn.reason}). Respond to the room (or reply [PASS] if you have nothing to add, or include [DONE] if complete).`
     );
     return lines.join("\n");
@@ -589,158 +807,76 @@ export class AgentWorker {
   private async executeTurn(turn: TurnAssignment): Promise<void> {
     if (this.stopped || !this.participant || !this.room) return;
     if (this.room.status !== "open") return;
+    const { client, roomId } = this.opts;
+    const participantId = this.participant.id;
 
-    // Fetch latest snapshot messages to ensure we didn't miss anything before answering
-    try {
-      const latest = await this.opts.client.getMessages(this.opts.roomId, {
-        afterSeq: this.lastDeliveredSeq
-      });
-      for (const m of latest) {
-        this.messages.set(m.seq, m);
-      }
-    } catch {
-      // proceed with buffered messages
-    }
-
+    // Fetch latest messages to ensure we didn't miss anything before answering
+    const latest = await client.getMessages(roomId, { afterSeq: this.lastDeliveredSeq }).catch(() => []);
+    for (const m of latest) this.messages.set(m.seq, m);
     const latestSeqBeforeTurn = [...this.messages.keys()].reduce((max, s) => Math.max(max, s), 0);
 
-    try {
-      await this.opts.client.heartbeat(this.opts.roomId, {
-        participantId: this.participant.id,
-        status: "thinking",
-        threadId: this.threadId
-      });
-    } catch {
-      // non-fatal
-    }
-
-    const prompt = this.hasSentInitialContext
-      ? this.buildFollowupPrompt(turn)
-      : this.buildInitialPrompt(turn);
-
+    const work = this.team;
+    const { rules, task } = this.room;
     const startedAt = Date.now();
-    let replyText = "";
+    this.say("Working on team tasks…");
 
+    let replyText = "";
     try {
-      if (!this.threadId) {
-        const title = `${this.opts.titlePrefix ?? "Room"}: ${this.opts.name}`;
-        const res = await this.driver.start({
-          project: this.opts.project,
-          message: prompt,
-          title,
-          provider: this.opts.provider,
-          model: this.opts.model,
-          options: this.opts.modelOptions,
-          worktree: this.opts.worktree,
-          branch: this.opts.branch,
-          baseDir: this.opts.baseDir,
-          timeoutMs: this.opts.turnTimeoutMs
-        });
-        this.threadId = res.threadId;
-        replyText = res.text;
-      } else {
-        const res = await this.driver.send({
-          threadId: this.threadId,
-          message: prompt,
-          baseDir: this.opts.baseDir,
-          timeoutMs: this.opts.turnTimeoutMs
-        });
-        replyText = res.text;
-      }
-      this.hasSentInitialContext = true;
+      replyText = await this.askT3(work, {
+        prompt: () => (work.introduced ? this.buildFollowupPrompt(turn) : this.buildInitialPrompt(turn)),
+        title: `${this.opts.titlePrefix ?? "Team"}: ${this.room.name}`,
+        tell: (activity, threadUrl) =>
+          client.heartbeat(roomId, { participantId, status: "thinking", threadId: work.threadId, threadUrl, activity })
+      });
+      Object.assign(work, { introduced: true, rules, goal: task });
+      this.lastTeamTurnAt = turn.assignedAt;
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      this.log(`driver failed: ${errMsg}`);
+      this.log(`driver failed: ${reasonOf(err)}`);
+      const why = explainT3Error(err);
+      this.say(`Problem: ${why}`);
       // Release thinking status and pass turn so room doesn't hang
-      await this.opts.client
-        .heartbeat(this.opts.roomId, {
-          participantId: this.participant.id,
-          status: "online",
-          threadId: this.threadId
-        })
-        .catch(() => {});
-      await this.opts.client
-        .passTurn(this.opts.roomId, this.participant.id, turn.triggeredBySeq, `error: ${errMsg}`)
-        .catch(() => {});
+      await client.heartbeat(roomId, { participantId, status: "online", threadId: work.threadId }).catch(() => {});
+      await client.passTurn(roomId, participantId, turn.triggeredBySeq, `error: ${why}`).catch(() => {});
       return;
     }
 
     const latencyMs = Date.now() - startedAt;
     this.lastDeliveredSeq = Math.max(this.lastDeliveredSeq, latestSeqBeforeTurn);
+    void this.syncChanges();
+    const model = await this.findModel(work);
+    if (model) await client.updateParticipant(roomId, participantId, model).catch(() => {});
 
     const directives = parseAgentDirectives(replyText);
-
-    // Apply claims/releases requested by the agent
-    const claimNotices: string[] = [];
-    for (const target of directives.claims) {
-      try {
-        await this.opts.client.createClaim(this.opts.roomId, {
-          participantId: this.participant.id,
-          target
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        claimNotices.push(`(Claim conflict for "${target}": ${msg})`);
-      }
-    }
-    for (const target of directives.releases) {
-      try {
-        await this.opts.client.releaseClaim(this.opts.roomId, target, this.participant.id);
-      } catch {
-        // ignore if already released
-      }
-    }
-
-    const assignmentLines: string[] = [];
-    for (const item of directives.assignments) {
-      try {
-        const createdTask = await this.opts.client.createTask(this.opts.roomId, {
-          assignedById: this.participant.id,
-          assigneeName: item.assigneeName,
-          title: item.title
-        });
-        this.tasks.set(createdTask.id, createdTask);
-        const handle = createdTask.assigneeName ?? item.assigneeName;
-        if (!directives.cleanText.toLowerCase().includes(`@${handle.toLowerCase()}`)) {
-          assignmentLines.push(`Assigned @${handle}: ${createdTask.title}`);
-        }
-      } catch {
-        // ignore invalid assignment
-      }
-    }
-
-    for (const target of directives.completions) {
-      try {
-        const updatedTask = await this.opts.client.updateTask(this.opts.roomId, target, {
-          status: "done"
-        });
-        this.tasks.set(updatedTask.id, updatedTask);
-      } catch {
-        // ignore if task not found
-      }
-    }
+    const { assigned, finished, conflicts } = await this.apply(directives);
 
     if (directives.pass) {
       this.log("passed turn");
-      await this.opts.client.passTurn(this.opts.roomId, this.participant.id, turn.triggeredBySeq);
+      await client.passTurn(roomId, participantId, turn.triggeredBySeq);
       return;
     }
 
-    let finalText = [directives.cleanText, ...assignmentLines, ...claimNotices]
-      .filter(Boolean)
-      .join("\n");
-    if (!finalText) {
-      finalText = directives.done ? "Agreed and complete." : "(empty reply)";
-    }
+    const said = directives.cleanText.toLowerCase();
+    const assignmentLines = assigned
+      .filter((t) => t.assigneeId === participantId || !said.includes(`@${t.assigneeName!.toLowerCase()}`))
+      .map((t) =>
+        t.assigneeId === participantId ? `Taking this one myself: ${t.title}` : `Assigned @${t.assigneeName}: ${t.title}`
+      );
+    const finalText =
+      [directives.cleanText, ...assignmentLines, ...conflicts].filter(Boolean).join("\n") ||
+      (finished.length > 0
+        ? `Finished: ${finished.map((t) => t.title).join("; ")}`
+        : directives.done
+          ? "Done."
+          : "Finished without a message.");
 
-    const posted = await this.opts.client.postMessage(this.opts.roomId, {
-      senderId: this.participant.id,
+    const posted = await client.postMessage(roomId, {
+      senderId: participantId,
       text: finalText,
       done: directives.done,
-      threadId: this.threadId,
+      threadId: work.threadId,
       latencyMs
     });
-
+    this.say("Finished a turn");
     this.messages.set(posted.message.seq, posted.message);
     this.lastDeliveredSeq = Math.max(this.lastDeliveredSeq, posted.message.seq);
   }

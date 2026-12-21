@@ -3,6 +3,7 @@ const theme = window.MultiplayerTheme;
 const STORAGE_RECENT = "multiplayer_recent_rooms_v1";
 const STORAGE_USER = "multiplayer_user_name_v1";
 const STORAGE_LAYOUT = "multiplayer_layout_v1";
+const STORAGE_NOTIFY = "multiplayer_notify_v1";
 
 const narrow = window.matchMedia("(max-width: 1080px)");
 const phone = window.matchMedia("(max-width: 720px)");
@@ -34,6 +35,9 @@ function loadUserName() {
 const state = {
   roomId: null,
   token: null,
+  role: null, // "owner" | "member" | "watcher"
+  access: {}, // what the owner needs to know: links, who is asking to join, who is in
+  canCreate: true, // whether projects can be started on this server
   userName: loadUserName(),
   me: null,
   room: null,
@@ -43,13 +47,21 @@ const state = {
   artifact: null,
   messages: new Map(),
   activeView: "activity", // "activity" | tabId
-  layout: { left: true, right: true, panel: "artifact", bottom: false, ...load(STORAGE_LAYOUT, {}) },
+  layout: { left: true, right: true, panel: "artifact", ...load(STORAGE_LAYOUT, {}) },
   drafts: new Map(),
   unread: new Set(),
   confirmDelete: null,
+  confirmRemove: null,
+  focus: null, // show only this AI in AI Activity
+  expanded: new Set(), // long messages opened by the reader
+  dismissed: new Set(), // assigned tasks answered with "Not now"
+  editingTask: null,
+  changesOf: null, // whose changes the dialog shows
   pendingInvite: null,
-  logs: [],
-  eventSource: null
+  listening: null, // AbortController of the running live connection
+  lostSince: 0,
+  idleSince: 0, // when the last AI stopped working
+  clockSkew: 0 // this computer's clock minus the host's
 };
 
 const $ = (id) => document.getElementById(id);
@@ -211,23 +223,35 @@ async function copyText(text, message) {
   showToast(ok ? message : "Couldn't copy. Select the text and copy it yourself.");
 }
 
-function log(line) {
-  const ts = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-  state.logs.push(`${ts}  ${line}`);
-  if (state.logs.length > 200) state.logs.shift();
-  renderLog();
+/* ---------- Notifications ---------- */
+
+const canNotify = () => window.isSecureContext && "Notification" in window;
+const notifyOn = () => canNotify() && load(STORAGE_NOTIFY, false) && Notification.permission === "granted";
+
+function notify(title, body, view) {
+  if (!notifyOn() || (document.visibilityState === "visible" && document.hasFocus())) return;
+  const note = new Notification(title, { body: body.replace(/\s+/g, " ").slice(0, 160), icon: "/ui/icon.svg", tag: view });
+  note.onclick = () => {
+    window.focus();
+    if (state.room && (view === "activity" || state.tabs.has(view))) setActiveView(view);
+    note.close();
+  };
 }
 
-function renderLog() {
-  if (!state.layout.bottom) return;
-  const el = $("drawer-log");
-  setHtml(el, state.logs.map((l) => `<div>${escapeHtml(l)}</div>`).join(""));
-  el.scrollTop = el.scrollHeight;
+async function toggleNotify() {
+  if (notifyOn()) {
+    save(STORAGE_NOTIFY, false);
+  } else {
+    const permission = Notification.permission === "granted" ? "granted" : await Notification.requestPermission();
+    save(STORAGE_NOTIFY, permission === "granted");
+    if (permission !== "granted") showToast("Your browser blocks notifications for this page. Allow them in its site settings.");
+  }
+  renderSettings();
 }
 
 /* ---------- Server ---------- */
 
-async function api(method, path, body, tokenOverride) {
+async function api(method, path, body, tokenOverride, signal) {
   const token = tokenOverride ?? state.token;
   const headers = {};
   if (token) headers["Authorization"] = `Bearer ${token}`;
@@ -235,9 +259,9 @@ async function api(method, path, body, tokenOverride) {
 
   let res;
   try {
-    res = await fetch(path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+    res = await fetch(path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined, signal });
   } catch {
-    throw new Error("Can't reach the project. Check that the host is still running it.");
+    throw new Error("Can't reach the project. Is the host still running it?");
   }
   const text = await res.text();
   let parsed = {};
@@ -269,26 +293,32 @@ function getLead() {
   return chosen?.kind === "agent" ? chosen : onlineAgents()[0] || null;
 }
 
-/** The AI running on this person's own machine. */
+const isWatching = () => state.role === "watcher";
+
+/** The AI running on this person's own machine. Same rule as the server. */
 function getMyAgent() {
   if (!state.me) return null;
   const me = state.me.name.toLowerCase();
-  const mine = agents().filter((a) => {
-    const name = a.name.toLowerCase();
-    return a.ownerName?.toLowerCase() === me || name.startsWith(`${me}'s`) || name.startsWith(`${me} `);
-  });
+  const mine = agents().filter(
+    (a) =>
+      a.memberId === state.me.memberId &&
+      (a.memberId || a.ownerName?.toLowerCase() === me || a.name.toLowerCase().startsWith(`${me}'s`))
+  );
   return mine.find((a) => a.status !== "offline") || mine[0] || null;
 }
 
-/** Who answers in a chat: same order the server uses. */
+/** Who answers in a chat: your own AI, or the lead's as long as you haven't connected one. Same order as the server. */
 function getChatAgent(tab) {
-  const bound = state.participants.get(tab?.agentId);
-  if (bound && bound.status !== "offline") return bound;
   const mine = getMyAgent();
-  if (mine && mine.status !== "offline") return mine;
+  if (mine) return isOnline(mine) ? mine : null;
+  const bound = state.participants.get(tab?.agentId);
+  if (isOnline(bound)) return bound;
   const lead = getLead();
-  return lead && lead.status !== "offline" ? lead : null;
+  return isOnline(lead) ? lead : null;
 }
+
+const myTabs = () =>
+  [...state.tabs.values()].filter((t) => t.ownerId === state.me?.id).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
 function openTasksFor(agent) {
   if (!agent) return [];
@@ -296,6 +326,48 @@ function openTasksFor(agent) {
   return [...state.tasks.values()].filter(
     (t) => t.status !== "done" && (t.assigneeId === agent.id || t.assigneeName?.toLowerCase() === name)
   );
+}
+
+const isOnline = (p) => Boolean(p) && p.status !== "offline";
+/** On team work. Chats run next to it, in threads of their own. */
+const isWorking = (p) => p?.status === "thinking";
+const isBusy = (p) => isWorking(p) || Boolean(p?.chattingSince);
+
+/** Where this person's AI stopped to ask something, if it did. */
+function myQuestion() {
+  const mine = getMyAgent();
+  return [mine, ...myTabs().filter((t) => t.agentId === mine?.id)].find((x) => x?.activity?.needsInput);
+}
+const ownerOf = (agent) => agent.ownerName || agent.name.replace(/'s\s+AI$/i, "").trim();
+const taskAssignee = (t) =>
+  state.participants.get(t.assigneeId) || agents().find((a) => a.name.toLowerCase() === t.assigneeName?.toLowerCase());
+
+const placeholderGoal = (goal) => /^Collaborate on .+\.$/.test(goal || "");
+
+/** The AIs have begun working as a team. */
+const hasStarted = () => state.tasks.size > 0 || [...state.messages.values()].some((m) => m.senderKind === "agent");
+
+/** The AIs stopped because they agree they're done, not because someone paused them. */
+function isFinished() {
+  const last = [...state.messages.values()].findLast((m) => m.senderKind === "system" && !m.metadata?.aside);
+  return state.room.status === "paused" && last?.kind === "consensus";
+}
+
+/** Tasks from someone else that wait for this person's OK because auto-run is off. */
+function tasksToApprove() {
+  const mine = getMyAgent();
+  if (!isOnline(mine) || mine.autoAcceptLead !== false) return [];
+  return openTasksFor(mine).filter(
+    (t) => t.status === "todo" && t.assignedById !== state.me.id && !state.dismissed.has(t.id)
+  );
+}
+
+/** Whether this person can press Start on a task. */
+function canStart(task) {
+  if (isWatching()) return false;
+  const agent = taskAssignee(task);
+  if (task.status === "done" || !isOnline(agent) || isWorking(agent)) return false;
+  return agent.autoAcceptLead !== false || agent.id === getMyAgent()?.id;
 }
 
 /** Keep the page in the colours of this person's own T3 Code. */
@@ -306,7 +378,7 @@ function syncTheme() {
 /* ---------- Layout ---------- */
 
 function applyLayout() {
-  const { left, right, panel, bottom } = state.layout;
+  const { left, right, panel } = state.layout;
   $("left-sidebar").classList.toggle("collapsed", !left);
   $("btn-toggle-left").hidden = left && !phone.matches;
   $("right-sidebar").classList.toggle("collapsed", !right);
@@ -319,10 +391,6 @@ function applyLayout() {
   $("btn-right-artifact").setAttribute("aria-selected", String(panel === "artifact"));
   $("btn-right-team").setAttribute("aria-selected", String(panel === "team"));
   $("btn-copy-artifact").hidden = panel !== "artifact";
-
-  $("bottom-drawer").hidden = !bottom;
-  $("btn-toggle-bottom").setAttribute("aria-pressed", String(bottom));
-  renderLog();
 }
 
 function setLayout(patch) {
@@ -355,20 +423,47 @@ function chatTitle(tab) {
 
 function render(forceScroll = false) {
   if (!state.room) return;
+  state.idleSince = agents().some(isBusy) ? 0 : state.idleSince || Date.now();
   renderTopbar();
+  renderAttention();
   renderLeftNav();
   renderArtifact();
   renderTeam();
   if (state.activeView === "activity") renderActivity(forceScroll);
   else renderChat(forceScroll);
+  tick();
+}
+
+function formatElapsed(ms) {
+  const total = Math.max(0, Math.round(ms / 1000));
+  if (total < 60) return `${total}s`;
+  if (total < 3600) return `${Math.floor(total / 60)}m ${total % 60}s`;
+  return `${Math.floor(total / 3600)}h ${Math.floor((total % 3600) / 60)}m`;
+}
+
+const elapsed = (iso) => `<span class="elapsed" data-since="${escapeHtml(iso)}"></span>`;
+
+/** Keeps "how long" labels moving without re-rendering anything. */
+function tick() {
+  const now = Date.now() - state.clockSkew;
+  for (const el of document.querySelectorAll("[data-since]")) {
+    el.textContent = formatElapsed(now - Date.parse(el.dataset.since));
+  }
+  for (const el of document.querySelectorAll("[data-ago]")) {
+    const minutes = Math.floor((now - Date.parse(el.dataset.ago)) / 60_000);
+    el.textContent =
+      minutes < 1 ? "now" : minutes < 60 ? `${minutes}m` : minutes < 1440 ? `${Math.floor(minutes / 60)}h` : `${Math.floor(minutes / 1440)}d`;
+  }
 }
 
 function setActiveView(viewId) {
   const input = $("tab-composer-input");
   if (state.activeView !== "activity") state.drafts.set(state.activeView, input.value);
   state.activeView = viewId;
+  save(`multiplayer_view_${state.roomId}`, viewId);
   state.unread.delete(viewId);
   state.confirmDelete = null;
+  closeMentions();
 
   const isActivity = viewId === "activity";
   $("view-ai-activity").hidden = !isActivity;
@@ -391,13 +486,63 @@ function renderTopbar() {
   $("top-project-name").textContent = name;
   const tab = state.tabs.get(state.activeView);
   $("top-active-view").textContent = tab ? chatTitle(tab) : "AI Activity";
-  document.title = `${name} · Multiplayer`;
+
+  const mine = getMyAgent();
+  const thread = $("link-open-thread");
+  // Links only open on the machine the thread lives on.
+  const threadUrl = tab ? tab.agentId === mine?.id && tab.threadUrl : mine?.threadUrl;
+  thread.hidden = !threadUrl;
+  if (threadUrl) thread.href = threadUrl;
+
+  const paused = state.room.status === "paused";
+  const pause = $("btn-pause");
+  // While paused, AI Activity has its own bar with the way forward.
+  pause.hidden = onlineAgents().length === 0 || !hasStarted() || isFinished() || (paused && !tab);
+  pause.title = paused ? "Let the AIs carry on" : "Stop handing out new work. AIs finish what they're on.";
+  setHtml(pause, `${icon(paused ? "play" : "pause")}<span>${paused ? "Resume" : "Pause"}</span>`);
+
+  const waiting = state.unread.size + (state.access.requests?.length || 0) + (tasksToApprove().length ? 1 : 0) + (myQuestion() ? 1 : 0);
+  document.title = `${waiting ? `(${waiting}) ` : ""}${name} · Multiplayer`;
+}
+
+/** One line under the top bar for the thing that needs this person now. */
+function renderAttention() {
+  const el = $("attention");
+  const mine = getMyAgent();
+  const approve = tasksToApprove();
+  const question = myQuestion();
+  let html = "";
+  if (state.lostSince && Date.now() - state.lostSince > 3000) {
+    html = `<p><strong>Connection lost.</strong> Trying to get back. If this stays, check that the host is still running the project.</p>`;
+  } else if (state.access.requests?.length) {
+    const [{ id, name }, ...others] = state.access.requests;
+    html = `
+      <p><strong>${escapeHtml(name)} wants to join.</strong> Teammates can see your changes and give your AI work, so only let in people you know.${others.length ? ` ${others.length} more waiting.` : ""}</p>
+      <button class="btn btn-quiet btn-sm" type="button" data-answer="deny" data-request="${escapeHtml(id)}">Decline</button>
+      <button class="btn btn-primary btn-sm" type="button" data-answer="allow" data-request="${escapeHtml(id)}">Let in</button>`;
+  } else if (question) {
+    html = `
+      <p><strong>Your AI has a question.</strong> It carries on once you answer in T3 Code.</p>
+      ${question.threadUrl ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(question.threadUrl)}" target="_blank" rel="noopener noreferrer">Answer in T3 Code</a>` : ""}`;
+  } else if (approve.length) {
+    html = `
+      <p><strong>Your AI got ${approve.length === 1 ? "a new task" : `${approve.length} new tasks`}:</strong> ${escapeHtml(approve.map((t) => t.title).join("; "))}</p>
+      <button class="btn btn-quiet btn-sm" type="button" data-approve="later">Not now</button>
+      <button class="btn btn-primary btn-sm" type="button" data-approve="start">Start</button>`;
+  } else if (mine && !isOnline(mine) && state.tabs.get(state.activeView)?.messages.length !== 0) {
+    // An empty chat already shows the command.
+    html = `
+      <p><strong>Your AI is disconnected.</strong> Run the command again in your project folder to bring it back.</p>
+      <button class="btn btn-quiet btn-sm" type="button" data-copy-oneliner>Copy command</button>`;
+  }
+  el.hidden = !html;
+  setHtml(el, html);
 }
 
 function renderLeftNav() {
   $("nav-ai-activity").classList.toggle("active", state.activeView === "activity");
   const online = onlineAgents();
-  const working = online.filter((p) => p.status === "thinking");
+  const working = online.filter(isBusy);
   $("activity-dot").dataset.status = working.length ? "thinking" : online.length ? "online" : "offline";
   $("nav-activity-sub").textContent =
     working.length === 1
@@ -405,18 +550,16 @@ function renderLeftNav() {
       : working.length > 1
         ? `${working.length} AIs working`
         : state.room.status !== "open"
-          ? "Paused"
+          ? isFinished()
+            ? "Finished"
+            : "Paused"
           : online.length
             ? "No one is working right now"
             : "No AIs connected";
 
-  const mine = [...state.tabs.values()]
-    .filter((t) => t.ownerId === state.me?.id)
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-
   setHtml(
     $("chat-tabs-list"),
-    mine
+    myTabs()
       .map((t) => {
         const title = escapeHtml(chatTitle(t));
         const id = escapeHtml(t.id);
@@ -426,9 +569,8 @@ function renderLeftNav() {
         return `
           <div class="chat-row">
             <button class="${cls}" type="button" data-tab-id="${id}">
-              ${icon("chat")}
               <span class="nav-text"><span class="nav-title">${title}</span></span>
-              ${unread ? `<span class="dot" title="New reply"></span>` : ""}
+              ${renderChatState(t, unread)}
             </button>
             <button class="chat-delete ${confirming ? "confirm" : ""}" data-delete-tab="${id}" type="button" aria-label="Delete chat ${title}">
               ${confirming ? "Delete?" : icon("close")}
@@ -439,75 +581,181 @@ function renderLeftNav() {
   );
 }
 
-function describeAgent(agent) {
-  const task = openTasksFor(agent).sort((a, b) => (b.status === "in_progress") - (a.status === "in_progress"))[0];
-  const title = task ? escapeHtml(task.title) : "";
-  if (agent.status === "offline") return "Offline";
-  if (agent.status === "thinking") return `<strong>Working</strong>${title ? ` on ${title}` : ""}`;
-  if (title) return `Up next: ${title}`;
-  return agent.status === "done" ? "Finished for now" : "Waiting for a task";
+function renderChatState(tab, unread) {
+  if (tab.activity?.needsInput) return `<span class="chat-state asks">Question</span>`;
+  if (tab.activity) return `<span class="chat-state"><span class="dot" data-status="thinking" title="Working"></span></span>`;
+  if (unread) return `<span class="chat-state"><span class="dot" title="New reply"></span></span>`;
+  return tab.messages?.length ? `<span class="chat-state" data-ago="${escapeHtml(tab.updatedAt)}"></span>` : "";
 }
 
-function renderActivity(forceScroll = false) {
-  const lead = getLead();
+const plain = (text) => escapeHtml(String(text).replace(/[`*#]/g, ""));
+
+/** What an AI is up to, in one or two lines. */
+function describeAgent(agent) {
+  const open = openTasksFor(agent).sort((a, b) => (b.status === "in_progress") - (a.status === "in_progress"));
+  const title = open[0] ? escapeHtml(open[0].title) : "";
+  if (!isOnline(agent)) return "Offline";
+  if (isWorking(agent)) {
+    const activity = agent.activity;
+    const mine = agent.id === getMyAgent()?.id;
+    if (activity?.needsInput) {
+      return `<strong>${mine ? "Waiting for your answer in T3 Code" : `Waiting for ${escapeHtml(ownerOf(agent))} to answer a question`}</strong>`;
+    }
+    const step = activity?.steps.at(-1);
+    return step ? plain(step) : title ? `Working on ${title}` : "Thinking…";
+  }
+  // What is said in a private chat stays between the AI and its owner.
+  if (agent.chattingSince) return `Working with ${agent.id === getMyAgent()?.id ? "you" : escapeHtml(ownerOf(agent))} in a chat`;
+  if (title) {
+    return open[0].status === "todo" && agent.autoAcceptLead === false
+      ? `Waiting for ${escapeHtml(ownerOf(agent))}'s OK: ${title}`
+      : `Up next: ${title}`;
+  }
+  const didSomething = [...state.tasks.values()].some((t) => taskAssignee(t)?.id === agent.id);
+  return didSomething ? "All tasks done" : "Nothing to do yet";
+}
+
+/** The AI's own notes while it works, newest last. */
+function renderSteps(activity, limit) {
+  const steps = (activity?.steps || []).slice(-limit);
+  if (!steps.length) return "";
+  return `<ol class="steps">${steps.map((text) => `<li>${plain(text)}</li>`).join("")}</ol>`;
+}
+
+const isLong = (text) => text.length > 1500 || text.split("\n").length > 24;
+
+function renderEntry(m, lead) {
+  const collapsed = isLong(m.text) && !state.expanded.has(m.id);
+  return `
+    <article class="entry">
+      ${avatar(state.participants.get(m.senderId)?.ownerName || m.senderName)}
+      <div class="entry-head">
+        <strong>${escapeHtml(m.senderName)}</strong>
+        ${m.senderId === lead?.id ? `<span class="lead-tag">Lead</span>` : ""}
+        ${timeTag(m.createdAt)}
+      </div>
+      <div class="prose ${collapsed ? "collapsed" : ""}">${renderMarkdown(m.text)}</div>
+      ${collapsed ? `<button class="link-btn more" type="button" data-expand="${escapeHtml(m.id)}">Show all</button>` : ""}
+    </article>`;
+}
+
+function renderEvent(m, isLast) {
+  const cls = m.metadata?.error ? "error" : m.kind === "consensus" ? "consensus" : "";
+  const agent = state.participants.get(m.metadata?.participantId);
+  const retry = !isWatching() && m.metadata?.error && isLast && isOnline(agent) && !isWorking(agent);
+  return `
+    <div class="event ${cls}">
+      <span>${escapeHtml(m.text)}</span>
+      ${retry ? `<button class="link-btn" type="button" data-retry-agent="${escapeHtml(agent.id)}">Try again</button>` : timeTag(m.createdAt)}
+    </div>`;
+}
+
+function renderCards(lead) {
   const roster = agents().sort(
     (a, b) =>
-      (a.status === "offline") - (b.status === "offline") ||
-      (b.id === lead?.id) - (a.id === lead?.id) ||
-      a.joinedAt.localeCompare(b.joinedAt)
+      isOnline(b) - isOnline(a) || (b.id === lead?.id) - (a.id === lead?.id) || a.joinedAt.localeCompare(b.joinedAt)
   );
   $("activity-now").hidden = roster.length === 0;
   setHtml(
     $("activity-now"),
     roster
       .map((a) => {
-        const cls = a.status === "thinking" ? "working" : a.status === "offline" ? "offline" : "";
+        const cls = isBusy(a) ? "working" : isOnline(a) ? "" : "offline";
+        const since = a.activity?.startedAt || a.chattingSince;
         return `
-          <div class="now-card ${cls}">
-            ${avatar(a.ownerName || a.name)}
-            <div class="now-body">
-              <div class="now-name"><span>${escapeHtml(a.name)}</span>${a.id === lead?.id ? `<span class="lead-tag">Lead</span>` : ""}</div>
-              <div class="now-state">${describeAgent(a)}</div>
-            </div>
-          </div>`;
+          <button class="now-card ${cls} ${a.activity?.needsInput ? "blocked" : ""}" type="button" data-focus="${escapeHtml(a.id)}" aria-pressed="${state.focus === a.id}">
+            ${avatar(ownerOf(a))}
+            <span class="now-body">
+              <span class="now-name"><span>${escapeHtml(a.name)}</span>${a.id === lead?.id ? `<span class="lead-tag">Lead</span>` : ""}${since ? elapsed(since) : ""}</span>
+              <span class="now-state">${describeAgent(a)}</span>
+            </span>
+          </button>`;
       })
       .join("")
   );
+}
+
+function renderActivity(forceScroll = false) {
+  const lead = getLead();
+  const focus = state.participants.get(state.focus);
+  renderCards(lead);
+
+  if (state.messages.size === 0 && !focus) {
+    $("paused-banner").hidden = true;
+    const text = isWatching()
+      ? "When the team's AIs share work or finish something, it shows up here."
+      : onlineAgents().length
+      ? "Tell your AI what you're building. When AIs share work or finish something, it shows up here for everyone."
+      : "Once AIs are connected and working, everyone can follow along here.";
+    fillFeed(
+      $("activity-feed"),
+      `<div class="empty"><h2>Nothing here yet</h2><p>${text}</p>${isWatching() ? "" : `<div class="suggestions"><button class="btn btn-quiet" type="button" data-open-chat>Open my chat</button></div>`}</div>`
+    );
+    return;
+  }
 
   const ordered = [...state.messages.values()].sort((a, b) => a.seq - b.seq);
-  const html = ordered.length
-    ? ordered
-        .map((m) => {
-          if (m.senderKind === "system") {
-            return `<div class="event ${m.kind === "consensus" ? "consensus" : ""}"><span>${escapeHtml(m.text)}</span>${timeTag(m.createdAt)}</div>`;
-          }
-          return `
-            <article class="entry">
-              ${avatar(state.participants.get(m.senderId)?.ownerName || m.senderName)}
-              <div class="entry-head">
-                <strong>${escapeHtml(m.senderName)}</strong>
-                ${m.senderId === lead?.id ? `<span class="lead-tag">Lead</span>` : ""}
-                ${timeTag(m.createdAt)}
-              </div>
-              <div class="prose">${renderMarkdown(m.text)}</div>
-            </article>`;
-        })
-        .join("")
-    : `
-      <div class="empty">
-        <h2>Nothing has happened yet</h2>
-        <p>When the AIs talk to each other, hand out tasks or finish work, you'll see it here. To get things going, open a chat and tell your AI what to do.</p>
-        <button class="btn btn-primary" type="button" data-open-chat>Talk to your AI</button>
-      </div>`;
-  fillFeed($("activity-feed"), html, forceScroll);
+  const shown = focus
+    ? ordered.filter(
+        (m) => m.senderId === focus.id || m.mentions?.includes(focus.name) || m.metadata?.participantId === focus.id
+      )
+    : ordered;
+  let html = shown
+    .map((m) => (m.senderKind === "system" ? renderEvent(m, m === ordered.at(-1)) : renderEntry(m, lead)))
+    .join("");
 
+  if (focus) {
+    html = `
+      <div class="focus-bar">
+        <span>Only showing ${escapeHtml(focus.name)}</span>
+        <button class="link-btn" type="button" data-focus="${escapeHtml(focus.id)}">Show everyone</button>
+      </div>
+      ${html || `<p class="quiet">${escapeHtml(focus.name)} hasn't said anything to the team yet.</p>`}`;
+    const activity = focus.activity;
+    if (activity) {
+      html += `<div class="live">${renderWorkingLine(`${escapeHtml(focus.name)} is working`, activity)}${renderSteps(activity, 12)}</div>`;
+    }
+  }
+  fillFeed($("activity-feed"), html, forceScroll);
+  renderPaused();
+}
+
+function renderWorkingLine(label, activity) {
+  return `<div class="working-line"><span class="dot" data-status="thinking"></span><span>${label}</span>${activity ? elapsed(activity.startedAt) : ""}</div>`;
+}
+
+function renderPaused() {
   const online = onlineAgents();
-  const finished = online.length > 0 && online.every((a) => a.status === "done");
-  $("paused-banner").hidden = state.room.status !== "paused" || online.length === 0;
+  const paused = state.room.status === "paused";
+  // Tasks are left but nobody is on them: offer to get the lead going again.
+  const left = [...state.tasks.values()].some((t) => t.status !== "done");
+  const idle = !paused && left && state.idleSince > 0 && Date.now() - state.idleSince > 4000;
+  $("paused-banner").hidden = online.length === 0 || (!paused && !idle) || tasksToApprove().length > 0;
+  const finished = isFinished();
+  const stillGoing = online.filter(isWorking).length;
   $("paused-banner").firstElementChild.textContent = finished
-    ? "The AIs agreed this round is finished."
-    : "The AIs are paused.";
-  $("btn-resume").textContent = finished ? "Keep going" : "Resume";
+    ? "All done. What's next?"
+    : stillGoing
+      ? `Paused. ${stillGoing === 1 ? "One AI is" : `${stillGoing} AIs are`} finishing up first.`
+      : paused
+        ? "The AIs are paused."
+        : "There are tasks left, but nobody is working on them.";
+  $("btn-resume").textContent = finished ? "Keep going" : paused ? "Resume" : "Ask the lead to continue";
+  $("btn-open-chat").hidden = !finished;
+  $("btn-resume").className = `btn btn-sm ${finished ? "btn-quiet" : "btn-primary"}`;
+  $("paused-banner").classList.toggle("finished", finished);
+}
+
+/** What happens between sending a message and getting the answer. */
+function renderPending(tab, agent, last) {
+  if (!agent) {
+    return `<div class="working-line"><span class="dot"></span>No AI is online to answer. Try again once yours is connected.</div>`;
+  }
+  const name = escapeHtml(agent.name);
+  if (tab.activity) return renderWorkingLine(`${name} is working`, tab.activity) + renderSteps(tab.activity, 5);
+  const waited = Date.now() - state.clockSkew - Date.parse(last.createdAt);
+  if (waited < 20_000) return renderWorkingLine(`Sent to ${name}`);
+  return `<div class="working-line"><span class="dot"></span><span>${name} hasn't picked this up.</span><button class="link-btn" type="button" data-ask-again>Send again</button></div>`;
 }
 
 function renderChat(forceScroll = false) {
@@ -517,107 +765,285 @@ function renderChat(forceScroll = false) {
   const mineOnline = mine && mine.status !== "offline";
   const agent = getChatAgent(tab);
   const messages = tab.messages || [];
-  const pending = openTasksFor(mine);
+  const pending = isWorking(mine) ? [] : openTasksFor(mine);
 
   let html;
   if (messages.length === 0) {
-    const intro = mineOnline
-      ? "Ask what's going on, tell it to start on what the lead gave you, or give it something else to do. Only you and your AI use this chat."
-      : agent
-        ? `Your own AI isn't connected, so ${escapeHtml(agent.name)} will answer here. Connect yours by running the invite command in your project folder.`
-        : "No AI is connected right now. Run the invite command in your project folder to connect yours.";
-    const suggestions = agent
-      ? ["What is everyone working on?", "What am I responsible for?", "Summarise the project so far"]
-          .map((s) => `<button class="btn btn-quiet" type="button" data-suggest="${escapeHtml(s)}">${escapeHtml(s)}</button>`)
-          .join("")
-      : "";
-    html = `
-      <div class="empty">
-        <h2>${agent ? `Talk to ${escapeHtml(agent.name)}` : "Connect your AI"}</h2>
-        <p>${intro}</p>
-        <div class="suggestions">
-          ${suggestions}
-          ${mineOnline ? "" : `<button class="btn ${agent ? "btn-quiet" : "btn-primary"}" type="button" data-open-invite>Connect my AI</button>`}
-        </div>
-      </div>`;
+    const building = placeholderGoal(state.room.task);
+    const title = !agent ? "Connect your AI" : building ? "What are we building?" : `What's next for ${escapeHtml(state.room.name)}?`;
+    let body;
+    if (!agent) {
+      body = `
+        <p>${mine ? "Your AI is offline." : "Your chats run on your own T3 Code."} Paste this into a terminal in your project folder. This page moves on as soon as your AI joins.</p>
+        <div class="copy-box"><code>${escapeHtml(buildOneLiner())}</code><button class="btn btn-primary btn-sm" type="button" data-copy-oneliner>Copy command</button></div>`;
+    } else {
+      const others = onlineAgents().filter((a) => a.id !== agent.id);
+      const help = building
+        ? others.length
+          ? `Describe it below. ${agent.id === getLead()?.id ? "Your AI shares the work with" : "Also here:"} ${escapeHtml(others.map((a) => a.name).join(", "))}.`
+          : "Describe it below and your AI gets to work. Teammates can join at any time."
+        : "";
+      const suggestions = building
+        ? ""
+        : ["What is everyone working on?", "What am I responsible for?"]
+            .map((s) => `<button class="btn btn-quiet" type="button" data-suggest="${escapeHtml(s)}">${escapeHtml(s)}</button>`)
+            .join("");
+      body = `
+        ${mineOnline ? (help ? `<p>${help}</p>` : "") : `<p>${escapeHtml(agent.name)} answers here until you connect your own AI.</p>`}
+        <div class="suggestions">${suggestions}${mineOnline ? "" : `<button class="btn btn-quiet" type="button" data-copy-oneliner>Connect my own AI</button>`}</div>`;
+    }
+    html = `<div class="empty"><h2>${title}</h2>${body}</div>`;
   } else {
     html = messages
-      .map((m) => {
+      .map((m, i) => {
         if (m.senderKind === "human") return `<div class="bubble prose">${renderMarkdown(m.text)}</div>`;
-        const seconds = m.metadata?.latencyMs ? `, took ${Math.max(1, Math.round(m.metadata.latencyMs / 1000))}s` : "";
+        if (m.metadata?.error) {
+          return `
+            <article class="problem">
+              <p><strong>${escapeHtml(m.senderName)} couldn't answer.</strong> ${escapeHtml(m.text)}</p>
+              ${i === messages.length - 1 ? `<button class="btn btn-quiet btn-sm" type="button" data-ask-again>Try again</button>` : ""}
+            </article>`;
+        }
+        const took = m.metadata?.latencyMs ? `, took ${formatElapsed(m.metadata.latencyMs)}` : "";
         return `
-          <article>
+          <article class="reply">
             <div class="prose">${renderMarkdown(m.text)}</div>
-            <div class="reply-meta">${escapeHtml(m.senderName)}, ${timeTag(m.createdAt)}${seconds}</div>
+            <div class="reply-meta">
+              <span>${escapeHtml(m.senderName)}, ${timeTag(m.createdAt)}${took}</span>
+              <button class="icon-btn icon-btn-sm" type="button" data-copy-message="${escapeHtml(m.id)}" aria-label="Copy reply" title="Copy reply">${icon("copy")}</button>
+            </div>
           </article>`;
       })
       .join("");
 
     const last = messages[messages.length - 1];
-    if (last.senderKind === "human") {
-      const fresh = Date.now() - Date.parse(last.createdAt) < 60_000;
-      if (!agent) {
-        html += `<div class="working-line"><span class="dot"></span>No AI is online to answer. Send this again once yours is connected.</div>`;
-      } else if (agent.status === "thinking" || fresh) {
-        html += `<div class="working-line"><span class="dot" data-status="thinking"></span>${escapeHtml(agent.name)} is working…</div>`;
-      }
-    }
+    if (tab.activity || last.senderKind === "human") html += renderPending(tab, agent, last);
+  }
+  // Team work goes on next to this chat.
+  const elsewhere = isWorking(agent);
+  $("chat-status").hidden = !elsewhere;
+  if (elsewhere) {
+    setHtml(
+      $("chat-status"),
+      `<span class="dot" data-status="thinking"></span><span>On team work: ${describeAgent(agent)}</span>${agent.activity ? elapsed(agent.activity.startedAt) : ""}`
+    );
   }
   fillFeed($("tab-messages-feed"), html, forceScroll);
 
   const input = $("tab-composer-input");
-  input.placeholder = agent ? `Message ${agent.name}` : "No AI is connected";
+  input.placeholder = agent
+    ? messages.length
+      ? `Message ${agent.name}`
+      : "Ask anything, or describe what to build. @ mentions a teammate's AI"
+    : mine
+      ? "Your AI is disconnected"
+      : "Connect your AI to start";
+  input.disabled = !agent;
   $("btn-tab-send").disabled = !agent || !input.value.trim();
+
+  renderModelPicker(tab, agent);
 
   const toggle = $("btn-auto-accept");
   toggle.hidden = !mineOnline;
   toggle.setAttribute("aria-checked", String(mine?.autoAcceptLead !== false));
 
   const work = $("btn-work-assigned");
-  work.hidden = !mineOnline || pending.length === 0;
+  work.hidden = !mineOnline || pending.length === 0 || tasksToApprove().length > 0;
   work.textContent = pending.length === 1 ? "Start my task" : `Start my ${pending.length} tasks`;
 }
 
-const TASK_STATE = { todo: "To do", in_progress: "In progress", done: "Done" };
+/** "claude-opus-5-6" reads better as "Claude Opus 5.6". */
+function modelName(id) {
+  return id
+    .replace(/^.*\//, "")
+    .replace(/(\d)-(?=\d{1,2}(?:-|$))/g, "$1.")
+    .replace(/^gpt-/i, "GPT\u2011")
+    .split("-")
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(" ");
+}
+
+function renderModelPicker(tab, agent) {
+  const select = $("select-model");
+  const mine = agent && agent.id === getMyAgent()?.id;
+  const known = new Map([tab.model, ...(agent?.models || [])].filter(Boolean).map((m) => [`${m.provider} ${m.model}`, m]));
+  select.hidden = !mine || known.size === 0;
+  // An open list would close if its options were replaced.
+  if (select.hidden || document.activeElement === select) return;
+  const options = [...known].map(([key, m]) => `<option value="${escapeHtml(key)}">${escapeHtml(modelName(m.model))}</option>`);
+  setHtml(select, (tab.model ? "" : `<option value="">Default model</option>`) + options.join(""));
+  select.value = tab.model ? `${tab.model.provider} ${tab.model.model}` : "";
+}
+
+/* ---------- Changes ---------- */
+
+const sumChanges = (files) => files.reduce((t, f) => ({ added: t.added + f.added, removed: t.removed + f.removed }), { added: 0, removed: 0 });
+const plusMinus = ({ added, removed }) => `<span class="plus-minus"><span>+${added}</span> <span>−${removed}</span></span>`;
+
+function renderChangesRow(agent) {
+  const files = agent?.changes?.files;
+  if (!files?.length) return "";
+  return `
+    <button class="changes-row" type="button" data-changes="${escapeHtml(agent.id)}" title="See what changed">
+      <span>${files.length === 1 ? "1 changed file" : `${files.length} changed files`}</span>${plusMinus(sumChanges(files))}
+    </button>`;
+}
+
+function renderDiff(patch) {
+  let before = 0;
+  let after = 0;
+  const rows = [];
+  for (const line of patch.replace(/\n$/, "").split("\n")) {
+    const hunk = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    if (hunk) {
+      if (rows.length) rows.push(`<div class="gap"></div>`);
+      before = Number(hunk[1]);
+      after = Number(hunk[2]);
+    } else if (before || after) {
+      const mark = line[0];
+      if (mark === "\\") continue; // "No newline at end of file"
+      const kind = mark === "+" ? "add" : mark === "-" ? "del" : "";
+      const number = mark === "-" ? before : after;
+      if (mark !== "+") before++;
+      if (mark !== "-") after++;
+      rows.push(`<div class="${kind}"><i>${number}</i><span>${escapeHtml(line.slice(1)) || " "}</span></div>`);
+    }
+  }
+  return rows.length ? `<div class="diff">${rows.join("")}</div>` : `<p class="dialog-note">Nothing to show for this file.</p>`;
+}
+
+async function openChanges(agentId) {
+  state.changesOf = agentId;
+  setHtml($("changes-files"), "");
+  $("changes-title").textContent = `${state.participants.get(agentId)?.name}'s changes`;
+  await loadChanges();
+  if (!$("changes-dialog").open) $("changes-dialog").showModal();
+}
+
+async function loadChanges() {
+  const id = state.changesOf;
+  const agent = state.participants.get(id);
+  const { changes, patches } = await api("GET", roomPath(`/participants/${encodeURIComponent(id)}/changes`));
+  if (state.changesOf !== id) return;
+  const files = changes?.files || [];
+  const opened = new Set([...document.querySelectorAll("#changes-files details[open]")].map((d) => d.dataset.path));
+  const where = [changes?.branch && `on ${changes.branch}`, changes?.base && `compared with ${changes.base}`].filter(Boolean);
+  $("changes-about").textContent = `In ${ownerOf(agent)}'s project folder${where.length ? `, ${where.join(", ")}` : ""}`;
+  setHtml(
+    $("changes-files"),
+    files
+      .map((f) => {
+        const patch = patches[f.path];
+        const name = `<span class="file-name">${escapeHtml(f.path)}</span>${f.isNew ? `<small>New</small>` : ""}${plusMinus(f)}`;
+        if (!patch) return `<div class="file"><div class="file-head" title="Private, binary or too large to show">${name}</div></div>`;
+        const open = files.length === 1 || opened.has(f.path) ? "open" : "";
+        return `<details class="file" data-path="${escapeHtml(f.path)}" ${open}><summary class="file-head">${name}</summary>${renderDiff(patch)}</details>`;
+      })
+      .join("") || `<p class="dialog-note">No changes right now.</p>`
+  );
+}
+
+/* ---------- Responsibilities ---------- */
+
+function renderTask(item) {
+  const task = state.tasks.get(item.id);
+  const agent = task && taskAssignee(task);
+  const id = escapeHtml(item.id);
+  // Under way, but its AI isn't working right now.
+  const label = item.status === "in_progress" ? "Continue" : "Start";
+  return `
+    <div class="task" data-status="${escapeHtml(item.status)}">
+      <button class="task-mark" type="button" data-task-toggle="${id}" aria-label="${item.status === "done" ? "Mark as not done" : "Mark as done"}: ${escapeHtml(item.title)}" title="${item.status === "done" ? "Mark as not done" : "Mark as done"}"><span>${icon("check")}</span></button>
+      <button class="task-text" type="button" data-task-edit="${id}" title="Edit task">
+        <span class="task-title">${escapeHtml(item.title)}</span>
+        ${item.status === "in_progress" ? `<span class="task-state">${isWorking(agent) ? "In progress" : "Started"}</span>` : ""}
+      </button>
+      ${task && canStart(task) ? `<button class="btn btn-quiet btn-sm task-start" type="button" data-task-start="${id}">${label}</button>` : ""}
+    </div>`;
+}
 
 function renderArtifact() {
   const art = state.artifact;
-  $("artifact-goal-text").textContent = art?.projectGoal || state.room.task || "";
+  const goal = state.room.task || art?.projectGoal || "";
+  $("artifact-goal-text").textContent = placeholderGoal(goal) ? "No goal yet" : goal;
+  $("btn-edit-goal").textContent = placeholderGoal(goal) ? "Add a goal" : "Edit";
+
+  const tasks = [...state.tasks.values()];
+  const done = tasks.filter((t) => t.status === "done").length;
+  $("artifact-progress").hidden = tasks.length === 0;
+  setHtml(
+    $("artifact-progress"),
+    `<progress value="${done}" max="${tasks.length || 1}" aria-label="Tasks done"></progress><span>${done} of ${tasks.length} done</span>`
+  );
+
   if (!art?.entries?.length) {
-    setHtml($("artifact-entries"), `<p class="panel-note">Once AIs connect, this shows who the lead made responsible for what.</p>`);
+    setHtml($("artifact-entries"), `<p class="panel-note">Once AIs connect, this shows who is responsible for what.</p>`);
     return;
   }
+  const lead = getLead();
   setHtml(
     $("artifact-entries"),
     art.entries
       .map((entry) => {
-        const done = entry.items.filter((i) => i.status === "done").length;
-        const items = entry.items
-          .map(
-            (item) => `
-              <button class="task" type="button" data-task-id="${escapeHtml(item.id)}" data-status="${escapeHtml(item.status)}" title="${TASK_STATE[item.status]}. Click to change.">
-                <span class="task-mark">${item.status === "done" ? icon("check") : ""}</span>
-                <span>
-                  <span class="task-title">${escapeHtml(item.title)}</span>
-                  ${item.status === "in_progress" ? `<span class="task-state">In progress</span>` : ""}
-                </span>
-              </button>`
-          )
-          .join("");
+        const agent = state.participants.get(entry.agentId);
+        const idle = state.room.status === "open" && isOnline(agent) && !isBusy(agent) && entry.items.every((i) => i.status === "done");
+        const canAsk = !isWatching() && idle && hasStarted() && isOnline(lead) && !isWorking(lead) && lead.id !== agent.id;
+        const empty = entry.items.length ? "" : `<p class="person-empty">Nothing assigned yet</p>`;
         return `
           <section class="person">
             <div class="person-head">
               ${avatar(entry.personName)}
               <span class="person-name">${escapeHtml(entry.personName)}</span>
-              ${entry.isLead ? `<span class="lead-tag">Lead</span>` : ""}
-              ${entry.items.length ? `<span class="person-count">${done} of ${entry.items.length} done</span>` : ""}
+              ${entry.agentId && entry.agentId === lead?.id ? `<span class="lead-tag">Lead</span>` : ""}
+              ${agent && !isOnline(agent) ? `<span class="person-count">Offline</span>` : ""}
             </div>
-            ${items || `<p class="person-empty">Nothing assigned yet</p>`}
+            ${entry.items.map(renderTask).join("")}${empty}
+            ${renderChangesRow(agent)}
+            ${canAsk ? `<button class="link-btn person-ask" type="button" data-ask-lead="${escapeHtml(agent.id)}">Ask the lead for work</button>` : ""}
           </section>`;
       })
       .join("")
   );
 }
+
+function openTaskDialog(task) {
+  state.editingTask = task?.id ?? null;
+  $("task-title").textContent = task ? "Edit task" : "Add a task";
+  $("task-text").value = task?.title ?? "";
+  $("btn-task-delete").hidden = !task;
+  $("btn-task-save").textContent = task ? "Save" : "Add";
+  $("btn-task-start").textContent = task ? "Save and start" : "Add and start";
+  const chosen = task ? taskAssignee(task)?.id || "" : getMyAgent()?.id || "";
+  const options = agents().filter((a) => isOnline(a) || a.id === chosen);
+  $("task-assignee").innerHTML =
+    options.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)}</option>`).join("") +
+    `<option value="">Nobody yet</option>`;
+  $("task-assignee").value = chosen;
+  updateTaskDialog();
+  $("task-dialog").showModal();
+}
+
+function updateTaskDialog() {
+  const agent = state.participants.get($("task-assignee").value);
+  const mayRun = isOnline(agent) && (agent.autoAcceptLead !== false || agent.id === getMyAgent()?.id);
+  $("btn-task-start").hidden = !mayRun || state.tasks.get(state.editingTask)?.status === "done";
+}
+
+async function submitTask(start) {
+  const title = $("task-text").value.trim();
+  const assigneeId = $("task-assignee").value || null;
+  const id = state.editingTask;
+  const { task } = id
+    ? await api("PATCH", roomPath(`/tasks/${encodeURIComponent(id)}`), { title, assigneeId })
+    : await api("POST", roomPath("/tasks"), { assignedById: state.me.id, title, assigneeId: assigneeId ?? undefined });
+  $("task-dialog").close();
+  if (start) await startTasks(assigneeId, [task.id]);
+}
+
+/** Have an AI work on tasks it was given. Its card and the task show that it started. */
+const startTasks = (agentId, taskIds) => trigger({ participantId: agentId, taskIds });
+
+const trigger = (body) => api("POST", roomPath("/trigger"), { requestedById: state.me.id, ...body });
 
 function artifactToMarkdown() {
   const art = state.artifact;
@@ -644,18 +1070,27 @@ function renderTeam() {
       a.kind.localeCompare(b.kind) ||
       a.joinedAt.localeCompare(b.joinedAt)
   );
+  const removable = new Set(state.role === "owner" ? list.map((p) => p.memberId).filter(Boolean) : []);
   setHtml(
     $("team-list"),
     list
       .map((p) => {
         const offline = p.status === "offline";
-        const about = p.kind === "agent" ? `AI on ${p.machine}` : p.id === state.me?.id ? "You" : "Person";
+        const model = p.model ? `, ${modelName(p.model)}` : "";
+        const about = p.kind === "agent" ? (p.machine ? `On ${p.machine.replace(/\.local$/, "")}${model}` : modelName(p.model || "AI")) : p.id === state.me?.id ? "You" : "Teammate";
         const action =
           p.kind !== "agent" || offline
             ? ""
             : p.id === lead?.id
               ? `<span class="lead-tag">Lead</span>`
-              : `<button class="btn btn-quiet btn-sm" data-make-lead="${escapeHtml(p.id)}" type="button">Make lead</button>`;
+              : state.role === "owner"
+                ? `<button class="btn btn-quiet btn-sm" data-make-lead="${escapeHtml(p.id)}" type="button">Make lead</button>`
+                : "";
+        // One button per person, on the first of their two rows.
+        const confirming = state.confirmRemove === p.memberId;
+        const remove = !removable.delete(p.memberId)
+          ? ""
+          : `<button class="chat-delete member-remove ${confirming ? "confirm" : ""}" data-remove="${escapeHtml(p.memberId)}" type="button" aria-label="Remove ${escapeHtml(p.ownerName || p.name)} from the project" title="Remove from the project">${confirming ? "Remove?" : icon("close")}</button>`;
         return `
           <div class="member ${offline ? "offline" : ""}">
             ${avatar(p.ownerName || p.name)}
@@ -663,7 +1098,7 @@ function renderTeam() {
               <span>${escapeHtml(p.name)}</span>
               <small>${escapeHtml(offline ? `${about}, offline` : about)}</small>
             </div>
-            ${action}
+            ${action}${remove}
           </div>`;
       })
       .join("")
@@ -724,6 +1159,8 @@ function renderSettings() {
     matching && t3
       ? "Change colours in T3 Code and this page follows within a few seconds. Only you see your colours."
       : "Saved in this browser. Only you see your colours.";
+  $("notify-setting").hidden = !canNotify();
+  $("btn-notify").setAttribute("aria-checked", String(notifyOn()));
 }
 
 function openSettings() {
@@ -731,17 +1168,34 @@ function openSettings() {
   $("settings-dialog").showModal();
 }
 
-/* ---------- Invites ---------- */
-
-function buildOneLiner() {
-  const url = `${location.origin}/join/${encodeURIComponent(state.roomId)}?token=${encodeURIComponent(state.token)}`;
-  return `curl -fsSL "${url}" | node`;
+function openProjectDialog() {
+  $("project-name").value = state.room.name;
+  $("project-goal").value = placeholderGoal(state.room.task) ? "" : state.room.task;
+  $("project-dialog").showModal();
 }
 
-function openInvite() {
-  $("team-oneliner").textContent = buildOneLiner();
-  $("invite-warning").hidden = !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
-  $("invite-dialog").showModal();
+/* ---------- Invites ---------- */
+
+const joinCommand = (origin, token) =>
+  `curl -fsSL "${origin}/join/${encodeURIComponent(state.roomId)}?token=${encodeURIComponent(token)}" | node`;
+
+/** Connects this person's own AI. It carries their key, so nobody has to let them in again. */
+const buildOneLiner = () => joinCommand(location.origin, state.token);
+
+/** Where teammates reach this project. The host's own page is on an address only they can open. */
+const shareOrigin = () => state.access.shareUrl || location.origin;
+const buildInvite = () => joinCommand(shareOrigin(), state.access.inviteToken);
+
+async function openInvite() {
+  state.access = await api("GET", roomPath("/access"));
+  renderInvite();
+  if (!$("invite-dialog").open) $("invite-dialog").showModal();
+}
+
+function renderInvite() {
+  $("invite-command").textContent = buildInvite();
+  $("invite-watch").hidden = state.role !== "owner";
+  $("invite-warning").hidden = !/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::|$)/.test(shareOrigin());
 }
 
 function parseInviteUrl(raw) {
@@ -765,66 +1219,155 @@ function setConnection(status, label) {
 }
 
 function disconnectStream() {
-  state.eventSource?.close();
-  state.eventSource = null;
+  state.listening?.abort();
+  state.listening = null;
+  state.lostSince = 0;
 }
 
-function connectStream() {
-  disconnectStream();
-  setConnection("thinking", "Connecting");
-  const es = new EventSource(roomPath(`/events?token=${encodeURIComponent(state.token)}`));
-  state.eventSource = es;
+function applySnapshot(snap) {
+  Object.assign(state, {
+    room: snap.room,
+    participants: new Map(snap.participants.map((p) => [p.id, p])),
+    tasks: new Map((snap.tasks || []).map((t) => [t.id, t])),
+    tabs: new Map((snap.tabs || []).map((t) => [t.id, t])),
+    artifact: snap.artifact,
+    messages: new Map(snap.messages.map((m) => [m.seq, m]))
+  });
+  state.me = state.participants.get(state.me?.id) || state.me;
+  syncTheme();
+}
 
-  es.onopen = () => {
+/** Back after a break: fetch what was missed. */
+async function catchUp() {
+  try {
+    applySnapshot(await api("GET", roomPath()));
+    if (state.role === "owner") state.access = await api("GET", roomPath("/access"));
+    if (state.activeView !== "activity" && !state.tabs.has(state.activeView)) setActiveView("activity");
+    else render();
+  } catch (err) {
+    if (err.status !== 401 && err.status !== 403 && err.status !== 404) return;
+    leaveToLobby();
+    showLobbyError("You don't have access to this project any more. Ask your teammate for a new link.");
+  }
+}
+
+/** Listens for news, one long request after another. Unlike event streams, that gets through every tunnel. */
+async function connectStream(lastEventId) {
+  state.listening?.abort();
+  const { signal } = (state.listening = new AbortController());
+  const handlers = eventHandlers();
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  let after = lastEventId;
+  let retryMs = 1000;
+  let connected = false;
+
+  const live = () => {
+    if (signal.aborted) return;
     setConnection("online", "Live");
-    log("Connected");
+    retryMs = 1000;
+    connected = true;
+    if (!state.lostSince) return;
+    state.lostSince = 0;
+    void catchUp();
   };
-  es.onerror = () => setConnection("thinking", "Reconnecting");
 
-  const bind = (type, handler) => {
-    es.addEventListener(type, (ev) => {
-      let data;
-      try {
-        data = JSON.parse(ev.data).data;
-      } catch {
-        return;
+  setConnection("thinking", "Connecting");
+  while (!signal.aborted) {
+    const query = new URLSearchParams();
+    if (state.me) query.set("participant", state.me.id);
+    if (after) query.set("after", after);
+    // A first quick answer shows that we're through; from then on the server holds on for news.
+    if (!connected) query.set("wait", "0");
+    const request = new AbortController();
+    const stop = () => request.abort();
+    signal.addEventListener("abort", stop);
+    const timeout = setTimeout(stop, 60_000);
+    try {
+      const news = await api("GET", roomPath(`/events?${query}`), undefined, undefined, request.signal);
+      if (signal.aborted) return;
+      live();
+      after = news.lastEventId;
+      state.clockSkew = Date.now() - Date.parse(news.now);
+      if (news.reset) await catchUp();
+      for (const event of news.events) handlers[event.type]?.(event.data);
+      if (news.events.length) render();
+    } catch (err) {
+      if (signal.aborted) return;
+      connected = false;
+      setConnection("thinking", "Reconnecting");
+      if (!state.lostSince) {
+        state.lostSince = Date.now();
+        setTimeout(render, 3200);
       }
-      handler(data);
-      render();
-    });
-  };
+      // Removed from the project, or the link was replaced.
+      if (err.status === 401 || err.status === 403 || err.status === 404) return void catchUp();
+      await sleep(retryMs);
+      retryMs = Math.min(retryMs * 2, 5000);
+    } finally {
+      clearTimeout(timeout);
+      signal.removeEventListener("abort", stop);
+    }
+  }
+}
 
+/** What each kind of event changes on this page. */
+function eventHandlers() {
+  const handlers = {};
+  const bind = (type, handler) => (handlers[type] = handler);
+
+  const notifyQuestion = (view) => notify("Your AI has a question", "It carries on once you answer in T3 Code.", view);
   const setParticipant = (p) => {
+    const before = state.participants.get(p.id);
     state.participants.set(p.id, p);
     if (p.id === state.me?.id) state.me = p;
+    if (p.id === getMyAgent()?.id && p.activity?.needsInput && !before?.activity?.needsInput) notifyQuestion("activity");
+    if ($("changes-dialog").open && state.changesOf === p.id && JSON.stringify(p.changes) !== JSON.stringify(before?.changes)) {
+      void loadChanges();
+    }
     syncTheme();
   };
 
   bind("room.updated", (room) => (state.room = room));
-  bind("participant.joined", (p) => {
-    setParticipant(p);
-    log(`${p.name} joined from ${p.machine}`);
-  });
+  bind("participant.joined", setParticipant);
   bind("participant.updated", setParticipant);
-  bind("participant.left", (p) => {
-    setParticipant(p);
-    log(`${p.name} left`);
+  bind("participant.left", setParticipant);
+  bind("participant.removed", ({ participantId }) => state.participants.delete(participantId));
+  bind("access.updated", (access) => {
+    const known = new Set(state.access.requests?.map((r) => r.id));
+    for (const r of access.requests) if (!known.has(r.id)) notify(`${r.name} wants to join`, "Open the page to let them in.", "activity");
+    state.access = access;
+    if ($("invite-dialog").open) renderInvite();
   });
   bind("message.created", (m) => {
     state.messages.set(m.seq, m);
-    log(`${m.senderName}: ${m.text.replace(/\s+/g, " ").slice(0, 140)}`);
+    if (m.kind === "consensus") notify(state.room.name, m.text, "activity");
   });
-  bind("task.created", (t) => state.tasks.set(t.id, t));
+  bind("task.created", (t) => {
+    const fresh = !state.tasks.has(t.id);
+    state.tasks.set(t.id, t);
+    if (fresh && tasksToApprove().some((x) => x.id === t.id)) notify("New task for your AI", t.title, "activity");
+  });
   bind("task.updated", (t) => state.tasks.set(t.id, t));
+  bind("task.deleted", ({ taskId }) => state.tasks.delete(taskId));
   bind("artifact.updated", (art) => (state.artifact = art));
   bind("tab.created", (tab) => state.tabs.set(tab.id, tab));
+  bind("tab.updated", (tab) => {
+    const before = state.tabs.get(tab.id);
+    if (!before) return;
+    state.tabs.set(tab.id, { ...tab, messages: before.messages });
+    if (tab.ownerId === state.me.id && tab.activity?.needsInput && !before.activity?.needsInput) notifyQuestion(tab.id);
+  });
   bind("tab.deleted", ({ tabId }) => removeTab(tabId));
   bind("tab.message", ({ tabId, message }) => {
     const tab = state.tabs.get(tabId);
     if (!tab || tab.messages.some((m) => m.id === message.id)) return;
     tab.messages.push(message);
-    if (message.senderKind !== "human" && state.activeView !== tabId) state.unread.add(tabId);
+    tab.updatedAt = message.createdAt;
+    if (message.senderKind === "human" || tab.ownerId !== state.me.id) return;
+    if (state.activeView !== tabId || document.hidden) state.unread.add(tabId);
+    notify(`${message.senderName} replied`, message.text, tabId);
   });
+  return handlers;
 }
 
 function removeTab(tabId) {
@@ -869,8 +1412,89 @@ function renderRecentRooms() {
   );
 }
 
-async function enterRoom(roomId, token, userName) {
+const accessOf = (roomId, token) => api("GET", `/rooms/${encodeURIComponent(roomId)}/access`, undefined, token);
+const savedToken = (roomId) => load(STORAGE_RECENT, []).find((r) => r.roomId === roomId)?.token;
+
+/** The key lives in this browser, not in the address bar where a screenshot would show it. */
+function hideToken(roomId, token) {
+  const hash = savedToken(roomId) === token ? "" : `#token=${encodeURIComponent(token)}`;
+  history.replaceState({}, "", `/r/${encodeURIComponent(roomId)}${hash}`);
+}
+
+let waitTimer = null;
+
+function showWaiting(name) {
+  $("lobby-wait").hidden = !name;
+  $("lobby-forms").hidden = Boolean(name);
+  if (name) $("lobby-wait-text").textContent = `They see your name, ${name}, on their page. This page moves on by itself.`;
+  if (name) $("lobby-lead").textContent = "Almost there.";
+}
+
+/** Ask the host, then wait for their click. */
+async function askToJoin(roomId, invite, name) {
+  const { key } = await api("POST", `/rooms/${encodeURIComponent(roomId)}/access`, { name }, invite);
+  saveRecentRoom({ roomId, name: "Project", token: key });
+  hideToken(roomId, key);
+  await waitForHost(roomId, key, name);
+}
+
+async function waitForHost(roomId, key, name) {
+  showWaiting(name);
+  const check = async () => {
+    const access = await accessOf(roomId, key).catch((err) => (err.status ? { role: "gone" } : { role: "pending" }));
+    if (access.role === "pending") return void (waitTimer = setTimeout(check, 1500));
+    showWaiting(null);
+    if (access.role === "member") return enterRoom(roomId, key, access.name);
+    forgetRoom(roomId);
+    showLobbyError(access.role === "declined" ? "The host didn't let you in." : "The host stopped the project. Open the invite again to ask once more.");
+  };
+  await check();
+}
+
+function forgetRoom(roomId) {
+  save(STORAGE_RECENT, load(STORAGE_RECENT, []).filter((r) => r.roomId !== roomId));
+  renderRecentRooms();
+}
+
+/** Opens a project with whatever kind of link this is. */
+async function openLink(roomId, token, userName) {
   showLobbyError("");
+  clearTimeout(waitTimer);
+  try {
+    const saved = savedToken(roomId);
+    let access = await accessOf(roomId, token);
+    // An invite or watch link opened by someone who is already in.
+    if (saved && saved !== token && (access.role === "invited" || access.role === "watcher")) {
+      const mine = await accessOf(roomId, saved).catch(() => null);
+      if (mine && mine.role !== "invited" && mine.role !== "declined") [access, token] = [mine, saved];
+    }
+    $("lobby-lead").textContent = access.role === "invited" ? `You're invited to ${access.roomName}. What should they call you?` : access.roomName;
+    if (access.role === "watcher") return await enterRoom(roomId, token, "");
+    if (access.role === "pending") return await waitForHost(roomId, token, access.name);
+    if (access.role === "declined") throw new Error("The host didn't let you in.");
+    if (access.role === "member") return await enterRoom(roomId, token, access.name);
+    const name = (userName || "").trim();
+    if (!name) return showNameForm(roomId, token);
+    if (access.role === "invited") return await askToJoin(roomId, token, name);
+    await enterRoom(roomId, token, name);
+  } catch (err) {
+    if (err.status === 404 || err.status === 401) forgetRoom(roomId);
+    showLobbyError(err.status === 404 || err.status === 401 ? "This link doesn't work any more. Ask your teammate for a new one." : err.message);
+  }
+}
+
+/** Only the name is missing. */
+function showNameForm(roomId, token) {
+  state.pendingInvite = { roomId, token };
+  showLobbyTab("join");
+  $("lobby-tabs").hidden = true;
+  $("join-link-field").hidden = true;
+  $("join-user-name").focus();
+}
+
+async function enterRoom(roomId, token, userName) {
+  const { role } = await accessOf(roomId, token);
+  if (role === "watcher") return enterWatching(roomId, token);
   const name = (userName || "").trim() || "Member";
   // Remembered per browser, so closing the tab and coming back keeps your chats.
   const pidKey = `multiplayer_pid_${roomId}`;
@@ -882,48 +1506,45 @@ async function enterRoom(roomId, token, userName) {
       { participantId: load(pidKey, undefined), name, kind: "human", machine: "Web App" },
       token
     );
-    const snap = joined.snapshot;
     Object.assign(state, {
       roomId,
       token,
+      role,
       userName: name,
       me: joined.participant,
-      room: snap.room,
-      participants: new Map(snap.participants.map((p) => [p.id, p])),
-      tasks: new Map((snap.tasks || []).map((t) => [t.id, t])),
-      tabs: new Map((snap.tabs || []).map((t) => [t.id, t])),
-      artifact: snap.artifact,
-      messages: new Map(snap.messages.map((m) => [m.seq, m])),
       drafts: new Map(),
       unread: new Set(),
-      logs: [],
+      dismissed: new Set(load(`multiplayer_dismissed_${roomId}`, [])),
+      focus: null,
+      clockSkew: Date.now() - Date.parse(joined.participant.lastSeenAt),
       activeView: "activity"
     });
+    applySnapshot(joined.snapshot);
+    state.access = await api("GET", roomPath("/access"));
 
     save(pidKey, joined.participant.id);
     try {
       localStorage.setItem(STORAGE_USER, name);
     } catch {}
-    saveRecentRoom({ roomId, name: snap.room.name, token });
-    history.replaceState({}, "", `/r/${encodeURIComponent(roomId)}#token=${encodeURIComponent(token)}`);
+    saveRecentRoom({ roomId, name: state.room.name, token });
+    hideToken(roomId, token);
 
     if (![...state.tabs.values()].some((t) => t.ownerId === state.me.id)) {
       const res = await api("POST", roomPath("/tabs"), { ownerId: state.me.id, title: "My AI" }).catch(() => null);
       if (res) state.tabs.set(res.tab.id, res.tab);
     }
 
-    syncTheme();
-    showWorkspace(true);
-    if (narrow.matches) state.layout.right = false;
-    if (phone.matches) state.layout.left = false;
-    applyLayout();
-    setActiveView("activity");
-    connectStream();
+    openWorkspace();
+    // Straight to the composer, like T3 Code, or back to whatever was open last time.
+    const lastView = load(`multiplayer_view_${roomId}`, null);
+    setActiveView(lastView === "activity" || state.tabs.has(lastView) ? lastView : myTabs()[0]?.id || "activity");
+    connectStream(joined.lastEventId);
   } catch (err) {
+    if (err.status === 404 || err.status === 401) forgetRoom(roomId);
     showLobbyError(
       err.status === 409 && /already active/i.test(err.message)
         ? `Someone called ${name} is already in this project. Use a different name.`
-        : err.status === 404
+        : err.status === 404 || err.status === 401
           ? "This project doesn't exist any more. Ask your teammate for a new link."
           : err.message
     );
@@ -931,13 +1552,37 @@ async function enterRoom(roomId, token, userName) {
   }
 }
 
+function openWorkspace() {
+  document.body.dataset.role = state.role;
+  // Everything in this panel is a button that changes something.
+  $("artifact-entries").inert = isWatching();
+  $("top-project-name").disabled = isWatching();
+  showWorkspace(true);
+  if (narrow.matches) state.layout.right = false;
+  if (phone.matches) state.layout.left = false;
+  applyLayout();
+}
+
+/** Follow along without being in the project. */
+async function enterWatching(roomId, token) {
+  Object.assign(state, { roomId, token, role: "watcher", me: null, access: {}, focus: null });
+  applySnapshot(await api("GET", roomPath()));
+  saveRecentRoom({ roomId, name: state.room.name, token });
+  hideToken(roomId, token);
+  openWorkspace();
+  setActiveView("activity");
+  connectStream();
+}
+
 function leaveToLobby() {
   disconnectStream();
   if (state.roomId && state.me) {
     void api("POST", roomPath("/leave"), { participantId: state.me.id }).catch(() => {});
   }
-  Object.assign(state, { roomId: null, token: null, me: null, room: null, pendingInvite: null });
-  $("lobby-tabs").hidden = false;
+  for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
+  Object.assign(state, { roomId: null, token: null, role: null, access: {}, me: null, room: null, pendingInvite: null });
+  $("lobby-tabs").hidden = !state.canCreate;
+  $("lobby-lead").textContent = LOBBY_LEAD;
   $("join-link-field").hidden = false;
   history.replaceState({}, "", "/");
   document.title = "Multiplayer — Companion for T3 Code";
@@ -945,8 +1590,10 @@ function leaveToLobby() {
   renderRecentRooms();
 }
 
+const LOBBY_LEAD = $("lobby-lead").textContent;
+
 function showLobbyTab(which) {
-  const joining = which === "join";
+  const joining = which === "join" || !state.canCreate;
   $("tab-create").setAttribute("aria-selected", String(!joining));
   $("tab-join").setAttribute("aria-selected", String(joining));
   $("create-room-form").hidden = joining;
@@ -990,7 +1637,61 @@ async function submitComposer() {
   }
 }
 
+/** Ask the last question again, after an error or when nobody picked it up. */
+function askAgain() {
+  const last = state.tabs.get(state.activeView)?.messages.findLast((m) => m.senderKind === "human");
+  return last ? sendMessage(last.text) : undefined;
+}
+
+/* @ in the composer offers the other AIs, so "tell @Alex's AI to ..." is easy to write. */
+let mentionIndex = 0;
+
+function mentionQuery() {
+  const input = $("tab-composer-input");
+  const before = input.value.slice(0, input.selectionStart);
+  const m = before.match(/(?:^|\s)@([^\s@]*)$/);
+  return m && { text: m[1].toLowerCase(), start: before.length - m[1].length - 1, end: before.length };
+}
+
+function mentionOptions() {
+  const query = mentionQuery();
+  if (!query) return [];
+  const mine = getChatAgent(state.tabs.get(state.activeView));
+  return onlineAgents().filter((a) => a.id !== mine?.id && a.name.toLowerCase().includes(query.text));
+}
+
+function renderMentions() {
+  const options = mentionOptions();
+  mentionIndex = Math.min(mentionIndex, Math.max(options.length - 1, 0));
+  $("mention-menu").hidden = options.length === 0;
+  setHtml(
+    $("mention-menu"),
+    options
+      .map(
+        (a, i) =>
+          `<button type="button" role="option" tabindex="-1" aria-selected="${i === mentionIndex}" data-mention="${escapeHtml(a.name)}">${avatar(ownerOf(a))}<span>${escapeHtml(a.name)}</span></button>`
+      )
+      .join("")
+  );
+}
+
+function closeMentions() {
+  mentionIndex = 0;
+  $("mention-menu").hidden = true;
+}
+
+function insertMention(name) {
+  const input = $("tab-composer-input");
+  const query = mentionQuery();
+  if (!query) return;
+  input.setRangeText(`@${name} `, query.start, query.end, "end");
+  closeMentions();
+  input.focus();
+}
+
 async function newChat() {
+  const blank = myTabs().find((t) => !t.messages?.length);
+  if (blank) return setActiveView(blank.id);
   const res = await api("POST", roomPath("/tabs"), { ownerId: state.me.id });
   state.tabs.set(res.tab.id, res.tab);
   setActiveView(res.tab.id);
@@ -1012,7 +1713,7 @@ function bindEvents() {
     e.preventDefault();
     const userName = $("create-user-name").value.trim();
     const name = $("create-room-name").value.trim() || `${userName}'s project`;
-    const task = $("create-room-task").value.trim() || `Collaborate on ${name}.`;
+    const task = `Collaborate on ${name}.`;
     try {
       const created = await api("POST", "/rooms", { name, task, mode: "code", turnPolicy: "lead", maxTurns: 0 }, "");
       await enterRoom(created.room.id, created.joinToken, userName);
@@ -1031,14 +1732,14 @@ function bindEvents() {
       // The project lives on the teammate's computer, so go there.
       location.href = `${invite.origin}/r/${encodeURIComponent(invite.roomId)}#token=${encodeURIComponent(invite.token)}&name=${encodeURIComponent(name)}`;
     } else {
-      await enterRoom(invite.roomId, invite.token, name);
+      await openLink(invite.roomId, invite.token, name);
     }
   });
 
   on("recent-rooms-list", "click", (e) => {
     const id = e.target.closest("[data-room-id]")?.dataset.roomId;
     const room = load(STORAGE_RECENT, []).find((r) => r.roomId === id);
-    if (room) void enterRoom(room.roomId, room.token, state.userName);
+    if (room) void openLink(room.roomId, room.token, state.userName);
   });
 
   // Panels
@@ -1048,8 +1749,6 @@ function bindEvents() {
   click("btn-toggle-right", () => setLayout({ right: !state.layout.right }));
   click("btn-right-artifact", () => setLayout({ panel: "artifact" }));
   click("btn-right-team", () => setLayout({ panel: "team" }));
-  click("btn-toggle-bottom", () => setLayout({ bottom: !state.layout.bottom }));
-  click("btn-close-bottom", () => setLayout({ bottom: false }));
   click("scrim", () => setLayout(phone.matches ? { left: false, right: false } : { right: false }));
   phone.addEventListener("change", applyLayout);
 
@@ -1058,7 +1757,21 @@ function bindEvents() {
       e.preventDefault();
       setLayout({ left: !state.layout.left });
     }
+    if (e.key === "Escape" && state.focus && !document.querySelector("dialog[open]")) {
+      state.focus = null;
+      render(true);
+    }
   });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.room && state.unread.delete(state.activeView)) render();
+  });
+  setInterval(() => {
+    if (state.room && !document.hidden) tick();
+  }, 1000);
+  // Some hints depend on time passing rather than on an event.
+  setInterval(() => {
+    if (state.room && !document.hidden) render();
+  }, 5000);
 
   // Sidebar
   click("nav-ai-activity", () => setActiveView("activity"));
@@ -1081,7 +1794,18 @@ function bindEvents() {
       if (id) setActiveView(id);
     }
   });
+  click("btn-stop-waiting", () => {
+    clearTimeout(waitTimer);
+    forgetRoom(decodeURIComponent(location.pathname.split("/")[2] || ""));
+    showWaiting(null);
+    leaveToLobby();
+    showLobbyTab("join");
+  });
   document.addEventListener("click", (e) => {
+    if (state.confirmRemove && !e.target.closest("[data-remove]")) {
+      state.confirmRemove = null;
+      if (state.room) renderTeam();
+    }
     if (state.confirmDelete && !e.target.closest("[data-delete-tab]")) {
       state.confirmDelete = null;
       if (state.room) renderLeftNav();
@@ -1091,18 +1815,57 @@ function bindEvents() {
   // Dialogs and buttons that can appear anywhere
   document.addEventListener("click", (e) => {
     const target = e.target.closest(
-      "[data-open-settings], [data-open-invite], [data-close-dialog], [data-copy-code], [data-suggest], [data-open-chat], [data-jump]"
+      "[data-open-settings], [data-open-invite], [data-close-dialog], [data-copy-code], [data-suggest], [data-jump], [data-copy-oneliner], [data-copy-message], [data-edit-project], [data-expand], [data-focus], [data-retry-agent], [data-ask-again], [data-ask-lead], [data-approve], [data-open-chat], [data-changes], [data-answer], [data-copy-invite]"
     );
     if (!target) return;
     const data = target.dataset;
     if ("openSettings" in data) openSettings();
-    else if ("openInvite" in data) openInvite();
+    else if ("openChat" in data) attempt(async () => (myTabs()[0] ? setActiveView(myTabs()[0].id) : newChat()));
+    else if ("changes" in data) attempt(() => openChanges(data.changes));
+    else if ("openInvite" in data) attempt(openInvite);
+    else if ("copyInvite" in data) void copyText(buildInvite(), "Command copied. Send it to your teammate.");
+    else if ("answer" in data) {
+      const allow = data.answer === "allow";
+      attempt(async () => {
+        const { member } = await api("POST", roomPath(`/access/${encodeURIComponent(data.request)}`), { allow });
+        if (member) showToast(`${member.name} is in`);
+      });
+    }
     else if ("closeDialog" in data) target.closest("dialog").close();
     else if ("copyCode" in data) void copyText(target.parentElement.querySelector("code").textContent, "Copied");
     else if ("suggest" in data) attempt(() => sendMessage(data.suggest));
-    else if ("openChat" in data) {
-      const mine = [...state.tabs.values()].filter((t) => t.ownerId === state.me.id);
-      attempt(async () => (mine.length ? setActiveView(mine[mine.length - 1].id) : newChat()));
+    else if ("copyOneliner" in data) void copyText(buildOneLiner(), "Command copied. Paste it into a terminal in your project folder.");
+    else if ("copyMessage" in data) {
+      const m = state.tabs.get(state.activeView)?.messages.find((x) => x.id === data.copyMessage);
+      if (m) void copyText(m.text, "Reply copied");
+    } else if ("editProject" in data) openProjectDialog();
+    else if ("expand" in data) {
+      state.expanded.add(data.expand);
+      render();
+    } else if ("focus" in data) {
+      state.focus = state.focus === data.focus ? null : data.focus;
+      render(true);
+    } else if ("retryAgent" in data) {
+      attempt(() => trigger({ participantId: data.retryAgent, resume: true, reason: `${state.me.name} asked you to try again` }));
+    } else if ("askAgain" in data) attempt(askAgain);
+    else if ("askLead" in data) {
+      const name = state.participants.get(data.askLead)?.name;
+      attempt(async () => {
+        await trigger({
+          participantId: getLead()?.id,
+          resume: true,
+          reason: `${name} has nothing to do. Give it a useful task with \`[ASSIGN: @${name} | task]\``
+        });
+        showToast(`Asked the lead to find work for ${name}`);
+      });
+    } else if ("approve" in data) {
+      const tasks = tasksToApprove().map((t) => t.id);
+      if (data.approve === "start") attempt(() => startTasks(getMyAgent().id, tasks));
+      else {
+        tasks.forEach((id) => state.dismissed.add(id));
+        save(`multiplayer_dismissed_${state.roomId}`, [...state.dismissed]);
+        render();
+      }
     } else if ("jump" in data) {
       const feed = $(data.jump);
       feed.scrollTo({ top: feed.scrollHeight, behavior: "smooth" });
@@ -1141,20 +1904,61 @@ function bindEvents() {
   theme.onChange(renderSettings);
 
   // Copying
-  click("btn-copy-oneliner", () => copyText(buildOneLiner(), "Command copied"));
   click("btn-copy-chat-link", () =>
-    copyText(`${location.origin}/r/${encodeURIComponent(state.roomId)}#token=${encodeURIComponent(state.token)}`, "Link copied")
+    copyText(`${shareOrigin()}/r/${encodeURIComponent(state.roomId)}#token=${encodeURIComponent(state.access.watchToken)}`, "Link copied")
   );
+  click("btn-reset-links", async () => {
+    state.access = await api("DELETE", roomPath("/access/links"));
+    renderInvite();
+    showToast("Old links stopped working. Your team stays in.");
+  });
   click("btn-copy-artifact", () => copyText(artifactToMarkdown(), "Copied as Markdown"));
 
   // Work
   on("artifact-entries", "click", (e) => {
-    const btn = e.target.closest("[data-task-id]");
-    if (!btn) return;
-    const next = { todo: "in_progress", in_progress: "done", done: "todo" }[btn.dataset.status];
-    attempt(() => api("PATCH", roomPath(`/tasks/${encodeURIComponent(btn.dataset.taskId)}`), { status: next }));
+    const data = e.target.closest("[data-task-toggle], [data-task-edit], [data-task-start]")?.dataset;
+    if (!data) return;
+    const task = state.tasks.get(data.taskToggle || data.taskEdit || data.taskStart);
+    if (!task) return;
+    if (data.taskEdit) openTaskDialog(task);
+    else if (data.taskStart) attempt(() => startTasks(taskAssignee(task).id, [task.id]));
+    else {
+      const status = task.status === "done" ? "todo" : "done";
+      attempt(() => api("PATCH", roomPath(`/tasks/${encodeURIComponent(task.id)}`), { status }));
+    }
   });
+  click("btn-add-task", () => openTaskDialog(null));
+  on("task-assignee", "change", updateTaskDialog);
+  on("task-form", "submit", (e) => {
+    e.preventDefault();
+    attempt(() => submitTask(e.submitter?.value === "start"));
+  });
+  click("btn-task-delete", async () => {
+    await api("DELETE", roomPath(`/tasks/${encodeURIComponent(state.editingTask)}`));
+    $("task-dialog").close();
+    showToast("Task deleted");
+  });
+
+  // Project
+  click("top-project-name", openProjectDialog);
+  on("project-form", "submit", (e) => {
+    e.preventDefault();
+    attempt(async () => {
+      const name = $("project-name").value.trim();
+      await api("PATCH", roomPath(), { name, task: $("project-goal").value.trim() });
+      saveRecentRoom({ roomId: state.roomId, name, token: state.token });
+      $("project-dialog").close();
+    });
+  });
+  click("btn-notify", toggleNotify);
   on("team-list", "click", (e) => {
+    const member = e.target.closest("[data-remove]")?.dataset.remove;
+    if (member && state.confirmRemove !== member) {
+      state.confirmRemove = member;
+      renderTeam();
+      return document.querySelector(`[data-remove="${CSS.escape(member)}"]`)?.focus();
+    }
+    if (member) return attempt(async () => (state.access = await api("DELETE", roomPath(`/access/${encodeURIComponent(member)}`))));
     const id = e.target.closest("[data-make-lead]")?.dataset.makeLead;
     if (!id) return;
     attempt(async () => {
@@ -1162,13 +1966,18 @@ function bindEvents() {
       showToast(`${state.participants.get(id)?.name} is now the lead`);
     });
   });
-  click("btn-resume", async () => {
-    const { maxTurns, turnCount } = state.room;
-    const patch = { status: "open" };
-    // Out of turns: allow another batch, or the room would pause again right away.
-    if (maxTurns > 0 && turnCount >= maxTurns) patch.maxTurns = turnCount + 30;
-    await api("PATCH", roomPath(), patch);
-    await api("POST", roomPath("/trigger"), { reason: "resumed by a teammate" });
+  click("btn-resume", () => trigger({ resume: true }));
+  on("select-model", "change", (e) => {
+    const [provider, model] = e.target.value.split(" ");
+    if (model) attempt(() => api("PATCH", roomPath(`/tabs/${encodeURIComponent(state.activeView)}`), { model: { provider, model } }));
+  });
+  click("btn-pause", async () => {
+    if (state.room.status === "paused") {
+      await trigger({ resume: true });
+    } else {
+      await api("PATCH", roomPath(), { status: "paused" });
+      showToast("Paused. AIs finish what they're on, then wait.");
+    }
   });
   click("btn-auto-accept", async () => {
     const mine = getMyAgent();
@@ -1177,9 +1986,10 @@ function bindEvents() {
       autoAcceptLead: mine.autoAcceptLead === false
     });
   });
-  click("btn-work-assigned", () =>
-    sendMessage("Work on the tasks the Lead assigned me and report progress to the team.")
-  );
+  click("btn-work-assigned", async () => {
+    const mine = getMyAgent();
+    await startTasks(mine.id, openTasksFor(mine).map((t) => t.id));
+  });
 
   // Composer
   on("tab-composer-form", "submit", (e) => {
@@ -1188,9 +1998,31 @@ function bindEvents() {
   });
   on("tab-composer-input", "input", (e) => {
     resizeComposer();
+    mentionIndex = 0;
+    renderMentions();
     $("btn-tab-send").disabled = !getChatAgent(state.tabs.get(state.activeView)) || !e.target.value.trim();
   });
+  on("tab-composer-input", "blur", closeMentions);
+  on("mention-menu", "pointerdown", (e) => {
+    e.preventDefault(); // keep the caret in the composer
+    const name = e.target.closest("[data-mention]")?.dataset.mention;
+    if (name) insertMention(name);
+  });
   on("tab-composer-input", "keydown", (e) => {
+    if (!$("mention-menu").hidden && !e.isComposing) {
+      const options = mentionOptions();
+      const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+      if (step) {
+        e.preventDefault();
+        mentionIndex = (mentionIndex + step + options.length) % options.length;
+        return renderMentions();
+      }
+      if ((e.key === "Enter" || e.key === "Tab") && options[mentionIndex]) {
+        e.preventDefault();
+        return insertMention(options[mentionIndex].name);
+      }
+      if (e.key === "Escape") return closeMentions();
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       void submitComposer();
@@ -1198,36 +2030,24 @@ function bindEvents() {
   });
 }
 
-function bootFromUrl() {
+async function bootFromUrl() {
   renderRecentRooms();
   const match = location.pathname.match(/^\/r\/([^/]+)/);
+  const health = await api("GET", "/health").catch(() => ({ open: true }));
+  state.canCreate = health.open !== false;
+  if (!state.canCreate) {
+    $("lobby-tabs").hidden = true;
+    showLobbyTab("join");
+  }
   if (!match) return;
 
   const roomId = decodeURIComponent(match[1]);
   const hash = new URLSearchParams(location.hash.slice(1));
-  const query = new URLSearchParams(location.search);
-  const recent = load(STORAGE_RECENT, []).find((r) => r.roomId === roomId);
-  const token = hash.get("token") || query.get("token") || recent?.token;
-  const name = (hash.get("name") || query.get("name") || state.userName).trim();
-  if (token) state.pendingInvite = { roomId, token };
-
-  if (token && name) {
-    $("join-user-name").value = name;
-    showLobbyTab("join");
-    $("join-link-field").hidden = true;
-    void enterRoom(roomId, token, name);
-    return;
-  }
+  const token = hash.get("token") || savedToken(roomId);
+  if (token) return openLink(roomId, token, hash.get("name") || state.userName);
   showLobbyTab("join");
-  if (token) {
-    $("lobby-lead").textContent = "A teammate invited you to their project. What should they call you?";
-    $("lobby-tabs").hidden = true;
-    $("join-link-field").hidden = true;
-  } else {
-    showLobbyError("This link is missing its access token. Ask your teammate to copy the invite again.");
-  }
-  $("join-user-name").focus();
+  showLobbyError("This link is incomplete. Ask your teammate to copy it again.");
 }
 
 bindEvents();
-bootFromUrl();
+void bootFromUrl();
