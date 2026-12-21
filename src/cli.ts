@@ -15,6 +15,7 @@ import {
   TurnPolicy
 } from "./protocol.js";
 import { RoomServer } from "./server.js";
+import { detectT3Theme } from "./t3-theme.js";
 import {
   TunnelHandle,
   detectLanIp,
@@ -332,6 +333,7 @@ async function cmdHost(parsed: ParsedArgs): Promise<void> {
     existingThreadId: getFlag(parsed, "thread"),
     baseDir: getFlag(parsed, "base-dir"),
     turnTimeoutMs: getIntFlag(parsed, "timeout-sec", 300) * 1000,
+    readTheme: detectT3Theme,
     onLog: (line) => console.error(line)
   });
 
@@ -413,6 +415,7 @@ async function cmdJoinOneStep(parsed: ParsedArgs): Promise<void> {
     existingThreadId: getFlag(parsed, "thread"),
     baseDir: getFlag(parsed, "base-dir"),
     turnTimeoutMs: getIntFlag(parsed, "timeout-sec", 300) * 1000,
+    readTheme: detectT3Theme,
     onLog: (line) => console.error(line)
   });
 
@@ -531,6 +534,7 @@ async function cmdJoinAgent(parsed: ParsedArgs): Promise<void> {
     existingThreadId: getFlag(parsed, "thread"),
     baseDir: getFlag(parsed, "base-dir"),
     turnTimeoutMs: getIntFlag(parsed, "timeout-sec", 300) * 1000,
+    readTheme: detectT3Theme,
     onLog: (line) => console.error(line)
   });
 
@@ -832,7 +836,8 @@ async function cmdStart(parsed: ParsedArgs): Promise<void> {
       existingThreadId: spec.thread,
       baseDir: getFlag(parsed, "base-dir"),
       turnTimeoutMs: timeoutSec * 1000,
-      onLog: (line) => console.error(line)
+      readTheme: detectT3Theme,
+    onLog: (line) => console.error(line)
     });
     await w.start();
     workers.push(w);

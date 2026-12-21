@@ -6,6 +6,7 @@ import {
   Participant,
   PublicRoom,
   RoomEvent,
+  T3ThemeInfo,
   TabTurnAssignment,
   TaskItem,
   TurnAssignment,
@@ -21,6 +22,9 @@ export interface AgentWorkerOptions {
   role?: string;
   ownerName?: string;
   autoAcceptLead?: boolean;
+  /** Reads the T3 Code colour theme on this machine so the owner's web app can match it. */
+  readTheme?: () => T3ThemeInfo | null;
+  themePollMs?: number;
   machine?: string;
   provider?: string;
   model?: string;
@@ -54,6 +58,8 @@ export class AgentWorker {
 
   private subscription: EventSubscription | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private themeTimer: NodeJS.Timeout | null = null;
+  private lastTheme = "";
   private turnChain: Promise<void> = Promise.resolve();
   private handledTurnIds = new Set<string>();
   private stopped = false;
@@ -80,12 +86,15 @@ export class AgentWorker {
   async start(): Promise<Participant> {
     this.stopped = false;
 
+    const theme = this.opts.readTheme?.() ?? null;
+    this.lastTheme = JSON.stringify(theme);
     const joined = await this.opts.client.joinRoom(this.opts.roomId, {
       name: this.opts.name,
       kind: "agent",
       role: this.opts.role,
       ownerName: this.opts.ownerName,
       autoAcceptLead: this.opts.autoAcceptLead,
+      t3Theme: theme ?? undefined,
       machine: this.machine,
       provider: this.opts.provider,
       model: this.opts.model,
@@ -141,6 +150,11 @@ export class AgentWorker {
       this.heartbeatTimer.unref();
     }
 
+    if (this.opts.readTheme) {
+      this.themeTimer = setInterval(() => this.syncTheme(), this.opts.themePollMs ?? 5_000);
+      this.themeTimer.unref();
+    }
+
     // If reconnecting and our turn is already active, process it
     if (
       joined.snapshot.activeTurn &&
@@ -153,6 +167,21 @@ export class AgentWorker {
     return this.participant;
   }
 
+  /** Follow theme changes made in T3 Code while the room is open. */
+  private syncTheme(): void {
+    if (!this.participant || this.stopped) return;
+    const theme = this.opts.readTheme?.();
+    if (!theme) return;
+    const key = JSON.stringify(theme);
+    if (key === this.lastTheme) return;
+    this.lastTheme = key;
+    this.opts.client
+      .updateParticipant(this.opts.roomId, this.participant.id, { t3Theme: theme })
+      .catch(() => {
+        this.lastTheme = ""; // retry on the next tick
+      });
+  }
+
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
@@ -160,6 +189,11 @@ export class AgentWorker {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+
+    if (this.themeTimer) {
+      clearInterval(this.themeTimer);
+      this.themeTimer = null;
     }
 
     this.subscription?.close();

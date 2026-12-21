@@ -85,6 +85,10 @@ describe("Companion Web App static serving & security", () => {
     assert.equal(js.status, 200);
     assert.match(js.headers.get("content-type") ?? "", /javascript/);
 
+    assert.match(roomHtml, /\/ui\/theme\.js/);
+    const themeJs = await fetch(`${url}/ui/theme.js`);
+    assert.equal(themeJs.status, 200);
+
     const icon = await fetch(`${url}/ui/icon.svg`);
     assert.equal(icon.status, 200);
     assert.match(icon.headers.get("content-type") ?? "", /image\/svg\+xml/);

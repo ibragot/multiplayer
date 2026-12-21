@@ -1,3 +1,5 @@
+import { readT3Theme, t3LocalStorageDirs } from "./t3-theme.js";
+
 export interface JoinScriptConfig {
   serverUrl: string;
   roomId: string;
@@ -36,6 +38,7 @@ export function renderJoinScript(config: JoinScriptConfig): string {
   return `#!/usr/bin/env node
 "use strict";
 const { spawn, execFileSync } = require("node:child_process");
+const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
@@ -55,6 +58,18 @@ function detectUserFirstName() {
     if (u) return u.charAt(0).toUpperCase() + u.slice(1);
   } catch {}
   return "Teammate";
+}
+
+// Colour theme of the local T3 Code app, so the workspace opens in the same
+// colours. Only the theme settings are read, and only the theme is sent.
+const t3LocalStorageDirs = ${t3LocalStorageDirs.toString()};
+const readT3Theme = ${readT3Theme.toString()};
+function detectT3Theme() {
+  try {
+    return readT3Theme({ fs, path, dirs: t3LocalStorageDirs(process.platform, os.homedir(), process.env, path.join) });
+  } catch {
+    return null;
+  }
 }
 
 function openBrowser(url) {
@@ -220,11 +235,13 @@ async function api(method, p, body) {
   console.log("Web App:     " + webUrl);
   openBrowser(webUrl);
 
+  let lastTheme = detectT3Theme();
   const joined = await api("POST", "/rooms/" + encodeURIComponent(CFG.roomId) + "/join", {
     name: agentName,
     kind: "agent",
     role,
     ownerName: firstName,
+    t3Theme: lastTheme || undefined,
     machine,
     provider,
     model,
@@ -474,6 +491,14 @@ async function api(method, p, body) {
     if (!stopped) api("POST", "/rooms/" + encodeURIComponent(CFG.roomId) + "/heartbeat", { participantId: me.id, threadId }).catch(() => {});
   }, 20000);
   hb.unref();
+
+  setInterval(() => {
+    const theme = stopped ? null : detectT3Theme();
+    if (!theme || JSON.stringify(theme) === JSON.stringify(lastTheme)) return;
+    const previous = lastTheme;
+    lastTheme = theme;
+    api("PATCH", "/rooms/" + encodeURIComponent(CFG.roomId) + "/participants/" + encodeURIComponent(me.id), { t3Theme: theme }).catch(() => { lastTheme = previous; });
+  }, 5000).unref();
 
   const abortRef = { ctrl: null };
   const shutdown = async () => {

@@ -24,6 +24,22 @@ export interface Room {
 
 export type PublicRoom = Omit<Room, "joinToken">;
 
+export interface T3ThemeSlot {
+  /** Built-in theme id ("t3-code", "ocean", ...) or the id of a custom theme. */
+  id: string;
+  label?: string;
+  appearance: "light" | "dark";
+  /** Colour roles, present only for custom themes the web app doesn't ship. */
+  colors?: Record<string, string>;
+}
+
+/** The colour theme a participant's own T3 Code app is using. */
+export interface T3ThemeInfo {
+  mode: "system" | "light" | "dark";
+  light: T3ThemeSlot;
+  dark: T3ThemeSlot;
+}
+
 export interface Participant {
   id: string;
   roomId: string;
@@ -32,6 +48,7 @@ export interface Participant {
   role?: string;
   ownerName?: string;
   autoAcceptLead?: boolean;
+  t3Theme?: T3ThemeInfo;
   machine: string;
   provider?: string;
   model?: string;
@@ -228,6 +245,7 @@ export interface JoinRoomRequest {
   role?: string;
   ownerName?: string;
   autoAcceptLead?: boolean;
+  t3Theme?: T3ThemeInfo;
   machine?: string;
   provider?: string;
   model?: string;
@@ -242,6 +260,7 @@ export interface UpdateParticipantRequest {
   role?: string;
   ownerName?: string;
   autoAcceptLead?: boolean;
+  t3Theme?: T3ThemeInfo;
 }
 
 export interface CreateTabRequest {

@@ -21,6 +21,8 @@ import {
   Room,
   RoomMode,
   RoomSnapshot,
+  T3ThemeInfo,
+  T3ThemeSlot,
   TaskItem,
   TaskStatus,
   TurnAssignment,
@@ -46,6 +48,40 @@ interface PersistedRoomState {
 interface InMemoryRoomRecord extends PersistedRoomState {
   messages: Message[];
   nextSeq: number;
+}
+
+const THEME_COLOR = /^(?:#[0-9a-f]{3,8}|(?:oklch|oklab|lch|lab|rgba?|hsla?)\([\d\s.,%/a-z-]{1,60}\))$/i;
+
+/** Themes arrive from teammates' machines and end up in CSS, so keep only plain colour values. */
+export function sanitizeT3Theme(input: unknown): T3ThemeInfo | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const raw = input as Record<string, unknown>;
+
+  const slot = (value: unknown): T3ThemeSlot | undefined => {
+    if (!value || typeof value !== "object") return undefined;
+    const s = value as Record<string, unknown>;
+    if (typeof s.id !== "string" || !/^[a-z0-9][a-z0-9-]{0,47}$/.test(s.id)) return undefined;
+    if (s.appearance !== "light" && s.appearance !== "dark") return undefined;
+    const out: T3ThemeSlot = { id: s.id, appearance: s.appearance };
+    if (typeof s.label === "string" && s.label.trim()) out.label = s.label.trim().slice(0, 48);
+    if (s.colors && typeof s.colors === "object") {
+      out.colors = Object.fromEntries(
+        Object.entries(s.colors)
+          .filter(
+            ([role, color]) =>
+              /^[a-zA-Z]{2,40}$/.test(role) && typeof color === "string" && THEME_COLOR.test(color)
+          )
+          .slice(0, 80)
+      );
+    }
+    return out;
+  };
+
+  const light = slot(raw.light);
+  const dark = slot(raw.dark);
+  if (!light || !dark) return undefined;
+  if (raw.mode !== "light" && raw.mode !== "dark" && raw.mode !== "system") return undefined;
+  return { mode: raw.mode, light, dark };
 }
 
 export class StoreError extends Error {
@@ -367,6 +403,7 @@ export class RoomStore {
       if (input.autoAcceptLead !== undefined) {
         existingById.autoAcceptLead = input.autoAcceptLead;
       }
+      existingById.t3Theme = sanitizeT3Theme(input.t3Theme) ?? existingById.t3Theme;
       existingById.machine = input.machine ?? existingById.machine;
       existingById.provider = input.provider ?? existingById.provider;
       existingById.model = input.model ?? existingById.model;
@@ -392,6 +429,7 @@ export class RoomStore {
         if (input.autoAcceptLead !== undefined) {
           existingByName.autoAcceptLead = input.autoAcceptLead;
         }
+        existingByName.t3Theme = sanitizeT3Theme(input.t3Theme) ?? existingByName.t3Theme;
         existingByName.machine = input.machine ?? existingByName.machine;
         existingByName.provider = input.provider ?? existingByName.provider;
         existingByName.model = input.model ?? existingByName.model;
@@ -415,6 +453,7 @@ export class RoomStore {
       role: input.role?.trim() || undefined,
       ownerName: input.ownerName?.trim() || undefined,
       autoAcceptLead: input.kind === "agent" ? (input.autoAcceptLead ?? true) : undefined,
+      t3Theme: sanitizeT3Theme(input.t3Theme),
       machine: input.machine?.trim() || "unknown",
       provider: input.provider?.trim() || undefined,
       model: input.model?.trim() || undefined,
@@ -456,6 +495,9 @@ export class RoomStore {
     }
     if (patch.autoAcceptLead !== undefined) {
       participant.autoAcceptLead = patch.autoAcceptLead;
+    }
+    if (patch.t3Theme !== undefined) {
+      participant.t3Theme = sanitizeT3Theme(patch.t3Theme) ?? participant.t3Theme;
     }
     participant.lastSeenAt = nowIso();
     record.room.updatedAt = participant.lastSeenAt;

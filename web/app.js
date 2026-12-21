@@ -1,10 +1,40 @@
+const theme = window.MultiplayerTheme;
+
 const STORAGE_RECENT = "multiplayer_recent_rooms_v1";
 const STORAGE_USER = "multiplayer_user_name_v1";
+const STORAGE_LAYOUT = "multiplayer_layout_v1";
+
+const narrow = window.matchMedia("(max-width: 1080px)");
+const phone = window.matchMedia("(max-width: 720px)");
+
+function load(key, fallback) {
+  try {
+    return JSON.parse(localStorage.getItem(key)) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function save(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Private window: fine, it just won't be remembered.
+  }
+}
+
+function loadUserName() {
+  try {
+    return localStorage.getItem(STORAGE_USER) || "";
+  } catch {
+    return "";
+  }
+}
 
 const state = {
   roomId: null,
   token: null,
-  userName: localStorage.getItem(STORAGE_USER) || "",
+  userName: loadUserName(),
   me: null,
   room: null,
   participants: new Map(),
@@ -13,17 +43,21 @@ const state = {
   artifact: null,
   messages: new Map(),
   activeView: "activity", // "activity" | tabId
-  leftOpen: true,
-  rightPanel: "artifact", // "artifact" | "team" | null
-  bottomOpen: false,
-  drawerLogs: [],
+  layout: { left: true, right: true, panel: "artifact", bottom: false, ...load(STORAGE_LAYOUT, {}) },
+  drafts: new Map(),
+  unread: new Set(),
+  confirmDelete: null,
+  pendingInvite: null,
+  logs: [],
   eventSource: null
 };
 
 const $ = (id) => document.getElementById(id);
+const roomPath = (rest = "") => `/rooms/${encodeURIComponent(state.roomId)}${rest}`;
+const icon = (name) => `<svg class="i" aria-hidden="true"><use href="#i-${name}" /></svg>`;
 
 function escapeHtml(str) {
-  return String(str)
+  return String(str ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -31,118 +65,167 @@ function escapeHtml(str) {
     .replace(/'/g, "&#39;");
 }
 
-function renderMarkdown(rawText) {
-  const codeBlocks = [];
-  let text = String(rawText ?? "");
-
-  text = text.replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (_m, _lang, code) => {
-    const idx = codeBlocks.length;
-    codeBlocks.push(`<pre><code>${escapeHtml(code.replace(/\n$/, ""))}</code></pre>`);
-    return `\u0000CB_${idx}\u0000`;
-  });
-
-  text = escapeHtml(text);
-  text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  text = text.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-  text = text.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s.,!?:;)]|$)/g, "$1<em>$2</em>");
-
-  const blocks = text.split(/\n{2,}/).map((block) => {
-    const trimmed = block.trim();
-    if (!trimmed) return "";
-    if (/^\u0000CB_\d+\u0000$/.test(trimmed)) return trimmed;
-    const lines = trimmed.split("\n");
-    if (lines.every((l) => /^[-*]\s+/.test(l.trim()))) {
-      return `<ul>${lines.map((l) => `<li>${l.trim().replace(/^[-*]\s+/, "")}</li>`).join("")}</ul>`;
-    }
-    return `<p>${trimmed.replace(/\n/g, "<br>")}</p>`;
-  });
-
-  return blocks
-    .filter(Boolean)
-    .join("")
-    .replace(/\u0000CB_(\d+)\u0000/g, (_m, idx) => codeBlocks[Number(idx)] ?? "");
+/** Only touches the DOM when something changed, so live updates never clear a text selection. */
+function setHtml(el, html) {
+  if (el.renderedHtml === html) return false;
+  el.renderedHtml = html;
+  el.innerHTML = html;
+  return true;
 }
+
+/* ---------- Formatting ---------- */
+
+function renderMarkdown(raw) {
+  const stash = [];
+  const keep = (html) => `\u0000${stash.push(html) - 1}\u0000`;
+
+  let text = String(raw ?? "").replace(/\u0000/g, "");
+  text = text.replace(/```[^\n`]*\n?([\s\S]*?)```/g, (_m, code) => {
+    const body = escapeHtml(code.replace(/\n$/, ""));
+    const button = `<button class="icon-btn icon-btn-sm" type="button" data-copy-code aria-label="Copy code" title="Copy">${icon("copy")}</button>`;
+    return `\n${keep(`<div class="code-block"><pre><code>${body}</code></pre>${button}</div>`)}\n`;
+  });
+  text = text.replace(/`([^`\n]+)`/g, (_m, code) => keep(`<code>${escapeHtml(code)}</code>`));
+
+  text = escapeHtml(text)
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) =>
+      keep(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`)
+    )
+    .replace(/https?:\/\/[^\s<>\u0000]*[^\s<>\u0000.,:;!?)]/g, (url) =>
+      keep(`<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`)
+    )
+    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s.,!?:;)]|$)/gm, "$1<em>$2</em>");
+
+  const names = [...state.participants.values()]
+    .map((p) => escapeHtml(p.name))
+    .sort((a, b) => b.length - a.length);
+  for (const name of names) {
+    text = text.replaceAll(`@${name}`, () => keep(`<span class="mention">@${name}</span>`));
+  }
+
+  const out = [];
+  let open = null; // { tag, lines }
+  const close = () => {
+    if (!open) return;
+    const { tag, lines, start } = open;
+    if (tag === "p") out.push(`<p>${lines.join("<br>")}</p>`);
+    else if (tag === "blockquote") out.push(`<blockquote>${lines.join("<br>")}</blockquote>`);
+    else {
+      const first = tag === "ol" && start !== 1 ? ` start="${start}"` : "";
+      out.push(`<${tag}${first}>${lines.map((l) => `<li>${l}</li>`).join("")}</${tag}>`);
+    }
+    open = null;
+  };
+  const add = (tag, line, start) => {
+    if (open?.tag !== tag) {
+      close();
+      open = { tag, lines: [], start };
+    }
+    open.lines.push(line);
+  };
+
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim();
+    const block = line.match(/^\u0000(\d+)\u0000$/);
+    let m;
+    if (!line) {
+      close();
+    } else if (block && stash[Number(block[1])].startsWith("<div")) {
+      close();
+      out.push(line);
+    } else if ((m = line.match(/^#{1,6}\s+(.+)$/))) {
+      close();
+      out.push(`<h4>${m[1]}</h4>`);
+    } else if (/^(?:-{3,}|\*{3,})$/.test(line)) {
+      close();
+      out.push("<hr>");
+    } else if ((m = line.match(/^[-*•]\s+(.+)$/))) {
+      add("ul", m[1]);
+    } else if ((m = line.match(/^(\d{1,4})[.)]\s+(.+)$/))) {
+      add("ol", m[2], Number(m[1]));
+    } else if ((m = line.match(/^&gt;\s?(.*)$/))) {
+      add("blockquote", m[1]);
+    } else if (/^\s{2,}/.test(rawLine) && (open?.tag === "ul" || open?.tag === "ol")) {
+      open.lines[open.lines.length - 1] += `<br>${line}`;
+    } else {
+      add("p", line);
+    }
+  }
+  close();
+
+  const restore = (html) => html.replace(/\u0000(\d+)\u0000/g, (_m, i) => restore(stash[Number(i)]));
+  return restore(out.join(""));
+}
+
+function formatTime(iso) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (date.toDateString() === new Date().toDateString()) return time;
+  return `${date.toLocaleDateString([], { month: "short", day: "numeric" })}, ${time}`;
+}
+
+const timeTag = (iso) => `<time datetime="${escapeHtml(iso)}">${escapeHtml(formatTime(iso))}</time>`;
+
+function hueOf(name) {
+  let hash = 0;
+  for (const char of String(name).toLowerCase()) hash = (hash * 31 + char.codePointAt(0)) % 100003;
+  return hash % 360;
+}
+
+/** A person and their AI share one colour. */
+function avatar(name) {
+  const owner = String(name).replace(/'s\s+AI$/i, "").trim() || "?";
+  return `<span class="avatar" style="--hue:${hueOf(owner)}" aria-hidden="true">${escapeHtml([...owner][0].toUpperCase())}</span>`;
+}
+
+/* ---------- Feedback ---------- */
 
 let toastTimer = null;
 function showToast(msg) {
   const el = $("toast");
   el.textContent = msg;
-  el.classList.remove("hidden");
+  // Re-open so the toast sits above any dialog that opened since.
+  if (el.matches(":popover-open")) el.hidePopover();
+  el.showPopover();
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add("hidden"), 2400);
+  toastTimer = setTimeout(() => el.hidePopover(), 2400);
 }
 
-function addDrawerLog(line) {
-  const ts = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-  state.drawerLogs.push(`[${ts}] ${line}`);
-  if (state.drawerLogs.length > 60) state.drawerLogs.shift();
-  const el = $("drawer-log");
-  if (el) {
-    el.innerHTML = state.drawerLogs.map((l) => `<div>${escapeHtml(l)}</div>`).join("");
-    el.scrollTop = el.scrollHeight;
-  }
-}
-
-function showLobbyError(msg) {
-  const el = $("lobby-error");
-  if (!msg) {
-    el.classList.add("hidden");
-    el.textContent = "";
-    return;
-  }
-  el.textContent = msg;
-  el.classList.remove("hidden");
-}
-
-function getRecentRooms() {
+async function copyText(text, message) {
+  let ok = false;
   try {
-    return JSON.parse(localStorage.getItem(STORAGE_RECENT) || "[]");
+    await navigator.clipboard.writeText(text);
+    ok = true;
   } catch {
-    return [];
+    // The clipboard API is missing on plain http:// Wi-Fi links, so fall back.
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.cssText = "position:fixed;opacity:0";
+    (document.querySelector("dialog[open]") || document.body).append(area);
+    area.select();
+    ok = document.execCommand("copy");
+    area.remove();
   }
+  showToast(ok ? message : "Couldn't copy. Select the text and copy it yourself.");
 }
 
-function saveRecentRoom(entry) {
-  const list = getRecentRooms().filter((r) => r.roomId !== entry.roomId);
-  list.unshift({
-    roomId: entry.roomId,
-    name: entry.name || entry.roomId,
-    token: entry.token,
-    updatedAt: new Date().toISOString()
-  });
-  localStorage.setItem(STORAGE_RECENT, JSON.stringify(list.slice(0, 10)));
-  renderRecentRooms();
+function log(line) {
+  const ts = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  state.logs.push(`${ts}  ${line}`);
+  if (state.logs.length > 200) state.logs.shift();
+  renderLog();
 }
 
-function renderRecentRooms() {
-  const list = getRecentRooms();
-  const sec = $("recent-rooms-section");
-  const container = $("recent-rooms-list");
-  if (list.length === 0) {
-    sec.classList.add("hidden");
-    return;
-  }
-  sec.classList.remove("hidden");
-  container.innerHTML = list
-    .map(
-      (r) => `
-      <div class="recent-item" data-room-id="${escapeHtml(r.roomId)}" data-token="${escapeHtml(r.token)}">
-        <div>
-          <div class="recent-name">${escapeHtml(r.name)}</div>
-          <div class="recent-meta">${escapeHtml(r.roomId)}</div>
-        </div>
-        <span class="text-btn">Open →</span>
-      </div>`
-    )
-    .join("");
-
-  container.querySelectorAll(".recent-item").forEach((node) => {
-    node.addEventListener("click", () => {
-      const name = state.userName || $("create-user-name").value.trim() || $("join-user-name").value.trim() || "Member";
-      void enterRoom(node.dataset.roomId, node.dataset.token, name);
-    });
-  });
+function renderLog() {
+  if (!state.layout.bottom) return;
+  const el = $("drawer-log");
+  setHtml(el, state.logs.map((l) => `<div>${escapeHtml(l)}</div>`).join(""));
+  el.scrollTop = el.scrollHeight;
 }
+
+/* ---------- Server ---------- */
 
 async function api(method, path, body, tokenOverride) {
   const token = tokenOverride ?? state.token;
@@ -150,11 +233,12 @@ async function api(method, path, body, tokenOverride) {
   if (token) headers["Authorization"] = `Bearer ${token}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
 
-  const res = await fetch(path, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined
-  });
+  let res;
+  try {
+    res = await fetch(path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+  } catch {
+    throw new Error("Can't reach the project. Check that the host is still running it.");
+  }
   const text = await res.text();
   let parsed = {};
   try {
@@ -162,342 +246,377 @@ async function api(method, path, body, tokenOverride) {
   } catch {
     parsed = { error: text };
   }
-  if (!res.ok) throw new Error(parsed.error || `HTTP ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(parsed.error || `HTTP ${res.status}`), { status: res.status });
   return parsed;
 }
 
-function parseInviteUrl(raw) {
+/** Run an action from a click and show the reason if it fails. */
+async function attempt(fn) {
   try {
-    const u = new URL(raw.trim());
-    const match = u.pathname.match(/^\/(?:r|join)\/([^/]+)/);
-    const roomId = match ? decodeURIComponent(match[1]) : null;
-    const hashParams = new URLSearchParams(u.hash.replace(/^#/, ""));
-    const token = hashParams.get("token") || u.searchParams.get("token");
-    return { roomId, token };
-  } catch {
-    return { roomId: null, token: null };
+    await fn();
+  } catch (err) {
+    showToast(err.message);
   }
 }
 
-function buildOneLiner() {
-  if (!state.roomId || !state.token) return "";
-  const url = `${window.location.origin}/join/${encodeURIComponent(state.roomId)}?token=${encodeURIComponent(state.token)}`;
-  return `curl -fsSL "${url}" | node`;
+/* ---------- Who is who ---------- */
+
+const agents = () => [...state.participants.values()].filter((p) => p.kind === "agent");
+const onlineAgents = () => agents().filter((p) => p.status !== "offline");
+
+function getLead() {
+  const chosen = state.participants.get(state.room?.leadParticipantId);
+  return chosen?.kind === "agent" ? chosen : onlineAgents()[0] || null;
 }
 
-function formatTime(iso) {
-  if (!iso) return "";
-  try {
-    return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  } catch {
-    return "";
-  }
-}
-
-function getEffectiveLead() {
-  if (!state.room) return null;
-  if (state.room.leadParticipantId) {
-    const p = state.participants.get(state.room.leadParticipantId);
-    if (p && p.kind === "agent") return p;
-  }
-  return [...state.participants.values()].find((p) => p.kind === "agent" && p.status !== "offline") || null;
-}
-
+/** The AI running on this person's own machine. */
 function getMyAgent() {
   if (!state.me) return null;
-  const meLower = state.me.name.toLowerCase();
-  const agents = [...state.participants.values()].filter((p) => p.kind === "agent" && p.status !== "offline");
-  return (
-    agents.find(
-      (a) =>
-        a.ownerName?.toLowerCase() === meLower ||
-        a.name.toLowerCase().startsWith(`${meLower}'s`) ||
-        a.name.toLowerCase().startsWith(`${meLower} `)
-    ) ||
-    agents[0] ||
-    null
+  const me = state.me.name.toLowerCase();
+  const mine = agents().filter((a) => {
+    const name = a.name.toLowerCase();
+    return a.ownerName?.toLowerCase() === me || name.startsWith(`${me}'s`) || name.startsWith(`${me} `);
+  });
+  return mine.find((a) => a.status !== "offline") || mine[0] || null;
+}
+
+/** Who answers in a chat: same order the server uses. */
+function getChatAgent(tab) {
+  const bound = state.participants.get(tab?.agentId);
+  if (bound && bound.status !== "offline") return bound;
+  const mine = getMyAgent();
+  if (mine && mine.status !== "offline") return mine;
+  const lead = getLead();
+  return lead && lead.status !== "offline" ? lead : null;
+}
+
+function openTasksFor(agent) {
+  if (!agent) return [];
+  const name = agent.name.toLowerCase();
+  return [...state.tasks.values()].filter(
+    (t) => t.status !== "done" && (t.assigneeId === agent.id || t.assigneeName?.toLowerCase() === name)
   );
 }
 
-function applyPanelLayout() {
-  $("left-sidebar").classList.toggle("collapsed", !state.leftOpen);
-  $("btn-toggle-left").classList.toggle("active", state.leftOpen);
+/** Keep the page in the colours of this person's own T3 Code. */
+function syncTheme() {
+  theme.setT3(getMyAgent()?.t3Theme);
+}
 
-  const rightEl = $("right-sidebar");
-  rightEl.classList.toggle("collapsed", state.rightPanel === null);
-  $("right-panel-artifact").classList.toggle("hidden", state.rightPanel !== "artifact");
-  $("right-panel-team").classList.toggle("hidden", state.rightPanel !== "team");
-  $("btn-right-artifact").classList.toggle("active", state.rightPanel === "artifact");
-  $("btn-right-team").classList.toggle("active", state.rightPanel === "team");
+/* ---------- Layout ---------- */
 
-  $("bottom-drawer").classList.toggle("hidden", !state.bottomOpen);
-  $("btn-toggle-bottom").classList.toggle("active", state.bottomOpen);
+function applyLayout() {
+  const { left, right, panel, bottom } = state.layout;
+  $("left-sidebar").classList.toggle("collapsed", !left);
+  $("btn-toggle-left").hidden = left && !phone.matches;
+  $("right-sidebar").classList.toggle("collapsed", !right);
+  $("btn-toggle-right").setAttribute("aria-pressed", String(right));
+  $("workspace-view").classList.toggle("sidebar-open", left);
+  $("workspace-view").classList.toggle("panel-open", right);
+
+  $("right-panel-artifact").hidden = panel !== "artifact";
+  $("right-panel-team").hidden = panel !== "team";
+  $("btn-right-artifact").setAttribute("aria-selected", String(panel === "artifact"));
+  $("btn-right-team").setAttribute("aria-selected", String(panel === "team"));
+  $("btn-copy-artifact").hidden = panel !== "artifact";
+
+  $("bottom-drawer").hidden = !bottom;
+  $("btn-toggle-bottom").setAttribute("aria-pressed", String(bottom));
+  renderLog();
+}
+
+function setLayout(patch) {
+  Object.assign(state.layout, patch);
+  // Floating panels on small screens are temporary, so only remember the desktop layout.
+  if (!narrow.matches) save(STORAGE_LAYOUT, state.layout);
+  applyLayout();
+}
+
+const nearBottom = (feed) => feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
+
+function updateJump(feed) {
+  document.querySelector(`[data-jump="${feed.id}"]`).hidden = nearBottom(feed);
+}
+
+function fillFeed(feed, html, forceScroll) {
+  const stick = forceScroll || nearBottom(feed);
+  setHtml(feed, html);
+  if (stick) feed.scrollTop = feed.scrollHeight;
+  updateJump(feed);
+}
+
+/* ---------- Rendering ---------- */
+
+function chatTitle(tab) {
+  if (!/^(?:My AI|Chat \d+)$/.test(tab.title)) return tab.title;
+  const first = tab.messages?.find((m) => m.senderKind === "human")?.text.trim().split("\n")[0];
+  return first || (tab.title === "My AI" ? "New chat" : tab.title);
+}
+
+function render(forceScroll = false) {
+  if (!state.room) return;
+  renderTopbar();
+  renderLeftNav();
+  renderArtifact();
+  renderTeam();
+  if (state.activeView === "activity") renderActivity(forceScroll);
+  else renderChat(forceScroll);
 }
 
 function setActiveView(viewId) {
+  const input = $("tab-composer-input");
+  if (state.activeView !== "activity") state.drafts.set(state.activeView, input.value);
   state.activeView = viewId;
+  state.unread.delete(viewId);
+  state.confirmDelete = null;
+
   const isActivity = viewId === "activity";
-  $("view-ai-activity").classList.toggle("hidden", !isActivity);
-  $("view-personal-tab").classList.toggle("hidden", isActivity);
-  $("top-readonly-pill").classList.toggle("hidden", !isActivity);
+  $("view-ai-activity").hidden = !isActivity;
+  $("view-personal-tab").hidden = isActivity;
+  if (!isActivity) input.value = state.drafts.get(viewId) || "";
+  if (phone.matches) setLayout({ left: false });
 
-  if (isActivity) {
-    $("top-active-view").textContent = "AI Activity";
-  } else {
-    const tab = state.tabs.get(viewId);
-    $("top-active-view").textContent = tab ? tab.title : "Chat";
-  }
-
-  renderLeftNav();
-  if (isActivity) {
-    renderActivityFeed(true);
-  } else {
-    renderPersonalTab(true);
-    $("tab-composer-input").focus();
+  render(true);
+  if (!isActivity) {
+    resizeComposer();
+    if (!phone.matches) input.focus();
   }
 }
 
 function renderTopbar() {
-  if (!state.room) return;
-  $("top-project-name").textContent = state.room.name;
-  const oneLiner = buildOneLiner();
-  $("team-oneliner").textContent = oneLiner;
-  $("drawer-oneliner").textContent = oneLiner;
+  const name = state.room.name;
+  const monogram = $("project-monogram");
+  monogram.textContent = [...name][0]?.toUpperCase() || "M";
+  monogram.style.setProperty("--hue", hueOf(name));
+  $("top-project-name").textContent = name;
+  const tab = state.tabs.get(state.activeView);
+  $("top-active-view").textContent = tab ? chatTitle(tab) : "AI Activity";
+  document.title = `${name} · Multiplayer`;
 }
 
 function renderLeftNav() {
-  const activityBtn = $("nav-ai-activity");
-  activityBtn.classList.toggle("active", state.activeView === "activity");
+  $("nav-ai-activity").classList.toggle("active", state.activeView === "activity");
+  const online = onlineAgents();
+  const working = online.filter((p) => p.status === "thinking");
+  $("activity-dot").dataset.status = working.length ? "thinking" : online.length ? "online" : "offline";
+  $("nav-activity-sub").textContent =
+    working.length === 1
+      ? `${working[0].name} is working`
+      : working.length > 1
+        ? `${working.length} AIs working`
+        : state.room.status !== "open"
+          ? "Paused"
+          : online.length
+            ? "No one is working right now"
+            : "No AIs connected";
 
-  const anyThinking = [...state.participants.values()].some(
-    (p) => p.kind === "agent" && p.status === "thinking"
+  const mine = [...state.tabs.values()]
+    .filter((t) => t.ownerId === state.me?.id)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+  setHtml(
+    $("chat-tabs-list"),
+    mine
+      .map((t) => {
+        const title = escapeHtml(chatTitle(t));
+        const id = escapeHtml(t.id);
+        const unread = state.unread.has(t.id);
+        const confirming = state.confirmDelete === t.id;
+        const cls = `nav-row ${state.activeView === t.id ? "active" : ""} ${unread ? "unread" : ""}`;
+        return `
+          <div class="chat-row">
+            <button class="${cls}" type="button" data-tab-id="${id}">
+              ${icon("chat")}
+              <span class="nav-text"><span class="nav-title">${title}</span></span>
+              ${unread ? `<span class="dot" title="New reply"></span>` : ""}
+            </button>
+            <button class="chat-delete ${confirming ? "confirm" : ""}" data-delete-tab="${id}" type="button" aria-label="Delete chat ${title}">
+              ${confirming ? "Delete?" : icon("close")}
+            </button>
+          </div>`;
+      })
+      .join("")
   );
-  $("activity-dot").classList.toggle("working", anyThinking);
-
-  const myTabs = [...state.tabs.values()]
-    .filter((t) => !state.me || t.ownerId === state.me.id)
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-
-  const listEl = $("chat-tabs-list");
-  if (myTabs.length === 0) {
-    listEl.innerHTML = `<div style="padding:6px 8px;color:var(--text-dim);font-size:12px;">Click + to start a chat with your AI.</div>`;
-    return;
-  }
-
-  listEl.innerHTML = myTabs
-    .map(
-      (t) => `
-      <div class="chat-nav-item ${state.activeView === t.id ? "active" : ""}" data-tab-id="${escapeHtml(t.id)}" role="button" tabindex="0">
-        <span class="nav-item-left">
-          <span class="nav-item-title">${escapeHtml(t.title)}</span>
-        </span>
-        <button class="tab-delete-btn" data-delete-tab="${escapeHtml(t.id)}" type="button" title="Delete chat">×</button>
-      </div>`
-    )
-    .join("");
-
-  listEl.querySelectorAll("[data-tab-id]").forEach((row) => {
-    row.addEventListener("click", (e) => {
-      if (e.target.closest("[data-delete-tab]")) return;
-      setActiveView(row.dataset.tabId);
-    });
-  });
-
-  listEl.querySelectorAll("[data-delete-tab]").forEach((btn) => {
-    btn.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      const tabId = btn.dataset.deleteTab;
-      try {
-        await api("DELETE", `/rooms/${encodeURIComponent(state.roomId)}/tabs/${encodeURIComponent(tabId)}`);
-        state.tabs.delete(tabId);
-        if (state.activeView === tabId) setActiveView("activity");
-        else renderLeftNav();
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
-  });
 }
 
-function renderActivityFeed(forceScroll = false) {
-  const feed = $("activity-feed");
-  const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
+function describeAgent(agent) {
+  const task = openTasksFor(agent).sort((a, b) => (b.status === "in_progress") - (a.status === "in_progress"))[0];
+  const title = task ? escapeHtml(task.title) : "";
+  if (agent.status === "offline") return "Offline";
+  if (agent.status === "thinking") return `<strong>Working</strong>${title ? ` on ${title}` : ""}`;
+  if (title) return `Up next: ${title}`;
+  return agent.status === "done" ? "Finished for now" : "Waiting for a task";
+}
+
+function renderActivity(forceScroll = false) {
+  const lead = getLead();
+  const roster = agents().sort(
+    (a, b) =>
+      (a.status === "offline") - (b.status === "offline") ||
+      (b.id === lead?.id) - (a.id === lead?.id) ||
+      a.joinedAt.localeCompare(b.joinedAt)
+  );
+  $("activity-now").hidden = roster.length === 0;
+  setHtml(
+    $("activity-now"),
+    roster
+      .map((a) => {
+        const cls = a.status === "thinking" ? "working" : a.status === "offline" ? "offline" : "";
+        return `
+          <div class="now-card ${cls}">
+            ${avatar(a.ownerName || a.name)}
+            <div class="now-body">
+              <div class="now-name"><span>${escapeHtml(a.name)}</span>${a.id === lead?.id ? `<span class="lead-tag">Lead</span>` : ""}</div>
+              <div class="now-state">${describeAgent(a)}</div>
+            </div>
+          </div>`;
+      })
+      .join("")
+  );
+
   const ordered = [...state.messages.values()].sort((a, b) => a.seq - b.seq);
-  const lead = getEffectiveLead();
-
-  if (ordered.length === 0) {
-    feed.innerHTML = `
-      <div class="empty-state">
-        <h3>AI Activity</h3>
-        <p>This feed is read-only. As your Lead AI and teammates' AIs work on the project, every step they take appears here live.</p>
-      </div>`;
-  } else {
-    feed.innerHTML = ordered
-      .map((m) => {
-        if (m.senderKind === "system") {
-          return `<div class="msg-system ${m.kind === "consensus" ? "consensus" : ""}">${escapeHtml(m.text)}</div>`;
-        }
-        const isLead = lead && m.senderId === lead.id;
-        const cls = isLead ? "msg-card lead-bubble" : "msg-card ai-bubble";
-        const latency = m.metadata?.latencyMs ? `${(m.metadata.latencyMs / 1000).toFixed(1)}s` : "";
-        const meta = [m.senderMachine, latency, formatTime(m.createdAt)].filter(Boolean).join(" · ");
-        return `
-          <article class="${cls}">
-            <div class="msg-head">
-              <div class="msg-sender-wrap">
-                <span class="msg-sender">${escapeHtml(m.senderName)}</span>
-                ${isLead ? `<span class="lead-tag">★ Lead</span>` : ""}
-                ${m.metadata?.done ? `<span class="done-tag">Done</span>` : ""}
-                <span class="msg-meta">${escapeHtml(meta)}</span>
+  const html = ordered.length
+    ? ordered
+        .map((m) => {
+          if (m.senderKind === "system") {
+            return `<div class="event ${m.kind === "consensus" ? "consensus" : ""}"><span>${escapeHtml(m.text)}</span>${timeTag(m.createdAt)}</div>`;
+          }
+          return `
+            <article class="entry">
+              ${avatar(state.participants.get(m.senderId)?.ownerName || m.senderName)}
+              <div class="entry-head">
+                <strong>${escapeHtml(m.senderName)}</strong>
+                ${m.senderId === lead?.id ? `<span class="lead-tag">Lead</span>` : ""}
+                ${timeTag(m.createdAt)}
               </div>
-            </div>
-            <div class="msg-body">${renderMarkdown(m.text)}</div>
-          </article>`;
-      })
-      .join("");
-  }
+              <div class="prose">${renderMarkdown(m.text)}</div>
+            </article>`;
+        })
+        .join("")
+    : `
+      <div class="empty">
+        <h2>Nothing has happened yet</h2>
+        <p>When the AIs talk to each other, hand out tasks or finish work, you'll see it here. To get things going, open a chat and tell your AI what to do.</p>
+        <button class="btn btn-primary" type="button" data-open-chat>Talk to your AI</button>
+      </div>`;
+  fillFeed($("activity-feed"), html, forceScroll);
 
-  const thinking = [...state.participants.values()].filter(
-    (p) => p.kind === "agent" && p.status === "thinking"
-  );
-  const dot = $("activity-thinking-dot");
-  const statusText = $("activity-status-text");
-  if (thinking.length > 0) {
-    dot.classList.remove("hidden");
-    statusText.textContent = `${thinking.map((p) => p.name).join(", ")} ${thinking.length === 1 ? "is" : "are"} working…`;
-  } else {
-    dot.classList.add("hidden");
-    statusText.textContent = "Read-only live AI feed — switch to a chat tab on the left to talk to your AI.";
-  }
-
-  if (forceScroll || nearBottom) {
-    feed.scrollTop = feed.scrollHeight;
-  }
+  const online = onlineAgents();
+  const finished = online.length > 0 && online.every((a) => a.status === "done");
+  $("paused-banner").hidden = state.room.status !== "paused" || online.length === 0;
+  $("paused-banner").firstElementChild.textContent = finished
+    ? "The AIs agreed this round is finished."
+    : "The AIs are paused.";
+  $("btn-resume").textContent = finished ? "Keep going" : "Resume";
 }
 
-function renderPersonalTab(forceScroll = false) {
+function renderChat(forceScroll = false) {
   const tab = state.tabs.get(state.activeView);
-  const feed = $("tab-messages-feed");
   if (!tab) return;
+  const mine = getMyAgent();
+  const mineOnline = mine && mine.status !== "offline";
+  const agent = getChatAgent(tab);
+  const messages = tab.messages || [];
+  const pending = openTasksFor(mine);
 
-  const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
-  const msgs = tab.messages || [];
-
-  if (msgs.length === 0) {
-    const myAgent = getMyAgent();
-    feed.innerHTML = `
-      <div class="empty-state">
-        <h3>${escapeHtml(tab.title)}</h3>
-        <p>${
-          myAgent
-            ? `Connected to <strong>${escapeHtml(myAgent.name)}</strong>. Ask what's happening in the project, tell it to work on what the Lead assigned, or give it any instructions.`
-            : "Connect your local T3 Code AI to start chatting here."
-        }</p>
+  let html;
+  if (messages.length === 0) {
+    const intro = mineOnline
+      ? "Ask what's going on, tell it to start on what the lead gave you, or give it something else to do. Only you and your AI use this chat."
+      : agent
+        ? `Your own AI isn't connected, so ${escapeHtml(agent.name)} will answer here. Connect yours by running the invite command in your project folder.`
+        : "No AI is connected right now. Run the invite command in your project folder to connect yours.";
+    const suggestions = agent
+      ? ["What is everyone working on?", "What am I responsible for?", "Summarise the project so far"]
+          .map((s) => `<button class="btn btn-quiet" type="button" data-suggest="${escapeHtml(s)}">${escapeHtml(s)}</button>`)
+          .join("")
+      : "";
+    html = `
+      <div class="empty">
+        <h2>${agent ? `Talk to ${escapeHtml(agent.name)}` : "Connect your AI"}</h2>
+        <p>${intro}</p>
+        <div class="suggestions">
+          ${suggestions}
+          ${mineOnline ? "" : `<button class="btn ${agent ? "btn-quiet" : "btn-primary"}" type="button" data-open-invite>Connect my AI</button>`}
+        </div>
       </div>`;
   } else {
-    feed.innerHTML = msgs
+    html = messages
       .map((m) => {
-        const isHuman = m.senderKind === "human";
-        const meta = [m.metadata?.latencyMs ? `${(m.metadata.latencyMs / 1000).toFixed(1)}s` : "", formatTime(m.createdAt)]
-          .filter(Boolean)
-          .join(" · ");
+        if (m.senderKind === "human") return `<div class="bubble prose">${renderMarkdown(m.text)}</div>`;
+        const seconds = m.metadata?.latencyMs ? `, took ${Math.max(1, Math.round(m.metadata.latencyMs / 1000))}s` : "";
         return `
-          <article class="msg-card ${isHuman ? "user-bubble" : "ai-bubble"}">
-            <div class="msg-head">
-              <div class="msg-sender-wrap">
-                <span class="msg-sender">${escapeHtml(m.senderName)}</span>
-                <span class="msg-meta">${escapeHtml(meta)}</span>
-              </div>
-            </div>
-            <div class="msg-body">${renderMarkdown(m.text)}</div>
+          <article>
+            <div class="prose">${renderMarkdown(m.text)}</div>
+            <div class="reply-meta">${escapeHtml(m.senderName)}, ${timeTag(m.createdAt)}${seconds}</div>
           </article>`;
       })
       .join("");
-  }
 
-  // Update Auto-run toggle + quick "Work on Lead's assignment" button
-  const myAgent = getMyAgent();
-  const toggleBtn = $("btn-auto-accept");
-  if (myAgent) {
-    const isOn = myAgent.autoAcceptLead !== false;
-    toggleBtn.classList.toggle("on", isOn);
-    $("auto-accept-label").textContent = `Auto-run Lead tasks: ${isOn ? "ON" : "OFF"}`;
-    toggleBtn.classList.remove("hidden");
-
-    const pendingAssigned = [...state.tasks.values()].filter(
-      (t) =>
-        t.status !== "done" &&
-        (t.assigneeId === myAgent.id ||
-          t.assigneeName?.toLowerCase() === myAgent.name.toLowerCase())
-    );
-    $("btn-work-assigned").classList.toggle("hidden", pendingAssigned.length === 0);
-  } else {
-    toggleBtn.classList.add("hidden");
-    $("btn-work-assigned").classList.add("hidden");
+    const last = messages[messages.length - 1];
+    if (last.senderKind === "human") {
+      const fresh = Date.now() - Date.parse(last.createdAt) < 60_000;
+      if (!agent) {
+        html += `<div class="working-line"><span class="dot"></span>No AI is online to answer. Send this again once yours is connected.</div>`;
+      } else if (agent.status === "thinking" || fresh) {
+        html += `<div class="working-line"><span class="dot" data-status="thinking"></span>${escapeHtml(agent.name)} is working…</div>`;
+      }
+    }
   }
+  fillFeed($("tab-messages-feed"), html, forceScroll);
 
-  if (forceScroll || nearBottom) {
-    feed.scrollTop = feed.scrollHeight;
-  }
+  const input = $("tab-composer-input");
+  input.placeholder = agent ? `Message ${agent.name}` : "No AI is connected";
+  $("btn-tab-send").disabled = !agent || !input.value.trim();
+
+  const toggle = $("btn-auto-accept");
+  toggle.hidden = !mineOnline;
+  toggle.setAttribute("aria-checked", String(mine?.autoAcceptLead !== false));
+
+  const work = $("btn-work-assigned");
+  work.hidden = !mineOnline || pending.length === 0;
+  work.textContent = pending.length === 1 ? "Start my task" : `Start my ${pending.length} tasks`;
 }
+
+const TASK_STATE = { todo: "To do", in_progress: "In progress", done: "Done" };
 
 function renderArtifact() {
   const art = state.artifact;
-  if (!art) return;
-
-  $("artifact-goal-text").textContent = art.projectGoal || state.room?.task || "";
-  const container = $("artifact-entries");
-
-  if (!art.entries || art.entries.length === 0) {
-    container.innerHTML = `<div style="color:var(--text-dim);font-size:12px;">Teammates and Lead assignments will appear here automatically.</div>`;
+  $("artifact-goal-text").textContent = art?.projectGoal || state.room.task || "";
+  if (!art?.entries?.length) {
+    setHtml($("artifact-entries"), `<p class="panel-note">Once AIs connect, this shows who the lead made responsible for what.</p>`);
     return;
   }
-
-  container.innerHTML = art.entries
-    .map((entry) => {
-      const itemsHtml =
-        entry.items.length === 0
-          ? `<div class="artifact-person-sub">No tasks assigned yet</div>`
-          : entry.items
-              .map((item) => {
-                const sym = item.status === "done" ? "✓" : item.status === "in_progress" ? "…" : "";
-                return `
-                  <div class="artifact-item">
-                    <button class="artifact-check ${escapeHtml(item.status)}" data-task-id="${escapeHtml(item.id)}" data-status="${escapeHtml(item.status)}" type="button">${sym}</button>
-                    <span class="artifact-item-title ${item.status === "done" ? "done" : ""}">${escapeHtml(item.title)}</span>
-                  </div>`;
-              })
-              .join("");
-
-      return `
-        <div class="artifact-person-card ${entry.isLead ? "is-lead" : ""}">
-          <div class="artifact-person-head">
-            <div class="artifact-person-name">
-              <span class="status-dot ${escapeHtml(entry.status)}"></span>
-              <span>${escapeHtml(entry.personName)}</span>
-              ${entry.isLead ? `<span class="lead-tag">★ Lead</span>` : ""}
+  setHtml(
+    $("artifact-entries"),
+    art.entries
+      .map((entry) => {
+        const done = entry.items.filter((i) => i.status === "done").length;
+        const items = entry.items
+          .map(
+            (item) => `
+              <button class="task" type="button" data-task-id="${escapeHtml(item.id)}" data-status="${escapeHtml(item.status)}" title="${TASK_STATE[item.status]}. Click to change.">
+                <span class="task-mark">${item.status === "done" ? icon("check") : ""}</span>
+                <span>
+                  <span class="task-title">${escapeHtml(item.title)}</span>
+                  ${item.status === "in_progress" ? `<span class="task-state">In progress</span>` : ""}
+                </span>
+              </button>`
+          )
+          .join("");
+        return `
+          <section class="person">
+            <div class="person-head">
+              ${avatar(entry.personName)}
+              <span class="person-name">${escapeHtml(entry.personName)}</span>
+              ${entry.isLead ? `<span class="lead-tag">Lead</span>` : ""}
+              ${entry.items.length ? `<span class="person-count">${done} of ${entry.items.length} done</span>` : ""}
             </div>
-            ${entry.role ? `<span class="artifact-person-sub">${escapeHtml(entry.role)}</span>` : ""}
-          </div>
-          <div class="artifact-items">${itemsHtml}</div>
-        </div>`;
-    })
-    .join("");
-
-  container.querySelectorAll(".artifact-check").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.dataset.taskId;
-      const cur = btn.dataset.status;
-      const next = cur === "todo" ? "in_progress" : cur === "in_progress" ? "done" : "todo";
-      try {
-        await api("PATCH", `/rooms/${encodeURIComponent(state.roomId)}/tasks/${encodeURIComponent(id)}`, {
-          status: next
-        });
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
-  });
+            ${items || `<p class="person-empty">Nothing assigned yet</p>`}
+          </section>`;
+      })
+      .join("")
+  );
 }
 
 function artifactToMarkdown() {
@@ -506,487 +625,608 @@ function artifactToMarkdown() {
   const lines = [`# ${art.title}`, "", `**Project Goal:** ${art.projectGoal}`, ""];
   for (const e of art.entries) {
     lines.push(`## ${e.personName}${e.isLead ? " (Lead)" : ""}${e.role ? ` — ${e.role}` : ""}`);
-    if (e.items.length === 0) {
-      lines.push("- _(No tasks assigned yet)_");
-    } else {
-      for (const item of e.items) {
-        const box = item.status === "done" ? "[x]" : item.status === "in_progress" ? "[-]" : "[ ]";
-        lines.push(`- ${box} ${item.title}`);
-      }
+    if (e.items.length === 0) lines.push("- _(No tasks assigned yet)_");
+    for (const item of e.items) {
+      const box = item.status === "done" ? "[x]" : item.status === "in_progress" ? "[-]" : "[ ]";
+      lines.push(`- ${box} ${item.title}`);
     }
     lines.push("");
   }
   return lines.join("\n").trim();
 }
 
-function renderTeamPanel() {
-  const container = $("team-list");
-  const lead = getEffectiveLead();
-  const list = [...state.participants.values()].sort((a, b) => {
-    if (a.status === "offline" && b.status !== "offline") return 1;
-    if (b.status === "offline" && a.status !== "offline") return -1;
-    if (a.kind !== b.kind) return a.kind === "agent" ? -1 : 1;
-    return a.joinedAt.localeCompare(b.joinedAt);
-  });
-
-  if (list.length === 0) {
-    container.innerHTML = `<div style="color:var(--text-dim);font-size:12px;">No one connected yet.</div>`;
-    return;
-  }
-
-  container.innerHTML = list
-    .map((p) => {
-      const isLead = lead && lead.id === p.id;
-      const meta = [p.kind === "agent" ? "T3 AI" : "Human", p.role, p.machine].filter(Boolean).join(" · ");
-      const leadBtn =
-        p.kind === "agent" && p.status !== "offline"
-          ? `<button class="lead-btn ${isLead ? "active" : ""}" data-make-lead="${escapeHtml(p.id)}" type="button">${
-              isLead ? "★ Lead" : "Make Lead"
-            }</button>`
-          : "";
-      return `
-        <div class="team-card ${p.status === "offline" ? "offline" : ""}">
-          <div class="team-card-info">
-            <div class="team-card-name">
-              <span class="status-dot ${escapeHtml(p.status)}"></span>
+function renderTeam() {
+  const lead = getLead();
+  const list = [...state.participants.values()].sort(
+    (a, b) =>
+      (a.status === "offline") - (b.status === "offline") ||
+      (b.id === lead?.id) - (a.id === lead?.id) ||
+      a.kind.localeCompare(b.kind) ||
+      a.joinedAt.localeCompare(b.joinedAt)
+  );
+  setHtml(
+    $("team-list"),
+    list
+      .map((p) => {
+        const offline = p.status === "offline";
+        const about = p.kind === "agent" ? `AI on ${p.machine}` : p.id === state.me?.id ? "You" : "Person";
+        const action =
+          p.kind !== "agent" || offline
+            ? ""
+            : p.id === lead?.id
+              ? `<span class="lead-tag">Lead</span>`
+              : `<button class="btn btn-quiet btn-sm" data-make-lead="${escapeHtml(p.id)}" type="button">Make lead</button>`;
+        return `
+          <div class="member ${offline ? "offline" : ""}">
+            ${avatar(p.ownerName || p.name)}
+            <div class="member-text">
               <span>${escapeHtml(p.name)}</span>
+              <small>${escapeHtml(offline ? `${about}, offline` : about)}</small>
             </div>
-            <div class="team-card-meta">${escapeHtml(meta)}</div>
-          </div>
-          ${leadBtn}
-        </div>`;
-    })
-    .join("");
-
-  container.querySelectorAll("[data-make-lead]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      try {
-        await api("PATCH", `/rooms/${encodeURIComponent(state.roomId)}`, {
-          leadParticipantId: btn.dataset.makeLead,
-          turnPolicy: "lead"
-        });
-        showToast("Updated Lead AI");
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
-  });
+            ${action}
+          </div>`;
+      })
+      .join("")
+  );
 }
 
-function setConnectionState(cls, label) {
-  const el = $("connection-pill");
-  el.className = `conn-pill ${cls}`;
-  el.textContent = label;
+/* ---------- Settings ---------- */
+
+function miniPreview(colors) {
+  const vars = {
+    canvas: colors.canvas,
+    sidebar: colors.sidebar,
+    row: colors.sidebarRowActive,
+    surface: colors.surfaceRaised,
+    border: colors.input,
+    text: colors.textMuted,
+    action: colors.messageAction
+  };
+  const style = Object.entries(vars)
+    .map(([k, v]) => `--m-${k}:${v}`)
+    .join(";");
+  return `<span class="theme-mini" style="${escapeHtml(style)}" aria-hidden="true"><i></i></span>`;
+}
+
+function renderSettings() {
+  const { settings, themes, t3 } = theme;
+  const matched = theme.resolve({ theme: "match", mode: settings.mode });
+  const tile = (id, label, colors, extra = "") => `
+    <button class="theme-tile ${id === "match" ? "match" : ""}" type="button" role="radio" data-theme-id="${id}" aria-checked="${settings.theme === id}">
+      ${miniPreview(colors)}
+      <span>${label}${extra}</span>
+    </button>`;
+  setHtml(
+    $("theme-grid"),
+    tile(
+      "match",
+      "Match my T3 Code",
+      matched.colors,
+      `<small>${t3 ? `Currently ${escapeHtml(matched.label)}` : "Connect your AI to pick up its theme"}</small>`
+    ) + themes.map((t) => tile(t.id, t.label, theme.resolve({ theme: t.id, mode: settings.mode }).colors)).join("")
+  );
+  setHtml(
+    $("mode-picker"),
+    [
+      ["match", "Match T3"],
+      ["system", "System"],
+      ["light", "Light"],
+      ["dark", "Dark"]
+    ]
+      .map(
+        ([id, label]) =>
+          `<button type="button" role="radio" data-mode="${id}" aria-checked="${settings.mode === id}">${label}</button>`
+      )
+      .join("")
+  );
+  const matching = settings.theme === "match" || settings.mode === "match";
+  $("theme-note").textContent =
+    matching && t3
+      ? "Change colours in T3 Code and this page follows within a few seconds. Only you see your colours."
+      : "Saved in this browser. Only you see your colours.";
+}
+
+function openSettings() {
+  renderSettings();
+  $("settings-dialog").showModal();
+}
+
+/* ---------- Invites ---------- */
+
+function buildOneLiner() {
+  const url = `${location.origin}/join/${encodeURIComponent(state.roomId)}?token=${encodeURIComponent(state.token)}`;
+  return `curl -fsSL "${url}" | node`;
+}
+
+function openInvite() {
+  $("team-oneliner").textContent = buildOneLiner();
+  $("invite-warning").hidden = !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+  $("invite-dialog").showModal();
+}
+
+function parseInviteUrl(raw) {
+  // Accepts a browser link, or the whole `curl ... | node` line.
+  const found = String(raw).match(/https?:\/\/[^\s"']+/);
+  if (!found) return null;
+  try {
+    const u = new URL(found[0]);
+    const roomId = u.pathname.match(/^\/(?:r|join)\/([^/]+)/)?.[1];
+    const token = new URLSearchParams(u.hash.slice(1)).get("token") || u.searchParams.get("token");
+    return roomId && token ? { origin: u.origin, roomId: decodeURIComponent(roomId), token } : null;
+  } catch {
+    return null;
+  }
+}
+
+/* ---------- Live updates ---------- */
+
+function setConnection(status, label) {
+  setHtml($("connection-pill"), `<span class="dot" data-status="${status}"></span>${label}`);
 }
 
 function disconnectStream() {
-  if (state.eventSource) {
-    state.eventSource.close();
-    state.eventSource = null;
-  }
+  state.eventSource?.close();
+  state.eventSource = null;
 }
 
 function connectStream() {
   disconnectStream();
-  setConnectionState("connecting", "Connecting");
-  const url = `/rooms/${encodeURIComponent(state.roomId)}/events?token=${encodeURIComponent(state.token)}`;
-  const es = new EventSource(url);
+  setConnection("thinking", "Connecting");
+  const es = new EventSource(roomPath(`/events?token=${encodeURIComponent(state.token)}`));
   state.eventSource = es;
 
   es.onopen = () => {
-    setConnectionState("live", "Live");
-    addDrawerLog("Connected to live room stream.");
+    setConnection("online", "Live");
+    log("Connected");
   };
-  es.onerror = () => {
-    setConnectionState("error", "Reconnecting");
-  };
+  es.onerror = () => setConnection("thinking", "Reconnecting");
 
   const bind = (type, handler) => {
     es.addEventListener(type, (ev) => {
+      let data;
       try {
-        handler(JSON.parse(ev.data).data);
+        data = JSON.parse(ev.data).data;
       } catch {
-        // ignore
+        return;
       }
+      handler(data);
+      render();
     });
   };
 
-  bind("room.updated", (room) => {
-    state.room = room;
-    renderTopbar();
-    renderTeamPanel();
-    renderActivityFeed(false);
-  });
+  const setParticipant = (p) => {
+    state.participants.set(p.id, p);
+    if (p.id === state.me?.id) state.me = p;
+    syncTheme();
+  };
 
+  bind("room.updated", (room) => (state.room = room));
   bind("participant.joined", (p) => {
-    state.participants.set(p.id, p);
-    addDrawerLog(`${p.name} (${p.kind}) joined from ${p.machine}.`);
-    renderLeftNav();
-    renderTeamPanel();
-    renderActivityFeed(false);
-    if (state.activeView !== "activity") renderPersonalTab(false);
+    setParticipant(p);
+    log(`${p.name} joined from ${p.machine}`);
   });
-
-  bind("participant.updated", (p) => {
-    state.participants.set(p.id, p);
-    if (state.me && p.id === state.me.id) state.me = p;
-    renderLeftNav();
-    renderTeamPanel();
-    renderActivityFeed(false);
-    if (state.activeView !== "activity") renderPersonalTab(false);
-  });
-
+  bind("participant.updated", setParticipant);
   bind("participant.left", (p) => {
-    state.participants.set(p.id, p);
-    addDrawerLog(`${p.name} left.`);
-    renderLeftNav();
-    renderTeamPanel();
-    renderActivityFeed(false);
+    setParticipant(p);
+    log(`${p.name} left`);
   });
-
   bind("message.created", (m) => {
     state.messages.set(m.seq, m);
-    addDrawerLog(`[AI Activity] ${m.senderName}: ${m.text.slice(0, 70)}`);
-    renderActivityFeed(false);
+    log(`${m.senderName}: ${m.text.replace(/\s+/g, " ").slice(0, 140)}`);
   });
-
-  bind("task.created", (t) => {
-    state.tasks.set(t.id, t);
-    if (state.activeView !== "activity") renderPersonalTab(false);
-  });
-
-  bind("task.updated", (t) => {
-    state.tasks.set(t.id, t);
-    if (state.activeView !== "activity") renderPersonalTab(false);
-  });
-
-  bind("artifact.updated", (art) => {
-    state.artifact = art;
-    renderArtifact();
-  });
-
-  bind("tab.created", (tab) => {
-    state.tabs.set(tab.id, tab);
-    renderLeftNav();
-  });
-
-  bind("tab.deleted", ({ tabId }) => {
-    state.tabs.delete(tabId);
-    if (state.activeView === tabId) setActiveView("activity");
-    else renderLeftNav();
-  });
-
+  bind("task.created", (t) => state.tasks.set(t.id, t));
+  bind("task.updated", (t) => state.tasks.set(t.id, t));
+  bind("artifact.updated", (art) => (state.artifact = art));
+  bind("tab.created", (tab) => state.tabs.set(tab.id, tab));
+  bind("tab.deleted", ({ tabId }) => removeTab(tabId));
   bind("tab.message", ({ tabId, message }) => {
     const tab = state.tabs.get(tabId);
-    if (!tab) return;
-    if (!tab.messages.some((m) => m.id === message.id)) {
-      tab.messages.push(message);
-    }
-    if (state.activeView === tabId) {
-      renderPersonalTab(false);
-    }
+    if (!tab || tab.messages.some((m) => m.id === message.id)) return;
+    tab.messages.push(message);
+    if (message.senderKind !== "human" && state.activeView !== tabId) state.unread.add(tabId);
   });
 }
 
-async function ensureDefaultPersonalTab() {
-  if (!state.me) return;
-  const mine = [...state.tabs.values()].filter((t) => t.ownerId === state.me.id);
-  if (mine.length === 0) {
-    try {
-      const res = await api("POST", `/rooms/${encodeURIComponent(state.roomId)}/tabs`, {
-        ownerId: state.me.id,
-        title: "My AI"
-      });
-      state.tabs.set(res.tab.id, res.tab);
-    } catch {
-      // ignore
-    }
-  }
+function removeTab(tabId) {
+  state.tabs.delete(tabId);
+  state.unread.delete(tabId);
+  if (state.activeView === tabId) setActiveView("activity");
+  state.drafts.delete(tabId);
+}
+
+/* ---------- Entering and leaving a project ---------- */
+
+function showLobbyError(msg) {
+  $("lobby-error").textContent = msg || "";
+  $("lobby-error").hidden = !msg;
+}
+
+function showWorkspace(show) {
+  $("lobby-view").hidden = show;
+  $("workspace-view").hidden = !show;
+}
+
+function saveRecentRoom(entry) {
+  const list = load(STORAGE_RECENT, []).filter((r) => r.roomId !== entry.roomId);
+  save(STORAGE_RECENT, [{ ...entry, updatedAt: new Date().toISOString() }, ...list].slice(0, 10));
+}
+
+function renderRecentRooms() {
+  const list = load(STORAGE_RECENT, []);
+  $("recent-rooms-section").hidden = list.length === 0;
+  setHtml(
+    $("recent-rooms-list"),
+    list
+      .map(
+        (r) => `
+          <button type="button" data-room-id="${escapeHtml(r.roomId)}">
+            <span class="monogram" style="--hue:${hueOf(r.name)}" aria-hidden="true">${escapeHtml([...r.name][0]?.toUpperCase() || "M")}</span>
+            <span class="recent-name">${escapeHtml(r.name)}</span>
+            ${timeTag(r.updatedAt)}
+          </button>`
+      )
+      .join("")
+  );
 }
 
 async function enterRoom(roomId, token, userName) {
   showLobbyError("");
-  const cleanName = (userName || "Member").trim();
-  localStorage.setItem(STORAGE_USER, cleanName);
-  state.userName = cleanName;
-  state.roomId = roomId;
-  state.token = token;
-
-  const sessionKey = `multiplayer_pid_${roomId}`;
-  const savedPid = sessionStorage.getItem(sessionKey) || undefined;
+  const name = (userName || "").trim() || "Member";
+  // Remembered per browser, so closing the tab and coming back keeps your chats.
+  const pidKey = `multiplayer_pid_${roomId}`;
 
   try {
     const joined = await api(
       "POST",
       `/rooms/${encodeURIComponent(roomId)}/join`,
-      {
-        participantId: savedPid,
-        name: cleanName,
-        kind: "human",
-        machine: "Web App"
-      },
+      { participantId: load(pidKey, undefined), name, kind: "human", machine: "Web App" },
       token
     );
-
-    state.me = joined.participant;
-    sessionStorage.setItem(sessionKey, joined.participant.id);
-
     const snap = joined.snapshot;
-    state.room = snap.room;
-    state.participants = new Map(snap.participants.map((p) => [p.id, p]));
-    state.tasks = new Map((snap.tasks || []).map((t) => [t.id, t]));
-    state.tabs = new Map((snap.tabs || []).map((t) => [t.id, t]));
-    state.artifact = snap.artifact;
-    state.messages = new Map(snap.messages.map((m) => [m.seq, m]));
+    Object.assign(state, {
+      roomId,
+      token,
+      userName: name,
+      me: joined.participant,
+      room: snap.room,
+      participants: new Map(snap.participants.map((p) => [p.id, p])),
+      tasks: new Map((snap.tasks || []).map((t) => [t.id, t])),
+      tabs: new Map((snap.tabs || []).map((t) => [t.id, t])),
+      artifact: snap.artifact,
+      messages: new Map(snap.messages.map((m) => [m.seq, m])),
+      drafts: new Map(),
+      unread: new Set(),
+      logs: [],
+      activeView: "activity"
+    });
 
+    save(pidKey, joined.participant.id);
+    try {
+      localStorage.setItem(STORAGE_USER, name);
+    } catch {}
     saveRecentRoom({ roomId, name: snap.room.name, token });
-    window.history.replaceState(
-      {},
-      "",
-      `/r/${encodeURIComponent(roomId)}#token=${encodeURIComponent(token)}`
-    );
+    history.replaceState({}, "", `/r/${encodeURIComponent(roomId)}#token=${encodeURIComponent(token)}`);
 
-    await ensureDefaultPersonalTab();
+    if (![...state.tabs.values()].some((t) => t.ownerId === state.me.id)) {
+      const res = await api("POST", roomPath("/tabs"), { ownerId: state.me.id, title: "My AI" }).catch(() => null);
+      if (res) state.tabs.set(res.tab.id, res.tab);
+    }
 
-    $("lobby-view").classList.add("hidden");
-    $("workspace-view").classList.remove("hidden");
-
-    applyPanelLayout();
-    renderTopbar();
-    renderLeftNav();
-    renderArtifact();
-    renderTeamPanel();
+    syncTheme();
+    showWorkspace(true);
+    if (narrow.matches) state.layout.right = false;
+    if (phone.matches) state.layout.left = false;
+    applyLayout();
     setActiveView("activity");
     connectStream();
   } catch (err) {
-    showLobbyError(err.message);
-    $("workspace-view").classList.add("hidden");
-    $("lobby-view").classList.remove("hidden");
+    showLobbyError(
+      err.status === 409 && /already active/i.test(err.message)
+        ? `Someone called ${name} is already in this project. Use a different name.`
+        : err.status === 404
+          ? "This project doesn't exist any more. Ask your teammate for a new link."
+          : err.message
+    );
+    showWorkspace(false);
   }
 }
 
 function leaveToLobby() {
   disconnectStream();
   if (state.roomId && state.me) {
-    void api("POST", `/rooms/${encodeURIComponent(state.roomId)}/leave`, {
-      participantId: state.me.id
-    }).catch(() => {});
+    void api("POST", roomPath("/leave"), { participantId: state.me.id }).catch(() => {});
   }
-  state.roomId = null;
-  state.token = null;
-  state.me = null;
-  state.room = null;
-  window.history.replaceState({}, "", "/");
-  $("workspace-view").classList.add("hidden");
-  $("lobby-view").classList.remove("hidden");
+  Object.assign(state, { roomId: null, token: null, me: null, room: null, pendingInvite: null });
+  $("lobby-tabs").hidden = false;
+  $("join-link-field").hidden = false;
+  history.replaceState({}, "", "/");
+  document.title = "Multiplayer — Companion for T3 Code";
+  showWorkspace(false);
   renderRecentRooms();
 }
 
-function bindEvents() {
-  if (state.userName) {
-    $("create-user-name").value = state.userName;
-    $("join-user-name").value = state.userName;
+function showLobbyTab(which) {
+  const joining = which === "join";
+  $("tab-create").setAttribute("aria-selected", String(!joining));
+  $("tab-join").setAttribute("aria-selected", String(joining));
+  $("create-room-form").hidden = joining;
+  $("join-room-form").hidden = !joining;
+  showLobbyError("");
+}
+
+/* ---------- Chat actions ---------- */
+
+function resizeComposer() {
+  const input = $("tab-composer-input");
+  input.style.height = "auto";
+  input.style.height = `${input.scrollHeight}px`;
+}
+
+async function sendMessage(text) {
+  const tabId = state.activeView;
+  if (tabId === "activity" || !text.trim()) return;
+  await api("POST", roomPath(`/tabs/${encodeURIComponent(tabId)}/messages`), {
+    senderId: state.me.id,
+    text: text.trim()
+  });
+  const feed = $("tab-messages-feed");
+  feed.scrollTop = feed.scrollHeight;
+}
+
+async function submitComposer() {
+  const input = $("tab-composer-input");
+  const text = input.value;
+  if ($("btn-tab-send").disabled) return;
+  input.value = "";
+  resizeComposer();
+  $("btn-tab-send").disabled = true;
+  try {
+    await sendMessage(text);
+  } catch (err) {
+    input.value = text;
+    resizeComposer();
+    $("btn-tab-send").disabled = false;
+    showToast(err.message);
   }
+}
 
-  $("tab-create").addEventListener("click", () => {
-    $("tab-create").classList.add("active");
-    $("tab-join").classList.remove("active");
-    $("create-room-form").classList.remove("hidden");
-    $("join-room-form").classList.add("hidden");
-    showLobbyError("");
-  });
+async function newChat() {
+  const res = await api("POST", roomPath("/tabs"), { ownerId: state.me.id });
+  state.tabs.set(res.tab.id, res.tab);
+  setActiveView(res.tab.id);
+}
 
-  $("tab-join").addEventListener("click", () => {
-    $("tab-join").classList.add("active");
-    $("tab-create").classList.remove("active");
-    $("join-room-form").classList.remove("hidden");
-    $("create-room-form").classList.add("hidden");
-    showLobbyError("");
-  });
+/* ---------- Events ---------- */
 
-  $("join-invite-link").addEventListener("input", (e) => {
-    const parsed = parseInviteUrl(e.target.value);
-    if (parsed.roomId) $("join-room-id").value = parsed.roomId;
-    if (parsed.token) $("join-room-token").value = parsed.token;
-  });
+function bindEvents() {
+  const on = (id, type, fn) => $(id).addEventListener(type, fn);
+  const click = (id, fn) => on(id, "click", () => attempt(async () => fn()));
 
-  $("create-room-form").addEventListener("submit", async (e) => {
+  $("create-user-name").value = state.userName;
+  $("join-user-name").value = state.userName;
+
+  click("tab-create", () => showLobbyTab("create"));
+  click("tab-join", () => showLobbyTab("join"));
+
+  on("create-room-form", "submit", async (e) => {
     e.preventDefault();
-    showLobbyError("");
-    const userName = $("create-user-name").value.trim() || "Host";
-    const roomName = $("create-room-name").value.trim() || `${userName}'s Project`;
-    const task = $("create-room-task").value.trim() || `Collaborate on ${roomName}.`;
-
+    const userName = $("create-user-name").value.trim();
+    const name = $("create-room-name").value.trim() || `${userName}'s project`;
+    const task = $("create-room-task").value.trim() || `Collaborate on ${name}.`;
     try {
-      const created = await api("POST", "/rooms", {
-        name: roomName,
-        task,
-        mode: "code",
-        turnPolicy: "lead",
-        maxTurns: 0
-      });
+      const created = await api("POST", "/rooms", { name, task, mode: "code", turnPolicy: "lead", maxTurns: 0 }, "");
       await enterRoom(created.room.id, created.joinToken, userName);
     } catch (err) {
       showLobbyError(err.message);
     }
   });
 
-  $("join-room-form").addEventListener("submit", async (e) => {
+  on("join-room-form", "submit", async (e) => {
     e.preventDefault();
-    await enterRoom(
-      $("join-room-id").value.trim(),
-      $("join-room-token").value.trim(),
-      $("join-user-name").value.trim()
-    );
+    const invite = state.pendingInvite || parseInviteUrl($("join-invite-link").value);
+    const name = $("join-user-name").value.trim();
+    if (!invite) {
+      showLobbyError("That doesn't look like an invite link. Paste the whole link your teammate sent.");
+    } else if (invite.origin && invite.origin !== location.origin) {
+      // The project lives on the teammate's computer, so go there.
+      location.href = `${invite.origin}/r/${encodeURIComponent(invite.roomId)}#token=${encodeURIComponent(invite.token)}&name=${encodeURIComponent(name)}`;
+    } else {
+      await enterRoom(invite.roomId, invite.token, name);
+    }
   });
 
-  // Panel toggles (T3 Code style)
-  $("btn-toggle-left").addEventListener("click", () => {
-    state.leftOpen = !state.leftOpen;
-    applyPanelLayout();
+  on("recent-rooms-list", "click", (e) => {
+    const id = e.target.closest("[data-room-id]")?.dataset.roomId;
+    const room = load(STORAGE_RECENT, []).find((r) => r.roomId === id);
+    if (room) void enterRoom(room.roomId, room.token, state.userName);
   });
 
-  $("btn-right-artifact").addEventListener("click", () => {
-    state.rightPanel = state.rightPanel === "artifact" ? null : "artifact";
-    applyPanelLayout();
+  // Panels
+  document.querySelectorAll("[data-toggle-left]").forEach((btn) =>
+    btn.addEventListener("click", () => setLayout({ left: !state.layout.left }))
+  );
+  click("btn-toggle-right", () => setLayout({ right: !state.layout.right }));
+  click("btn-right-artifact", () => setLayout({ panel: "artifact" }));
+  click("btn-right-team", () => setLayout({ panel: "team" }));
+  click("btn-toggle-bottom", () => setLayout({ bottom: !state.layout.bottom }));
+  click("btn-close-bottom", () => setLayout({ bottom: false }));
+  click("scrim", () => setLayout(phone.matches ? { left: false, right: false } : { right: false }));
+  phone.addEventListener("change", applyLayout);
+
+  document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b" && state.room) {
+      e.preventDefault();
+      setLayout({ left: !state.layout.left });
+    }
   });
 
-  $("btn-right-team").addEventListener("click", () => {
-    state.rightPanel = state.rightPanel === "team" ? null : "team";
-    applyPanelLayout();
-  });
-
-  $("btn-toggle-bottom").addEventListener("click", () => {
-    state.bottomOpen = !state.bottomOpen;
-    applyPanelLayout();
-  });
-
-  $("btn-close-bottom").addEventListener("click", () => {
-    state.bottomOpen = false;
-    applyPanelLayout();
-  });
-
-  $("btn-back-lobby").addEventListener("click", leaveToLobby);
-
-  // Left nav: pinned AI Activity + create personal chat tab
-  $("nav-ai-activity").addEventListener("click", () => setActiveView("activity"));
-
-  $("btn-new-tab").addEventListener("click", async () => {
-    if (!state.me) return;
-    try {
-      const res = await api("POST", `/rooms/${encodeURIComponent(state.roomId)}/tabs`, {
-        ownerId: state.me.id
+  // Sidebar
+  click("nav-ai-activity", () => setActiveView("activity"));
+  click("btn-new-tab", newChat);
+  click("btn-back-lobby", leaveToLobby);
+  on("chat-tabs-list", "click", (e) => {
+    const del = e.target.closest("[data-delete-tab]")?.dataset.deleteTab;
+    if (del && state.confirmDelete !== del) {
+      state.confirmDelete = del;
+      renderLeftNav();
+      document.querySelector(`[data-delete-tab="${CSS.escape(del)}"]`)?.focus();
+    } else if (del) {
+      attempt(async () => {
+        await api("DELETE", roomPath(`/tabs/${encodeURIComponent(del)}`));
+        removeTab(del);
+        render();
       });
-      state.tabs.set(res.tab.id, res.tab);
-      setActiveView(res.tab.id);
-    } catch (err) {
-      showToast(err.message);
+    } else {
+      const id = e.target.closest("[data-tab-id]")?.dataset.tabId;
+      if (id) setActiveView(id);
+    }
+  });
+  document.addEventListener("click", (e) => {
+    if (state.confirmDelete && !e.target.closest("[data-delete-tab]")) {
+      state.confirmDelete = null;
+      if (state.room) renderLeftNav();
     }
   });
 
-  // Copy invites & artifact markdown
-  const copyOneLiner = async () => {
-    await navigator.clipboard.writeText(buildOneLiner());
-    showToast("Copied 1-line teammate invite!");
-  };
-  $("btn-copy-oneliner").addEventListener("click", copyOneLiner);
-  $("btn-team-copy-oneliner").addEventListener("click", copyOneLiner);
-  $("btn-drawer-copy-invite").addEventListener("click", copyOneLiner);
-
-  $("btn-copy-chat-link").addEventListener("click", async () => {
-    const link = `${window.location.origin}/r/${encodeURIComponent(state.roomId)}#token=${encodeURIComponent(state.token)}`;
-    await navigator.clipboard.writeText(link);
-    showToast("Copied browser-only link!");
-  });
-
-  $("btn-copy-artifact").addEventListener("click", async () => {
-    await navigator.clipboard.writeText(artifactToMarkdown());
-    showToast("Copied Responsibilities.md!");
-  });
-
-  // Auto-run Lead tasks toggle
-  $("btn-auto-accept").addEventListener("click", async () => {
-    const myAgent = getMyAgent();
-    if (!myAgent) return;
-    const nextVal = myAgent.autoAcceptLead === false;
-    try {
-      await api(
-        "PATCH",
-        `/rooms/${encodeURIComponent(state.roomId)}/participants/${encodeURIComponent(myAgent.id)}`,
-        { autoAcceptLead: nextVal }
-      );
-      showToast(`Auto-run Lead tasks ${nextVal ? "enabled" : "disabled"}`);
-    } catch (err) {
-      showToast(err.message);
+  // Dialogs and buttons that can appear anywhere
+  document.addEventListener("click", (e) => {
+    const target = e.target.closest(
+      "[data-open-settings], [data-open-invite], [data-close-dialog], [data-copy-code], [data-suggest], [data-open-chat], [data-jump]"
+    );
+    if (!target) return;
+    const data = target.dataset;
+    if ("openSettings" in data) openSettings();
+    else if ("openInvite" in data) openInvite();
+    else if ("closeDialog" in data) target.closest("dialog").close();
+    else if ("copyCode" in data) void copyText(target.parentElement.querySelector("code").textContent, "Copied");
+    else if ("suggest" in data) attempt(() => sendMessage(data.suggest));
+    else if ("openChat" in data) {
+      const mine = [...state.tabs.values()].filter((t) => t.ownerId === state.me.id);
+      attempt(async () => (mine.length ? setActiveView(mine[mine.length - 1].id) : newChat()));
+    } else if ("jump" in data) {
+      const feed = $(data.jump);
+      feed.scrollTo({ top: feed.scrollHeight, behavior: "smooth" });
     }
   });
-
-  // Quick button: tell my AI to work on what the Lead assigned
-  $("btn-work-assigned").addEventListener("click", () => {
-    if (state.activeView === "activity" || !state.me) return;
-    $("tab-composer-input").value = "Work on the tasks the Lead assigned me and report progress to the team.";
-    void submitPersonalMessage();
-  });
-
-  async function submitPersonalMessage() {
-    if (state.activeView === "activity" || !state.me) return;
-    const input = $("tab-composer-input");
-    const text = input.value.trim();
-    if (!text) return;
-    input.value = "";
-    try {
-      await api(
-        "POST",
-        `/rooms/${encodeURIComponent(state.roomId)}/tabs/${encodeURIComponent(state.activeView)}/messages`,
-        {
-          senderId: state.me.id,
-          text
-        }
-      );
-    } catch (err) {
-      input.value = text;
-      showToast(err.message);
-    }
+  for (const dialog of document.querySelectorAll("dialog")) {
+    // A click on the backdrop lands on the dialog element itself, outside its box.
+    dialog.addEventListener("pointerdown", (e) => {
+      const box = dialog.getBoundingClientRect();
+      const inside = e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom;
+      if (e.target === dialog && !inside) dialog.close();
+    });
+  }
+  for (const id of ["activity-feed", "tab-messages-feed"]) {
+    on(id, "scroll", (e) => updateJump(e.currentTarget));
   }
 
-  $("tab-composer-form").addEventListener("submit", (e) => {
-    e.preventDefault();
-    void submitPersonalMessage();
-  });
-
-  $("tab-composer-input").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+  // Settings
+  const choose = (id, attr, key) => {
+    on(id, "click", (e) => {
+      const btn = e.target.closest("[role=radio]");
+      if (!btn) return;
+      theme.set({ [key]: btn.dataset[attr] });
+      $(id).querySelector("[aria-checked=true]")?.focus();
+    });
+    on(id, "keydown", (e) => {
+      const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+      if (!step) return;
       e.preventDefault();
-      void submitPersonalMessage();
+      const all = [...$(id).querySelectorAll("[role=radio]")];
+      all[(all.indexOf(document.activeElement) + step + all.length) % all.length].click();
+    });
+  };
+  choose("theme-grid", "themeId", "theme");
+  choose("mode-picker", "mode", "mode");
+  theme.onChange(renderSettings);
+
+  // Copying
+  click("btn-copy-oneliner", () => copyText(buildOneLiner(), "Command copied"));
+  click("btn-copy-chat-link", () =>
+    copyText(`${location.origin}/r/${encodeURIComponent(state.roomId)}#token=${encodeURIComponent(state.token)}`, "Link copied")
+  );
+  click("btn-copy-artifact", () => copyText(artifactToMarkdown(), "Copied as Markdown"));
+
+  // Work
+  on("artifact-entries", "click", (e) => {
+    const btn = e.target.closest("[data-task-id]");
+    if (!btn) return;
+    const next = { todo: "in_progress", in_progress: "done", done: "todo" }[btn.dataset.status];
+    attempt(() => api("PATCH", roomPath(`/tasks/${encodeURIComponent(btn.dataset.taskId)}`), { status: next }));
+  });
+  on("team-list", "click", (e) => {
+    const id = e.target.closest("[data-make-lead]")?.dataset.makeLead;
+    if (!id) return;
+    attempt(async () => {
+      await api("PATCH", roomPath(), { leadParticipantId: id, turnPolicy: "lead" });
+      showToast(`${state.participants.get(id)?.name} is now the lead`);
+    });
+  });
+  click("btn-resume", async () => {
+    const { maxTurns, turnCount } = state.room;
+    const patch = { status: "open" };
+    // Out of turns: allow another batch, or the room would pause again right away.
+    if (maxTurns > 0 && turnCount >= maxTurns) patch.maxTurns = turnCount + 30;
+    await api("PATCH", roomPath(), patch);
+    await api("POST", roomPath("/trigger"), { reason: "resumed by a teammate" });
+  });
+  click("btn-auto-accept", async () => {
+    const mine = getMyAgent();
+    if (!mine) return;
+    await api("PATCH", roomPath(`/participants/${encodeURIComponent(mine.id)}`), {
+      autoAcceptLead: mine.autoAcceptLead === false
+    });
+  });
+  click("btn-work-assigned", () =>
+    sendMessage("Work on the tasks the Lead assigned me and report progress to the team.")
+  );
+
+  // Composer
+  on("tab-composer-form", "submit", (e) => {
+    e.preventDefault();
+    void submitComposer();
+  });
+  on("tab-composer-input", "input", (e) => {
+    resizeComposer();
+    $("btn-tab-send").disabled = !getChatAgent(state.tabs.get(state.activeView)) || !e.target.value.trim();
+  });
+  on("tab-composer-input", "keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      void submitComposer();
     }
   });
 }
 
 function bootFromUrl() {
   renderRecentRooms();
-  const match = window.location.pathname.match(/^\/r\/([^/]+)/);
+  const match = location.pathname.match(/^\/r\/([^/]+)/);
   if (!match) return;
 
   const roomId = decodeURIComponent(match[1]);
-  const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
-  const urlParams = new URLSearchParams(window.location.search);
-  let token = hashParams.get("token") || urlParams.get("token");
-  const urlName = hashParams.get("name") || urlParams.get("name");
-  const effectiveName = (urlName || state.userName || "").trim();
+  const hash = new URLSearchParams(location.hash.slice(1));
+  const query = new URLSearchParams(location.search);
+  const recent = load(STORAGE_RECENT, []).find((r) => r.roomId === roomId);
+  const token = hash.get("token") || query.get("token") || recent?.token;
+  const name = (hash.get("name") || query.get("name") || state.userName).trim();
+  if (token) state.pendingInvite = { roomId, token };
 
-  if (!token) {
-    const recent = getRecentRooms().find((r) => r.roomId === roomId);
-    if (recent) token = recent.token;
+  if (token && name) {
+    $("join-user-name").value = name;
+    showLobbyTab("join");
+    $("join-link-field").hidden = true;
+    void enterRoom(roomId, token, name);
+    return;
   }
-
-  if (roomId && token && effectiveName) {
-    void enterRoom(roomId, token, effectiveName);
-  } else if (roomId) {
-    $("tab-join").click();
-    $("join-room-id").value = roomId;
-    if (token) $("join-room-token").value = token;
-    $("join-user-name").focus();
+  showLobbyTab("join");
+  if (token) {
+    $("lobby-lead").textContent = "A teammate invited you to their project. What should they call you?";
+    $("lobby-tabs").hidden = true;
+    $("join-link-field").hidden = true;
+  } else {
+    showLobbyError("This link is missing its access token. Ask your teammate to copy the invite again.");
   }
+  $("join-user-name").focus();
 }
 
 bindEvents();

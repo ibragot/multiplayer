@@ -2,300 +2,262 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#111114" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="theme-color" content="#000000" />
     <title>Multiplayer — Companion for T3 Code</title>
     <link rel="icon" type="image/svg+xml" href="/ui/icon.svg" />
     <link rel="manifest" href="/manifest.json" />
+    <script src="/ui/theme.js"></script>
     <link rel="stylesheet" href="/ui/styles.css" />
   </head>
   <body>
-    <div id="app" class="app-shell">
-      <!-- Minimal Lobby -->
-      <section id="lobby-view" class="lobby-view">
-        <div class="lobby-card">
-          <header class="lobby-header">
-            <img src="/ui/icon.svg" alt="Multiplayer" class="brand-logo" />
-            <div>
-              <h1>Multiplayer</h1>
-              <p class="subtitle">Team workspace for your local T3 Code AIs.</p>
-            </div>
-          </header>
+    <!-- Icon sprite -->
+    <svg width="0" height="0" style="position: absolute" aria-hidden="true">
+      <defs>
+        <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16" /></symbol>
+        <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M15 4v16" /></symbol>
+        <symbol id="i-drawer" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M3 15h18" /></symbol>
+        <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4" /></symbol>
+        <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5c-1.3 0-2.5-.3-3.6-.9L4 19.500l1.400-4.400A7.500 7.500 0 1 1 20 11.500Z" /></symbol>
+        <symbol id="i-new" viewBox="0 0 24 24"><path d="M12 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-6" /><path d="m18.500 3.500 2 2L13 13l-2.700.7.7-2.700Z" /></symbol>
+        <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9" /><circle cx="16" cy="7" r="2.500" /><circle cx="8" cy="17" r="2.500" /></symbol>
+        <symbol id="i-invite" viewBox="0 0 24 24"><circle cx="10" cy="8" r="3.500" /><path d="M3.500 20c.5-3.700 3-6 6.500-6 1.700 0 3.100.5 4.200 1.400M18.500 14v6M15.500 17h6" /></symbol>
+        <symbol id="i-projects" viewBox="0 0 24 24"><rect x="4" y="4" width="6.500" height="6.500" rx="1.500" /><rect x="13.500" y="4" width="6.500" height="6.500" rx="1.500" /><rect x="4" y="13.500" width="6.500" height="6.500" rx="1.500" /><rect x="13.500" y="13.500" width="6.500" height="6.500" rx="1.500" /></symbol>
+        <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15a1 1 0 0 1-1-1V6a2 2 0 0 1 2-2h8a1 1 0 0 1 1 1" /></symbol>
+        <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.500 4.500 4.500L19 7.500" /></symbol>
+        <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18" /></symbol>
+        <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6" /></symbol>
+        <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6" /></symbol>
+      </defs>
+    </svg>
 
-          <p class="disclaimer">
-            An unofficial companion for T3 Code. Not affiliated with, endorsed by, or maintained by T3 Tools, Inc.
-          </p>
-
-          <div class="tab-bar" role="tablist">
-            <button id="tab-create" class="tab-btn active" type="button" role="tab">
-              New Project
-            </button>
-            <button id="tab-join" class="tab-btn" type="button" role="tab">
-              Join Project
-            </button>
-          </div>
-
-          <form id="create-room-form" class="form-stack">
-            <label class="field">
-              <span>Your Name</span>
-              <input id="create-user-name" type="text" placeholder="Noureldin" required />
-            </label>
-
-            <label class="field">
-              <span>Project Name</span>
-              <input id="create-room-name" type="text" placeholder="Hackathon MVP" />
-            </label>
-
-            <label class="field">
-              <span>What is the team building?</span>
-              <textarea
-                id="create-room-task"
-                rows="3"
-                placeholder="Describe the project goal so the Lead AI can break it down and assign responsibilities."
-              ></textarea>
-            </label>
-
-            <button type="submit" class="btn btn-primary btn-lg">Start Project</button>
-          </form>
-
-          <form id="join-room-form" class="form-stack hidden">
-            <label class="field">
-              <span>Your Name</span>
-              <input id="join-user-name" type="text" placeholder="Alex" required />
-            </label>
-
-            <label class="field">
-              <span>Invite Link</span>
-              <input
-                id="join-invite-link"
-                type="text"
-                placeholder="Paste the link your teammate sent you"
-              />
-            </label>
-
-            <div class="field-row">
-              <label class="field">
-                <span>Project ID</span>
-                <input id="join-room-id" type="text" placeholder="rm_..." required />
-              </label>
-              <label class="field">
-                <span>Token</span>
-                <input id="join-room-token" type="password" placeholder="Secret token" required />
-              </label>
-            </div>
-
-            <button type="submit" class="btn btn-primary btn-lg">Join Project</button>
-          </form>
-
-          <div id="lobby-error" class="inline-error hidden"></div>
-
-          <div id="recent-rooms-section" class="recent-section hidden">
-            <h3>Recent Projects</h3>
-            <div id="recent-rooms-list" class="recent-list"></div>
-          </div>
-        </div>
-      </section>
-
-      <!-- T3-Style Workspace -->
-      <section id="workspace-view" class="workspace-shell hidden">
-        <!-- Top Window Bar -->
-        <header class="window-bar">
-          <div class="window-bar-left">
-            <button id="btn-toggle-left" class="icon-btn active" type="button" title="Toggle left sidebar">
-              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4">
-                <rect x="1.5" y="2.5" width="13" height="11" rx="2" />
-                <line x1="5.5" y1="2.5" x2="5.5" y2="13.5" />
-              </svg>
-            </button>
-            <img src="/ui/icon.svg" alt="" class="brand-logo-xs" />
-            <span id="top-project-name" class="top-project-name">Project</span>
-            <span class="top-sep">/</span>
-            <span id="top-active-view" class="top-active-view">AI Activity</span>
-            <span id="top-readonly-pill" class="readonly-pill">Read-only</span>
-          </div>
-
-          <div class="window-bar-right">
-            <button id="btn-copy-oneliner" class="btn btn-subtle btn-sm" type="button" title="Copy 1-line invite for a teammate (no clone or install needed)">
-              Invite Teammate
-            </button>
-
-            <div class="icon-group">
-              <button id="btn-toggle-bottom" class="icon-btn" type="button" title="Toggle bottom activity drawer">
-                <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4">
-                  <rect x="1.5" y="2.5" width="13" height="11" rx="2" />
-                  <line x1="1.5" y1="10" x2="14.5" y2="10" />
-                </svg>
-              </button>
-              <button id="btn-right-artifact" class="icon-btn active" type="button" title="Responsibilities Artifact">
-                <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4">
-                  <path d="M4 2.5h5.5L12.5 5.5v8a1 1 0 0 1-1 1h-7.5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z" />
-                  <path d="M9.5 2.5v3h3" />
-                  <line x1="5.5" y1="8.2" x2="10.5" y2="8.2" />
-                  <line x1="5.5" y1="10.8" x2="9" y2="10.8" />
-                </svg>
-              </button>
-              <button id="btn-right-team" class="icon-btn" type="button" title="Team & Lead">
-                <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4">
-                  <circle cx="6" cy="5.5" r="2.2" />
-                  <path d="M2.2 13c.4-2 2-3.2 3.8-3.2s3.4 1.2 3.8 3.2" />
-                  <circle cx="11.2" cy="6.2" r="1.7" />
-                  <path d="M10.5 9.8c1.5.2 2.7 1.2 3.1 2.9" />
-                </svg>
-              </button>
-            </div>
-          </div>
+    <!-- Lobby -->
+    <main id="lobby-view" class="lobby">
+      <div class="lobby-inner">
+        <header class="lobby-head">
+          <img src="/ui/icon.svg" alt="" width="44" height="44" />
+          <h1>Multiplayer</h1>
+          <p id="lobby-lead">One workspace for your team and everyone's T3 Code AI.</p>
         </header>
 
-        <!-- Main Body Grid -->
-        <div id="workspace-body" class="workspace-body">
-          <!-- Collapsible Left Sidebar -->
-          <aside id="left-sidebar" class="left-sidebar">
-            <div class="left-sidebar-inner">
-              <!-- Pinned Read-Only AI Activity at top -->
-              <div class="sidebar-group">
-                <button id="nav-ai-activity" class="chat-nav-item pinned active" type="button">
-                  <span class="nav-item-left">
-                    <span id="activity-dot" class="live-dot"></span>
-                    <span class="nav-item-title">AI Activity</span>
-                  </span>
-                  <span class="nav-badge" title="Read-only live AI feed">Live</span>
-                </button>
-              </div>
+        <div class="segmented" role="tablist" id="lobby-tabs">
+          <button id="tab-create" type="button" role="tab" aria-selected="true">New project</button>
+          <button id="tab-join" type="button" role="tab" aria-selected="false">Join a team</button>
+        </div>
 
-              <!-- Personal Chat Tabs below -->
-              <div class="sidebar-group flex-1">
-                <div class="sidebar-section-head">
-                  <span>Chats</span>
-                  <button id="btn-new-tab" class="icon-btn-xs" type="button" title="New chat with your AI">+</button>
-                </div>
-                <div id="chat-tabs-list" class="chat-tabs-list"></div>
-              </div>
+        <form id="create-room-form" class="form">
+          <label class="field">
+            <span>Your name</span>
+            <input id="create-user-name" type="text" autocomplete="given-name" required />
+          </label>
+          <label class="field">
+            <span>Project name</span>
+            <input id="create-room-name" type="text" placeholder="Hackathon MVP" />
+          </label>
+          <label class="field">
+            <span>What are you building?</span>
+            <textarea id="create-room-task" rows="3" placeholder="The lead's AI uses this to split up the work."></textarea>
+          </label>
+          <button type="submit" class="btn btn-primary btn-lg">Start project</button>
+        </form>
 
-              <div class="left-sidebar-footer">
-                <span id="connection-pill" class="conn-pill connecting">Connecting</span>
-                <button id="btn-back-lobby" class="text-btn" type="button">Projects</button>
-              </div>
-            </div>
-          </aside>
+        <form id="join-room-form" class="form" hidden>
+          <label class="field">
+            <span>Your name</span>
+            <input id="join-user-name" type="text" autocomplete="given-name" required />
+          </label>
+          <label class="field" id="join-link-field">
+            <span>Invite link</span>
+            <input id="join-invite-link" type="text" inputmode="url" placeholder="Paste the link your teammate sent" autocomplete="off" />
+          </label>
+          <button type="submit" class="btn btn-primary btn-lg">Join project</button>
+        </form>
 
-          <!-- Center Stage + Optional Bottom Drawer -->
-          <div class="center-column">
-            <main class="center-main">
-              <!-- Read-only AI Activity Feed -->
-              <div id="view-ai-activity" class="pane-view">
-                <div id="activity-feed" class="messages-feed" role="log" aria-live="polite"></div>
-                <div class="readonly-footer">
-                  <div class="readonly-status">
-                    <span id="activity-thinking-dot" class="pulse-dot hidden"></span>
-                    <span id="activity-status-text">Read-only live stream of all AIs working. Open a chat tab on the left to talk to your AI.</span>
-                  </div>
-                </div>
-              </div>
+        <p id="lobby-error" class="form-error" role="alert" hidden></p>
 
-              <!-- Personal Chat Tab View -->
-              <div id="view-personal-tab" class="pane-view hidden">
-                <div id="tab-messages-feed" class="messages-feed" role="log" aria-live="polite"></div>
+        <section id="recent-rooms-section" class="recent" hidden>
+          <h2>Recent projects</h2>
+          <div id="recent-rooms-list"></div>
+        </section>
 
-                <div class="composer-dock">
-                  <form id="tab-composer-form" class="composer-card">
-                    <textarea
-                      id="tab-composer-input"
-                      rows="2"
-                      placeholder="Ask your AI what's happening, tell it to work on what the Lead assigned, or give it instructions…"
-                    ></textarea>
-                    <div class="composer-toolbar">
-                      <div class="composer-toolbar-left">
-                        <button id="btn-auto-accept" class="pill-toggle" type="button" title="Let your AI automatically run tasks assigned by the Lead without asking you first">
-                          <span class="toggle-dot"></span>
-                          <span id="auto-accept-label">Auto-run Lead tasks: ON</span>
-                        </button>
-                        <button id="btn-work-assigned" class="pill-action hidden" type="button">
-                          Work on Lead's assignment
-                        </button>
-                      </div>
-                      <button id="btn-tab-send" class="send-circle-btn" type="submit" title="Send (Enter)">
-                        ↑
-                      </button>
-                    </div>
-                  </form>
-                </div>
-              </div>
-            </main>
+        <footer class="lobby-foot">
+          <button class="link-btn" type="button" data-open-settings>Change colours</button>
+          <p>An unofficial companion for T3 Code. Not affiliated with, endorsed by, or maintained by T3 Tools, Inc.</p>
+        </footer>
+      </div>
+    </main>
 
-            <!-- Collapsible Bottom Drawer (hidden by default like T3 Code) -->
-            <section id="bottom-drawer" class="bottom-drawer hidden">
-              <div class="bottom-drawer-header">
-                <span class="drawer-title">Connection &amp; Teammate Invite</span>
-                <div class="drawer-actions">
-                  <button id="btn-drawer-copy-invite" class="btn btn-subtle btn-xs" type="button">Copy 1-Line Invite</button>
-                  <button id="btn-close-bottom" class="icon-btn-xs" type="button" title="Close drawer">✕</button>
-                </div>
-              </div>
-              <div class="bottom-drawer-body">
-                <div class="drawer-cmd-row">
-                  <span class="drawer-label">Friend paste-in-terminal invite:</span>
-                  <code id="drawer-oneliner" class="drawer-code"></code>
-                </div>
-                <div id="drawer-log" class="drawer-log"></div>
-              </div>
-            </section>
+    <!-- Workspace -->
+    <div id="workspace-view" class="workspace" hidden>
+      <div id="scrim" class="scrim"></div>
+
+      <aside id="left-sidebar" class="sidebar" aria-label="Chats">
+        <div class="sidebar-inner">
+          <div class="sidebar-head">
+            <button class="icon-btn" type="button" data-toggle-left aria-label="Hide sidebar" title="Hide sidebar (⌘B)">
+              <svg class="i"><use href="#i-sidebar" /></svg>
+            </button>
+            <span class="wordmark">Multiplayer</span>
           </div>
 
-          <!-- Collapsible Right Sidebar: Responsibilities Artifact & Team -->
-          <aside id="right-sidebar" class="right-sidebar">
-            <div class="right-sidebar-inner">
-              <!-- Artifact Panel -->
-              <div id="right-panel-artifact" class="right-panel">
-                <div class="right-panel-head">
-                  <div>
-                    <div class="right-panel-title">Responsibilities</div>
-                    <div class="right-panel-sub">Live artifact updated by Lead</div>
-                  </div>
-                  <button id="btn-copy-artifact" class="btn btn-subtle btn-xs" type="button" title="Copy as Markdown">
-                    Copy .md
-                  </button>
-                </div>
+          <button id="nav-ai-activity" class="nav-row nav-activity" type="button">
+            <svg class="i"><use href="#i-activity" /></svg>
+            <span class="nav-text">
+              <span class="nav-title">AI Activity</span>
+              <span id="nav-activity-sub" class="nav-sub"></span>
+            </span>
+            <span id="activity-dot" class="dot"></span>
+          </button>
 
-                <div class="artifact-goal-box">
-                  <div class="artifact-goal-label">Project Goal</div>
-                  <div id="artifact-goal-text" class="artifact-goal-text"></div>
-                </div>
+          <div class="sidebar-label">
+            <span>Your chats</span>
+            <button id="btn-new-tab" class="icon-btn icon-btn-sm" type="button" aria-label="New chat with your AI" title="New chat with your AI">
+              <svg class="i"><use href="#i-new" /></svg>
+            </button>
+          </div>
+          <nav id="chat-tabs-list" class="chat-list"></nav>
 
-                <div id="artifact-entries" class="artifact-entries"></div>
-              </div>
-
-              <!-- Team & Lead Panel -->
-              <div id="right-panel-team" class="right-panel hidden">
-                <div class="right-panel-head">
-                  <div>
-                    <div class="right-panel-title">Team &amp; Lead</div>
-                    <div class="right-panel-sub">Choose whose AI leads &amp; assigns work</div>
-                  </div>
-                </div>
-
-                <div id="team-list" class="team-list"></div>
-
-                <div class="invite-card">
-                  <div class="invite-card-title">Add a teammate's AI (zero install)</div>
-                  <p class="invite-card-desc">
-                    Send this 1 line — they paste it in their project folder and their T3 Code AI joins automatically.
-                  </p>
-                  <div class="code-box">
-                    <pre id="team-oneliner"></pre>
-                    <button id="btn-team-copy-oneliner" class="btn btn-primary btn-xs" type="button">Copy</button>
-                  </div>
-                  <button id="btn-copy-chat-link" class="btn btn-subtle btn-xs full-width" type="button">
-                    Copy Browser-Only Link
-                  </button>
-                </div>
-              </div>
-            </div>
-          </aside>
+          <div class="sidebar-foot">
+            <button class="icon-btn" type="button" data-open-settings aria-label="Settings" title="Settings">
+              <svg class="i"><use href="#i-settings" /></svg>
+            </button>
+            <button id="btn-back-lobby" class="icon-btn" type="button" aria-label="All projects" title="All projects">
+              <svg class="i"><use href="#i-projects" /></svg>
+            </button>
+            <span id="connection-pill" class="conn" role="status"></span>
+          </div>
         </div>
-      </section>
+      </aside>
+
+      <div class="center">
+        <header class="topbar">
+          <button id="btn-toggle-left" class="icon-btn" type="button" data-toggle-left aria-label="Show sidebar" title="Show sidebar (⌘B)">
+            <svg class="i"><use href="#i-sidebar" /></svg>
+          </button>
+          <div class="crumbs">
+            <span id="project-monogram" class="monogram" aria-hidden="true"></span>
+            <span id="top-project-name" class="crumb-project"></span>
+            <span class="crumb-sep" aria-hidden="true">/</span>
+            <span id="top-active-view" class="crumb-view"></span>
+          </div>
+          <button class="btn btn-quiet" type="button" data-open-invite>
+            <svg class="i"><use href="#i-invite" /></svg>
+            <span>Invite</span>
+          </button>
+          <button id="btn-toggle-bottom" class="icon-btn" type="button" aria-label="Room log" title="Room log">
+            <svg class="i"><use href="#i-drawer" /></svg>
+          </button>
+          <button id="btn-toggle-right" class="icon-btn" type="button" aria-label="Responsibilities and team" title="Responsibilities and team">
+            <svg class="i"><use href="#i-panel" /></svg>
+          </button>
+        </header>
+
+        <!-- AI Activity: read-only -->
+        <main id="view-ai-activity" class="pane">
+          <div id="activity-now" class="now" aria-label="What each AI is doing"></div>
+          <div class="feed-wrap">
+            <div id="activity-feed" class="feed" role="log" aria-live="polite"></div>
+            <button class="jump" type="button" data-jump="activity-feed" hidden><svg class="i"><use href="#i-down" /></svg>Latest</button>
+          </div>
+          <div id="paused-banner" class="paused" hidden>
+            <span>The AIs are paused.</span>
+            <button id="btn-resume" class="btn btn-primary btn-sm" type="button">Resume</button>
+          </div>
+        </main>
+
+        <!-- Personal chat -->
+        <main id="view-personal-tab" class="pane" hidden>
+          <div class="feed-wrap">
+            <div id="tab-messages-feed" class="feed" role="log" aria-live="polite"></div>
+            <button class="jump" type="button" data-jump="tab-messages-feed" hidden><svg class="i"><use href="#i-down" /></svg>Latest</button>
+          </div>
+          <form id="tab-composer-form" class="composer">
+            <textarea id="tab-composer-input" rows="1" aria-label="Message your AI"></textarea>
+            <div class="composer-bar">
+              <button id="btn-auto-accept" class="switch" type="button" role="switch" title="When on, your AI starts tasks from the lead without asking you first">
+                <span class="switch-track" aria-hidden="true"></span>
+                <span>Auto-run lead's tasks</span>
+              </button>
+              <button id="btn-work-assigned" class="btn btn-quiet btn-sm" type="button" hidden></button>
+              <button id="btn-tab-send" class="send" type="submit" aria-label="Send" title="Send (Enter)">
+                <svg class="i"><use href="#i-up" /></svg>
+              </button>
+            </div>
+          </form>
+        </main>
+
+        <section id="bottom-drawer" class="drawer" aria-label="Room log" hidden>
+          <header>
+            <span>Room log</span>
+            <button id="btn-close-bottom" class="icon-btn icon-btn-sm" type="button" aria-label="Close room log"><svg class="i"><use href="#i-close" /></svg></button>
+          </header>
+          <div id="drawer-log"></div>
+        </section>
+      </div>
+
+      <aside id="right-sidebar" class="panel" aria-label="Responsibilities and team">
+        <div class="panel-inner">
+          <div class="panel-head">
+            <div class="panel-tabs" role="tablist">
+              <button id="btn-right-artifact" type="button" role="tab">Responsibilities</button>
+              <button id="btn-right-team" type="button" role="tab">Team</button>
+            </div>
+            <button id="btn-copy-artifact" class="icon-btn icon-btn-sm" type="button" aria-label="Copy responsibilities as Markdown" title="Copy as Markdown">
+              <svg class="i"><use href="#i-copy" /></svg>
+            </button>
+          </div>
+
+          <div id="right-panel-artifact" class="panel-body">
+            <p id="artifact-goal-text" class="goal"></p>
+            <div id="artifact-entries"></div>
+          </div>
+
+          <div id="right-panel-team" class="panel-body" hidden>
+            <p class="panel-note">The lead's AI splits up the work and hands out tasks.</p>
+            <div id="team-list"></div>
+            <button class="btn btn-quiet btn-block" type="button" data-open-invite>
+              <svg class="i"><use href="#i-invite" /></svg>
+              <span>Invite a teammate</span>
+            </button>
+          </div>
+        </div>
+      </aside>
     </div>
 
-    <div id="toast" class="toast hidden"></div>
+    <!-- Settings -->
+    <dialog id="settings-dialog" class="dialog" aria-labelledby="settings-title">
+      <header>
+        <h2 id="settings-title">Settings</h2>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close"><svg class="i"><use href="#i-close" /></svg></button>
+      </header>
+      <h3>Colour theme</h3>
+      <div id="theme-grid" class="theme-grid" role="radiogroup" aria-label="Colour theme"></div>
+      <h3>Appearance</h3>
+      <div id="mode-picker" class="segmented" role="radiogroup" aria-label="Appearance"></div>
+      <p id="theme-note" class="dialog-note"></p>
+    </dialog>
+
+    <!-- Invite -->
+    <dialog id="invite-dialog" class="dialog" aria-labelledby="invite-title">
+      <header>
+        <h2 id="invite-title">Invite a teammate</h2>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close"><svg class="i"><use href="#i-close" /></svg></button>
+      </header>
+      <p id="invite-warning" class="dialog-warning" hidden>
+        You opened this page on a local address that only works on this computer. Open it with the web app link printed in your terminal, then invite from there.
+      </p>
+      <h3>With their AI</h3>
+      <p class="dialog-note">They paste this into a terminal in their project folder. Nothing to clone or install.</p>
+      <div class="copy-box">
+        <code id="team-oneliner"></code>
+        <button id="btn-copy-oneliner" class="btn btn-primary btn-sm" type="button">Copy command</button>
+      </div>
+      <h3>Browser only</h3>
+      <p class="dialog-note">They can follow along and see who is doing what, without connecting an AI.</p>
+      <button id="btn-copy-chat-link" class="btn btn-quiet" type="button">Copy link</button>
+    </dialog>
+
+    <div id="toast" class="toast" role="status" popover="manual"></div>
 
     <script src="/ui/app.js" type="module"></script>
   </body>
