@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ChildProcess, spawn } from "node:child_process";
+import { ChildProcess, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +9,7 @@ import { MultiplayerApp } from "../src/app.js";
 import { t3Command } from "../src/command.js";
 import { createProject, listProjects } from "../src/projects.js";
 import { checkT3, explainT3Error, T3AgentDriver } from "../src/t3-driver.js";
+import { openBrowser } from "../src/tunnel.js";
 
 /** Needs T3 Code installed and open, and adds a project to it, so only GitHub's throwaway computers run it. */
 const enabled = process.env.MULTIPLAYER_REAL_T3 === "1";
@@ -56,6 +57,17 @@ describe("With the real T3 Code", { skip: !enabled && "needs MULTIPLAYER_REAL_T3
     assert.match(url, /^https:\/\/[\w-]+\.trycloudflare\.com\/r\//);
     const res = await fetch(new URL("/", url));
     assert.match(await res.text(), /<title>/);
+  });
+
+  it("opens the browser with the whole link", { skip: process.platform !== "win32" }, async () => {
+    openBrowser("http://127.0.0.1:4398/#app=try&here=D%3A%5Ca");
+    let seen = "";
+    for (let i = 0; i < 15 && !seen.includes("4398"); i++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      seen = execFileSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | Where-Object Name -notmatch 'powershell|rundll32' | ForEach-Object CommandLine | Select-String 4398"], { encoding: "utf8", windowsHide: true });
+    }
+    console.log(seen.trim());
+    assert.ok(seen.replace(/\s+/g, "").includes("127.0.0.1:4398/#app=try&here=D%3A%5Ca"));
   });
 
   it("starts from the command line", async () => {
