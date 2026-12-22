@@ -55,6 +55,13 @@ jobs:
           "$env:RUNNER_TEMP\bin" >> $env:GITHUB_PATH
       - run: npm ci
       - run: npm run build
+      - name: Install Multiplayer the way people do
+        run: |
+          npm pack --pack-destination $env:RUNNER_TEMP
+          $package = (Get-ChildItem $env:RUNNER_TEMP -Filter "t3-multiplayer-*.tgz").FullName
+          cd $HOME
+          npx.cmd --yes --package $package t3-multiplayer --help
+          if ($LASTEXITCODE) { exit 1 }
       - run: node --test dist/test/real-t3.test.js
         env:
           MULTIPLAYER_REAL_T3: 1

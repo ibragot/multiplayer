@@ -27,6 +27,8 @@ Everyone needs:
 - [Node.js](https://nodejs.org) 20.3 or newer
 - Windows, macOS or Linux
 
+**On Windows**, if PowerShell says that running scripts is disabled, type `npx.cmd t3-multiplayer` instead. If Windows asks whether Node.js may use your network, allow it, or teammates on your Wi-Fi can't reach you.
+
 **Not on the same Wi-Fi?** Install [`cloudflared`](https://developers.cloudflare.com/tunnel/downloads/) on the host's computer (`brew install cloudflared` on a Mac, `winget install Cloudflare.cloudflared` on Windows). Multiplayer then makes a link that works from anywhere, no account needed.
 
 ## How it works
