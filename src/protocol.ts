@@ -23,11 +23,13 @@ export interface Room {
   inviteToken: string;
   /** Read-only: the team's activity and tasks, without chats, diffs or machine details. */
   watchToken: string;
+  /** The project's folder on the owner's computer, to find it again next time. */
+  folder?: string;
   createdAt: string;
   updatedAt: string;
 }
 
-export type PublicRoom = Omit<Room, "joinToken" | "inviteToken" | "watchToken">;
+export type PublicRoom = Omit<Room, "joinToken" | "inviteToken" | "watchToken" | "folder">;
 
 /** Someone the owner let in. Their key covers both their AI and their page. */
 export interface Member {
@@ -472,7 +474,7 @@ export interface AgentDirectives {
 }
 
 export function stripJoinToken(room: Room): PublicRoom {
-  const { joinToken: _owner, inviteToken: _invite, watchToken: _watch, ...pub } = room;
+  const { joinToken: _owner, inviteToken: _invite, watchToken: _watch, folder: _folder, ...pub } = room;
   return pub;
 }
 

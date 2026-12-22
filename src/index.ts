@@ -5,6 +5,8 @@ export * from "./client.js";
 export * from "./t3-driver.js";
 export * from "./t3-run.js";
 export * from "./agent-worker.js";
+export * from "./app.js";
+export * from "./projects.js";
 export * from "./changes.js";
 export * from "./join-main.js";
 export * from "./join-script.js";

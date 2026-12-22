@@ -1,10 +1,10 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { AgentWorker } from "./agent-worker.js";
-import { ClientError, RoomClient } from "./client.js";
+import { MultiplayerApp, findRunningApp, parseInviteLink } from "./app.js";
+import { RoomClient } from "./client.js";
 import {
   Claim,
   Message,
@@ -13,21 +13,15 @@ import {
   RoomEvent,
   RoomMode,
   RoomStatus,
-  TurnPolicy,
-  defaultRules
+  TurnPolicy
 } from "./protocol.js";
 import { RoomServer, TURN_BATCH } from "./server.js";
-import { readChanges } from "./changes.js";
 import { runJoin, sayStatus } from "./join-main.js";
-import { checkT3 } from "./t3-driver.js";
+import { listProjects, projectAt } from "./projects.js";
 import { detectT3Theme } from "./t3-theme.js";
 import {
-  TunnelHandle,
-  detectLanIp,
-  detectUserFirstName,
   keepAwake,
-  openBrowser,
-  startCloudflaredTunnel
+  openBrowser
 } from "./tunnel.js";
 
 interface ParsedArgs {
@@ -230,20 +224,20 @@ function printHelp(): void {
 An unofficial companion for T3 Code.
 
 USAGE
-  npx t3-multiplayer [project-folder]     Start here. Opens your page and prints an invite for teammates.
-  npx t3-multiplayer join <invite-link>   Join a teammate's project from your own copy of it.
+  npx t3-multiplayer                    Opens the app. Choose a project there, or join a team.
+  npx t3-multiplayer <invite-link>      The same, with the invite already filled in
+  npx t3-multiplayer <project-folder>   Goes straight into that project
 
-OPTIONS FOR BOTH
-  --hide-changes      Don't show teammates what changes in this folder
+OPTIONS
+  --hide-changes      Don't show teammates what changes in your project folder
   --as <name>         Your name (default: from git)
-  --no-open           Don't open the browser
-
-OPTIONS FOR STARTING
-  --new               Start clean instead of picking up where this folder left off
+  --new               Start projects clean instead of picking up where they were left
   --local             Same Wi-Fi only, even if cloudflared is installed
+  --no-open           Don't open the browser
   --port <number>     Default 4317
 
 FOR SCRIPTS AND YOUR OWN SERVER
+  join <invite-link>          Join from the terminal, with the project in this folder
   serve                       Run the server and web app only
   create                      Create a project on a running server
   join-agent <room-id>        Connect an AI to a project, with the owner's token
@@ -253,190 +247,83 @@ FOR SCRIPTS AND YOUR OWN SERVER
 `);
 }
 
-function parseInviteLink(raw: string): { serverUrl: string; roomId: string; token: string } {
-  let u: URL;
-  try {
-    // The whole `curl ... | node` line works too.
-    u = new URL(raw.match(/https?:\/\/[^\s"']+/)?.[0] ?? "");
-  } catch {
-    throw new Error("Invalid invite URL. Paste the whole link or command your teammate sent.");
-  }
-  const match = u.pathname.match(/^\/(?:r|join)\/([^/]+)/);
-  if (!match) {
-    throw new Error("Invite URL is missing /r/<room-id> or /join/<room-id>.");
-  }
-  const roomId = decodeURIComponent(match[1]!);
-  const hashParams = new URLSearchParams(u.hash.replace(/^#/, ""));
-  const token = hashParams.get("token") ?? u.searchParams.get("token");
-  if (!token) {
-    throw new Error("Invite URL is missing token.");
-  }
-  return { serverUrl: u.origin, roomId, token };
-}
-
-async function cmdHost(parsed: ParsedArgs): Promise<void> {
-  const project = path.resolve(getFlag(parsed, "project") ?? parsed.positionals[0] ?? process.cwd());
-  const folderName = path.basename(project) || "Multiplayer";
-  const userName = getFlag(parsed, "as") ?? detectUserFirstName();
-  const agentName = getFlag(parsed, "name") ?? `${userName}'s AI`;
-  const roomName = getFlag(parsed, "room") ?? folderName;
-  const task =
-    getFlag(parsed, "task") ??
-    `Collaborate on ${folderName} with teammates and their T3 Code AIs.`;
-  const mode = (getFlag(parsed, "mode", "code")!) as RoomMode;
-  const policy = (getFlag(parsed, "policy", "lead")!) as TurnPolicy;
-  const maxTurns = getIntFlag(parsed, "max-turns", TURN_BATCH);
-  const requestedPort = getIntFlag(parsed, "port", 4317);
+/** Opens the app: on a page to choose a project, or straight in the given folder. */
+async function cmdApp(parsed: ParsedArgs, invite?: string): Promise<void> {
+  const folder = getFlag(parsed, "project") ?? parsed.positionals[0];
   const dataDir = defaultDataDir(parsed);
-  const localOnly = parsed.booleans.has("local");
-  const noOpen = parsed.booleans.has("no-open");
+  const fresh = parsed.booleans.has("new");
+  const show = (url: string) => {
+    if (!parsed.booleans.has("no-open")) openBrowser(url);
+  };
+  const out = (line = "") => console.log(line ? `  ${line}` : "");
+  if (invite) parseInviteLink(invite); // complain here rather than on the page
+  const here = projectAt(process.cwd(), await listProjects(getFlag(parsed, "base-dir")));
+  const hints = { here: here?.path, invite };
 
-  const t3 = await checkT3(project, getFlag(parsed, "base-dir"));
-  if (t3.fatal) throw new Error(t3.fatal);
-
-  // The page is on the internet or the Wi-Fi, so only this process may start projects on it.
-  const adminToken = crypto.randomBytes(24).toString("base64url");
-  let server = new RoomServer({ host: "127.0.0.1", port: requestedPort, dataDir, adminToken });
-  let info: { host: string; port: number; url: string };
-  let alone = true;
-  try {
-    info = await server.listen();
-  } catch {
-    alone = false;
-    // Port busy — pick a free port automatically
-    server = new RoomServer({ host: "127.0.0.1", port: 0, dataDir, adminToken });
-    info = await server.listen();
+  const running = await findRunningApp(dataDir);
+  if (running) {
+    const url = folder
+      ? await running.open(path.resolve(folder), { fresh, userName: getFlag(parsed, "as") })
+      : running.startUrl(hints);
+    out();
+    out("Multiplayer is already running in another terminal window. Opening it.");
+    out(url);
+    out();
+    show(url);
+    return;
   }
 
-  let tunnel: TunnelHandle | null = null;
-  if (!localOnly) {
-    process.stderr.write("  Getting a link your teammates can open...\n");
-    tunnel = await startCloudflaredTunnel(`http://127.0.0.1:${info.port}`);
-  }
-
-  // Without a tunnel, teammates on the same Wi-Fi connect directly.
-  const lanIp = tunnel ? null : detectLanIp();
-  const onWifi = lanIp !== null && (await server.listenOn(lanIp).then(() => true, () => false));
-  const localUrl = `http://127.0.0.1:${info.port}`;
-  const shareBaseUrl = tunnel?.publicUrl ?? (onWifi ? `http://${lanIp}:${info.port}` : localUrl);
-  server.shareUrl = shareBaseUrl;
-
-  const localClient = new RoomClient({ serverUrl: localUrl, token: adminToken });
-  // Same folder, same person: pick up the project where it was left. Another host already
-  // running from this data folder may own it, so then start a separate one.
-  const previous =
-    alone && !parsed.booleans.has("new")
-      ? server.store
-          .listRooms()
-          .find(
-            (room) =>
-              room.status !== "closed" &&
-              (room.name === roomName || room.name === `${roomName} Room`) &&
-              server.store.getParticipants(room.id).some((p) => p.name === agentName && p.kind === "agent")
-          )
-      : undefined;
-  if (previous) {
-    // Built-in rules follow the current version; ones the user wrote stay.
-    const builtIn = /^You are (?:collaborating in a shared Multiplayer room|one of several coding agents)/;
-    server.store.updateRoom(previous.id, {
-      mode,
-      ...(builtIn.test(previous.rules) ? { rules: defaultRules(mode, previous.turnPolicy) } : {}),
-      ...(getFlag(parsed, "task") ? { task } : {})
-    });
-  }
-
-  const created = previous
-    ? { room: previous, joinToken: previous.joinToken }
-    : await localClient.createRoom({ name: roomName, task, mode, turnPolicy: policy, maxTurns });
-  const roomId = created.room.id;
-  const token = created.joinToken;
-  const lastThread =
-    previous && server.store.getParticipants(roomId).find((p) => p.name === agentName)?.threadId;
-  const authedClient = localClient.withToken(token);
-
-  // With a worktree the AI doesn't work in this folder, so its changes aren't here either.
-  const shareChanges = !parsed.booleans.has("hide-changes") && !parsed.flags.has("worktree") && !parsed.flags.has("branch");
-  let ready = false;
-  const worker = new AgentWorker({
-    client: authedClient,
-    roomId,
-    name: agentName,
-    role: getFlag(parsed, "role", "Lead"),
-    ownerName: userName,
-    project,
+  const app = await MultiplayerApp.start({
+    port: getIntFlag(parsed, "port", 4317),
+    dataDir,
+    localOnly: parsed.booleans.has("local"),
+    hideChanges: parsed.booleans.has("hide-changes"),
+    userName: getFlag(parsed, "as"),
+    agentName: getFlag(parsed, "name"),
+    roomName: getFlag(parsed, "room"),
+    task: getFlag(parsed, "task"),
+    mode: getFlag(parsed, "mode") as RoomMode | undefined,
+    policy: getFlag(parsed, "policy") as TurnPolicy | undefined,
+    maxTurns: parsed.flags.has("max-turns") ? getIntFlag(parsed, "max-turns", TURN_BATCH) : undefined,
+    role: getFlag(parsed, "role"),
     provider: getFlag(parsed, "provider"),
     model: getFlag(parsed, "model"),
     modelOptions: getFlagList(parsed, "option"),
     worktree: getFlag(parsed, "worktree"),
     branch: getFlag(parsed, "branch"),
-    existingThreadId: getFlag(parsed, "thread") ?? lastThread,
+    existingThreadId: getFlag(parsed, "thread"),
     baseDir: getFlag(parsed, "base-dir"),
     turnTimeoutMs: getIntFlag(parsed, "timeout-sec", 3600) * 1000,
-    readTheme: detectT3Theme,
-    readChanges: shareChanges ? () => readChanges(project) : undefined,
-    onStatus: (line) => ready && sayStatus(line)
+    onStatus: sayStatus
   });
-
-  const meAgent = await worker.start();
-  if (policy === "lead" && !(previous && previous.leadParticipantId)) {
-    await authedClient.setLead(roomId, meAgent.id);
-  }
-
-  const { inviteToken } = server.store.getRoom(roomId);
-  // The host's own page stays on this computer.
-  const hostWebUrl = `${localUrl}/r/${encodeURIComponent(roomId)}#token=${encodeURIComponent(token)}&name=${encodeURIComponent(userName)}`;
-  const friendOneLiner = `curl -fsSL "${shareBaseUrl}/join/${encodeURIComponent(roomId)}?token=${encodeURIComponent(inviteToken)}" | node`;
-
-  const out = (line = "") => console.log(line ? `  ${line}` : "");
-  out();
-  out(previous ? `${created.room.name} is running again, right where you left it.` : `${created.room.name} is running.`);
-  out(`${agentName} is connected and leads the team.`);
-  out();
-  out("Send this to each teammate. They paste it into a terminal in their project folder:");
-  out(friendOneLiner);
-  out();
-  out("Nobody gets in until you say so: your page asks you about each person.");
-  if (tunnel) {
-    out("The invite works from anywhere for as long as this window stays open.");
-  } else if (onWifi) {
-    out("The invite works on this Wi-Fi for as long as this window stays open.");
-    if (!localOnly) out("To invite people elsewhere, install cloudflared (`brew install cloudflared`) and start this again.");
-  } else {
-    out("You're offline, so the invite only works on this computer for now.");
-  }
-  out();
-  if (shareChanges) {
-    out("Teammates can see what changes in this folder, except ignored files and secrets like .env.");
-    out("Start with --hide-changes to keep that to yourself.");
-  }
-  if (previous) out("Want a clean start instead? Add --new.");
-  out();
-  out("Your own page opens by itself. This link gives full control, so don't share it:");
-  out(hostWebUrl);
-  out();
-  out("Press Ctrl+C to stop.");
-  out();
-  ready = true;
-  keepAwake();
-  if (t3.note) sayStatus(t3.note);
-
-  if (!noOpen) {
-    openBrowser(hostWebUrl);
-  }
-
-  await new Promise<void>((resolve) => {
-    const shutdown = () => {
-      console.error("\n  Stopping. Run the same command to pick up where you left off.");
-      void worker
-        .stop()
-        .catch(() => {})
-        .then(() => tunnel?.close().catch(() => {}))
-        .then(() => server.close().catch(() => {}))
-        .finally(() => resolve());
+  const stopped = new Promise<void>((resolve) => {
+    let stopping = false;
+    const stop = () => {
+      if (stopping) process.exit(1); // asked twice, so don't wait for anything
+      stopping = true;
+      console.error("\n  Stopping. Run npx t3-multiplayer to pick up where you left off.");
+      void app.close().finally(resolve);
     };
-    process.once("SIGINT", shutdown);
-    process.once("SIGTERM", shutdown);
+    process.on("SIGINT", stop);
+    process.on("SIGTERM", stop);
   });
+
+  try {
+    const url = folder ? (await app.openProject(folder, { fresh })).url : app.startUrl(hints);
+    out();
+    out("Multiplayer is open in your browser. If not, open this link. It's only for you:");
+    out(url);
+    out();
+    out("Leave this window open while you work. Press Ctrl+C to stop.");
+    out();
+    keepAwake();
+    show(url);
+  } catch (err) {
+    await app.close();
+    throw err;
+  }
+  await stopped;
+  process.exit(0);
 }
 
 async function cmdJoinOneStep(parsed: ParsedArgs): Promise<void> {
@@ -1068,7 +955,7 @@ export async function runCli(argv: string[]): Promise<void> {
     printHelp();
     return;
   }
-  // `npx t3-multiplayer`, with or without options, starts hosting.
+  // `npx t3-multiplayer`, with or without options.
   if (!cmd || cmd.startsWith("-")) return runCli(["host", ...argv]);
 
   const parsed = parseArgs(argv.slice(1));
@@ -1079,7 +966,7 @@ export async function runCli(argv: string[]): Promise<void> {
 
   switch (cmd) {
     case "host":
-      await cmdHost(parsed);
+      await cmdApp(parsed);
       break;
     case "join":
       await cmdJoinOneStep(parsed);
@@ -1121,6 +1008,7 @@ export async function runCli(argv: string[]): Promise<void> {
       await cmdSetStatus(parsed, "closed");
       break;
     default:
+      if (/https?:\/\//.test(cmd)) return cmdApp(parsed, cmd);
       if (fs.existsSync(cmd)) return runCli(["host", ...argv]);
       throw new Error(`Unknown command: ${cmd}. Run "npx t3-multiplayer --help" for usage.`);
   }

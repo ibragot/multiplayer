@@ -488,6 +488,12 @@ export class RoomStore {
     return record.room;
   }
 
+  setFolder(roomId: string, folder: string): void {
+    const record = this.requireRecord(roomId);
+    record.room.folder = folder;
+    this.persistState(record);
+  }
+
   updateRoom(roomId: string, patch: UpdateRoomRequest): Room {
     const record = this.requireRecord(roomId);
     const room = record.room;

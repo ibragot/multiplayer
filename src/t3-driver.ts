@@ -74,6 +74,11 @@ export class T3AgentDriver implements AgentDriver {
 
 const { parse, explain } = createT3Runner({ spawn, bin: "", timeoutMs: 0, pollMs: 0 });
 
+/** Why no AI can run on this computer, if so. */
+export function t3Problem(): Promise<string | null> {
+  return createT3Runner({ spawn, bin: process.env.T3_BIN ?? "t3", timeoutMs: 0, pollMs: 0 }).check();
+}
+
 /** Looks for problems before anyone sends a first message. `fatal` ones can't be fixed while this runs. */
 export async function checkT3(project: string, baseDir?: string): Promise<{ fatal?: string; note?: string }> {
   const { check, running } = createT3Runner({ spawn, bin: process.env.T3_BIN ?? "t3", timeoutMs: 0, pollMs: 0 });

@@ -55,23 +55,36 @@ function saveKey(roomId: string, key: string): void {
   }
 }
 
+export interface WaitOptions {
+  /** Called when it's up to the host, with the name they see. */
+  onWaiting?: (name: string) => void;
+  signal?: AbortSignal;
+  pollMs?: number;
+}
+
 /** Turns an invite into a key of your own, which takes a click from the host the first time. */
-export async function getIn(client: RoomClient, roomId: string, userName: string, pollMs = 1500): Promise<{ client: RoomClient; key?: string; name: string }> {
-  const { role, name } = await client.getAccess(roomId);
+export async function getIn(
+  client: RoomClient,
+  roomId: string,
+  userName: string,
+  { onWaiting, signal, pollMs = 1500 }: WaitOptions = {}
+): Promise<{ client: RoomClient; key?: string; name: string; roomName: string }> {
+  const { role, name, roomName } = await client.getAccess(roomId);
   if (role === "watcher") throw new Error("this link is only for watching. Ask your teammate for the invite.");
-  if (role !== "invited") return { client, name: name ?? userName };
+  if (role !== "invited") return { client, name: name ?? userName, roomName };
 
   const saved = savedKeys()[roomId];
   if (saved) {
     const mine = client.withToken(saved);
     const access = await mine.getAccess(roomId).catch(() => null);
-    if (access?.role === "member") return { client: mine, key: saved, name: access.name ?? userName };
+    if (access?.role === "member") return { client: mine, key: saved, name: access.name ?? userName, roomName };
   }
 
   let { key } = await client.requestAccess(roomId, userName);
-  console.log(`\n  Asked the host to let you in as ${userName}. Waiting…`);
+  onWaiting?.(userName);
   for (;;) {
     await new Promise((resolve) => setTimeout(resolve, pollMs));
+    signal?.throwIfAborted();
     const mine = client.withToken(key);
     let access;
     try {
@@ -84,8 +97,9 @@ export async function getIn(client: RoomClient, roomId: string, userName: string
     }
     if (access.role === "declined") throw new Error("the host didn't let you in.");
     if (access.role !== "member") continue;
+    signal?.throwIfAborted();
     saveKey(roomId, key);
-    return { client: mine, key, name: access.name ?? userName };
+    return { client: mine, key, name: access.name ?? userName, roomName };
   }
 }
 
@@ -98,70 +112,87 @@ function whyNot(err: unknown): string {
   return /fetch failed/i.test(why) ? "the project isn't reachable. Is your teammate still running it?" : why;
 }
 
-/** Connects the local T3 Code to a project and stays until the owner quits. */
-export async function runJoin(options: JoinOptions): Promise<void> {
+export interface JoinedProject {
+  worker: AgentWorker;
+  /** Opens this person's own page. */
+  url: string;
+  roomName: string;
+  agentName: string;
+  sharesChanges: boolean;
+  /** Something to know that doesn't stop anyone. */
+  note?: string;
+}
+
+/** Connects the local T3 Code to a teammate's project. */
+export async function connectToTeam(
+  options: JoinOptions,
+  hooks: WaitOptions & { onGone: () => void; onStatus?: (line: string) => void }
+): Promise<JoinedProject> {
   const env = process.env;
   const serverUrl = options.serverUrl.replace(/\/+$/, "");
-  const project = path.resolve(env.MULTIPLAYER_PROJECT || options.project || process.cwd());
+  const project = path.resolve(options.project || process.cwd());
   const branch = env.MULTIPLAYER_BRANCH || options.branch;
   const worktree = env.MULTIPLAYER_WORKTREE || options.worktree || (branch ? "main" : undefined);
-  const shareChanges = !options.hideChanges && env.MULTIPLAYER_HIDE_CHANGES !== "1" && !worktree;
+  const sharesChanges = !options.hideChanges && env.MULTIPLAYER_HIDE_CHANGES !== "1" && !worktree;
 
   const { fatal, note } = await checkT3(project, options.baseDir);
   if (fatal) throw new Error(fatal);
 
-  const invited = new RoomClient({ serverUrl, token: options.token });
-  const { client, key, name: userName } = await getIn(invited, options.roomId, options.userName ?? detectUserFirstName()).catch(
-    (err: unknown) => {
-      throw new Error(`Couldn't join: ${whyNot(err)}`);
-    }
-  );
-  const token = key ?? options.token;
-  const name = env.MULTIPLAYER_NAME || options.name || `${userName}'s AI`;
-
-  let quit!: (code: number) => void;
-  const done = new Promise<number>((resolve) => (quit = resolve));
-  const worker = new AgentWorker({
-    ...options,
-    client,
-    name,
-    role: env.MULTIPLAYER_ROLE || options.role,
-    ownerName: userName,
-    project,
-    branch,
-    worktree,
-    provider: env.MULTIPLAYER_PROVIDER || options.provider,
-    model: env.MULTIPLAYER_MODEL || options.model,
-    readTheme: detectT3Theme,
-    readChanges: shareChanges ? () => readChanges(project) : undefined,
-    onStatus: sayStatus,
-    onGone: () => {
-      console.error("  This project is no longer available. Ask your teammate for a new invite.");
-      quit(1);
-    }
-  });
-
   try {
+    const invited = new RoomClient({ serverUrl, token: options.token });
+    const { client, key, name: userName, roomName } = await getIn(invited, options.roomId, options.userName ?? detectUserFirstName(), hooks);
+    const agentName = env.MULTIPLAYER_NAME || options.name || `${userName}'s AI`;
+    const worker = new AgentWorker({
+      ...options,
+      client,
+      name: agentName,
+      role: env.MULTIPLAYER_ROLE || options.role,
+      ownerName: userName,
+      project,
+      branch,
+      worktree,
+      provider: env.MULTIPLAYER_PROVIDER || options.provider,
+      model: env.MULTIPLAYER_MODEL || options.model,
+      readTheme: detectT3Theme,
+      readChanges: sharesChanges ? () => readChanges(project) : undefined,
+      onStatus: hooks.onStatus ?? sayStatus,
+      onGone: hooks.onGone
+    });
     await worker.start();
+    const hash = new URLSearchParams({ token: key ?? options.token, name: userName });
+    return { worker, url: `${serverUrl}/r/${encodeURIComponent(options.roomId)}#${hash}`, roomName, agentName, sharesChanges, note };
   } catch (err) {
     throw new Error(`Couldn't join: ${whyNot(err)}`);
   }
+}
 
+/** Joins from a terminal and stays until the owner quits. */
+export async function runJoin(options: JoinOptions): Promise<void> {
+  let quit!: (code: number) => void;
+  const done = new Promise<number>((resolve) => (quit = resolve));
+  const { worker, url, agentName, sharesChanges, note } = await connectToTeam(
+    { ...options, project: process.env.MULTIPLAYER_PROJECT || options.project },
+    {
+      onWaiting: (name) => console.log(`\n  Asked the host to let you in as ${name}. Waiting…`),
+      onGone: () => {
+        console.error("  This project is no longer available. Ask your teammate for a new invite.");
+        quit(1);
+      }
+    }
+  );
   process.once("SIGINT", () => quit(0));
   process.once("SIGTERM", () => quit(0));
 
-  const hash = new URLSearchParams({ token, name: userName });
-  const webUrl = `${serverUrl}/r/${encodeURIComponent(options.roomId)}#${hash}`;
   console.log(`
-  ${name} is connected. Leave this window open while you work.
+  ${agentName} is connected. Leave this window open while you work.
   Your teammates can give it tasks. To OK each one first, turn off "Auto-run lead's tasks" on your page.
-  ${shareChanges ? "They can see what changes in this folder. Ignored files and secrets like .env stay private.\n  " : ""}Press Ctrl+C to disconnect.
+  ${sharesChanges ? "They can see what changes in this folder. Ignored files and secrets like .env stay private.\n  " : ""}Press Ctrl+C to disconnect.
 
-  Your page (this link is only for you): ${webUrl}
+  Your page (this link is only for you): ${url}
 `);
   keepAwake();
   if (note) sayStatus(note);
-  if (!options.noOpen && env.MULTIPLAYER_NO_OPEN !== "1") openBrowser(webUrl);
+  if (!options.noOpen && process.env.MULTIPLAYER_NO_OPEN !== "1") openBrowser(url);
 
   const code = await done;
   await worker.stop();

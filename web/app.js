@@ -3,6 +3,8 @@ const theme = window.MultiplayerTheme;
 const STORAGE_RECENT = "multiplayer_recent_rooms_v1";
 const STORAGE_USER = "multiplayer_user_name_v1";
 const STORAGE_LAYOUT = "multiplayer_layout_v1";
+const STORAGE_APP = "multiplayer_app_v1"; // key to the app on this computer
+const STORAGE_HOME = "multiplayer_home_v1"; // where that app is, seen from a teammate's page
 const STORAGE_NOTIFY = "multiplayer_notify_v1";
 
 const narrow = window.matchMedia("(max-width: 1080px)");
@@ -37,6 +39,7 @@ const state = {
   token: null,
   role: null, // "owner" | "member" | "watcher"
   access: {}, // what the owner needs to know: links, who is asking to join, who is in
+  app: null, // what the app on this computer says: { userName, problem, projects }
   canCreate: true, // whether projects can be started on this server
   userName: loadUserName(),
   me: null,
@@ -774,7 +777,7 @@ function renderChat(forceScroll = false) {
     let body;
     if (!agent) {
       body = `
-        <p>${mine ? "Your AI is offline." : "Your chats run on your own T3 Code."} Paste this into a terminal in your project folder. This page moves on as soon as your AI joins.</p>
+        <p>${mine ? "Your AI is offline." : "Your chats run on your own T3 Code."} Paste this into a terminal and choose your copy of the project. This page moves on as soon as your AI joins.</p>
         <div class="copy-box"><code>${escapeHtml(buildOneLiner())}</code><button class="btn btn-primary btn-sm" type="button" data-copy-oneliner>Copy command</button></div>`;
     } else {
       const others = onlineAgents().filter((a) => a.id !== agent.id);
@@ -1176,15 +1179,16 @@ function openProjectDialog() {
 
 /* ---------- Invites ---------- */
 
-const joinCommand = (origin, token) =>
-  `curl -fsSL "${origin}/join/${encodeURIComponent(state.roomId)}?token=${encodeURIComponent(token)}" | node`;
+const inviteLink = (origin, token) => `${origin}/r/${encodeURIComponent(state.roomId)}#token=${encodeURIComponent(token)}`;
 
 /** Connects this person's own AI. It carries their key, so nobody has to let them in again. */
-const buildOneLiner = () => joinCommand(location.origin, state.token);
+const buildOneLiner = () => `npx t3-multiplayer "${inviteLink(location.origin, state.token)}"`;
 
 /** Where teammates reach this project. The host's own page is on an address only they can open. */
 const shareOrigin = () => state.access.shareUrl || location.origin;
-const buildInvite = () => joinCommand(shareOrigin(), state.access.inviteToken);
+const buildInvite = () => inviteLink(shareOrigin(), state.access.inviteToken);
+const inviteMessage = () =>
+  `Join ${state.room.name} on Multiplayer. Run this in a terminal, choose "Join a team" and paste the link:\n\nnpx t3-multiplayer\n\n${buildInvite()}`;
 
 async function openInvite() {
   state.access = await api("GET", roomPath("/access"));
@@ -1193,14 +1197,14 @@ async function openInvite() {
 }
 
 function renderInvite() {
-  $("invite-command").textContent = buildInvite();
+  $("invite-link").textContent = buildInvite();
   $("invite-watch").hidden = state.role !== "owner";
   $("invite-warning").hidden = !/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::|$)/.test(shareOrigin());
 }
 
 function parseInviteUrl(raw) {
-  // Accepts a browser link, or the whole `curl ... | node` line.
-  const found = String(raw).match(/https?:\/\/[^\s"']+/);
+  // Accepts a link, or a whole message or command with one in it.
+  const found = String(raw).match(/https?:\/\/[^\s"'<>]+/);
   if (!found) return null;
   try {
     const u = new URL(found[0]);
@@ -1423,11 +1427,19 @@ function hideToken(roomId, token) {
 
 let waitTimer = null;
 
-function showWaiting(name) {
-  $("lobby-wait").hidden = !name;
-  $("lobby-forms").hidden = Boolean(name);
-  if (name) $("lobby-wait-text").textContent = `They see your name, ${name}, on their page. This page moves on by itself.`;
-  if (name) $("lobby-lead").textContent = "Almost there.";
+/** Replaces the forms while something is going on. */
+function showBusy(title, text, cancel) {
+  $("lobby-wait").hidden = !title;
+  $("lobby-forms").hidden = Boolean(title);
+  $("lobby-wait-title").textContent = title || "";
+  $("lobby-wait-text").textContent = text || "";
+  $("btn-stop-waiting").hidden = !cancel;
+  state.cancel = cancel;
+}
+
+function showWaiting(name, cancel) {
+  showBusy("Waiting for the host to let you in", `They see your name, ${name}, on their page. This page moves on by itself.`, cancel);
+  $("lobby-lead").textContent = "Almost there.";
 }
 
 /** Ask the host, then wait for their click. */
@@ -1439,13 +1451,17 @@ async function askToJoin(roomId, invite, name) {
 }
 
 async function waitForHost(roomId, key, name) {
-  showWaiting(name);
+  showWaiting(name, () => {
+    clearTimeout(waitTimer);
+    forgetRoom(roomId);
+    leaveToLobby();
+  });
   const check = async () => {
     const access = await accessOf(roomId, key).catch((err) => (err.status ? { role: "gone" } : { role: "pending" }));
     if (access.role === "pending") return void (waitTimer = setTimeout(check, 1500));
-    showWaiting(null);
     if (access.role === "member") return enterRoom(roomId, key, access.name);
     forgetRoom(roomId);
+    await showStart();
     showLobbyError(access.role === "declined" ? "The host didn't let you in." : "The host stopped the project. Open the invite again to ask once more.");
   };
   await check();
@@ -1479,6 +1495,7 @@ async function openLink(roomId, token, userName) {
     await enterRoom(roomId, token, name);
   } catch (err) {
     if (err.status === 404 || err.status === 401) forgetRoom(roomId);
+    await showStart();
     showLobbyError(err.status === 404 || err.status === 401 ? "This link doesn't work any more. Ask your teammate for a new one." : err.message);
   }
 }
@@ -1486,6 +1503,7 @@ async function openLink(roomId, token, userName) {
 /** Only the name is missing. */
 function showNameForm(roomId, token) {
   state.pendingInvite = { roomId, token };
+  showBusy();
   showLobbyTab("join");
   $("lobby-tabs").hidden = true;
   $("join-link-field").hidden = true;
@@ -1541,6 +1559,9 @@ async function enterRoom(roomId, token, userName) {
     connectStream(joined.lastEventId);
   } catch (err) {
     if (err.status === 404 || err.status === 401) forgetRoom(roomId);
+    showWorkspace(false);
+    state.room = null;
+    await showStart();
     showLobbyError(
       err.status === 409 && /already active/i.test(err.message)
         ? `Someone called ${name} is already in this project. Use a different name.`
@@ -1548,7 +1569,6 @@ async function enterRoom(roomId, token, userName) {
           ? "This project doesn't exist any more. Ask your teammate for a new link."
           : err.message
     );
-    showWorkspace(false);
   }
 }
 
@@ -1581,25 +1601,148 @@ function leaveToLobby() {
   }
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   Object.assign(state, { roomId: null, token: null, role: null, access: {}, me: null, room: null, pendingInvite: null });
-  $("lobby-tabs").hidden = !state.canCreate;
-  $("lobby-lead").textContent = LOBBY_LEAD;
   $("join-link-field").hidden = false;
   history.replaceState({}, "", "/");
   document.title = "Multiplayer — Companion for T3 Code";
   showWorkspace(false);
-  renderRecentRooms();
+  void showStart();
 }
 
 const LOBBY_LEAD = $("lobby-lead").textContent;
 
 function showLobbyTab(which) {
-  const joining = which === "join" || !state.canCreate;
+  const joining = which === "join" || (!state.canCreate && !state.app);
+  // Someone who opened an invite here only has to say who they are.
+  const choosing = Boolean(state.app) && !state.pendingInvite;
   $("tab-create").setAttribute("aria-selected", String(!joining));
   $("tab-join").setAttribute("aria-selected", String(joining));
-  $("create-room-form").hidden = joining;
-  $("join-room-form").hidden = !joining;
+  $("tab-create").textContent = state.app ? "Your projects" : "New project";
+  $("chooser").hidden = !choosing;
+  $("create-room-form").hidden = choosing || joining;
+  $("join-room-form").hidden = choosing || !joining;
+  $("chooser-invite-field").hidden = !joining;
+  $("chooser-title").textContent = joining ? "Your copy of the project" : "Choose a project";
   showLobbyError("");
 }
+
+/* ---------- Choosing a project, when this is the app on someone's own computer ---------- */
+
+const appApi = (method, path, body) => api(method, `/app/${path}`, body, load(STORAGE_APP, ""));
+const isJoining = () => $("tab-join").getAttribute("aria-selected") === "true";
+
+/** The first page: your projects if the app runs on this computer, else a form. */
+async function showStart({ here = "", invite = "" } = {}) {
+  const key = load(STORAGE_APP, "");
+  const fresh = !state.app;
+  state.app = key ? await appApi("GET", `?${new URLSearchParams(here ? { here } : {})}`).catch(() => null) : null;
+  // A project was opened in the meantime.
+  if (state.room) return;
+  $("lobby-tabs").hidden = Boolean(state.pendingInvite) || (!state.canCreate && !state.app);
+  $("lobby-lead").textContent = LOBBY_LEAD;
+  if (state.app) {
+    theme.setT3(state.app.theme);
+    if (fresh) $("chooser-name").value = state.userName || state.app.userName;
+    $("chooser-problem").hidden = !state.app.problem;
+    $("chooser-problem").textContent = state.app.problem || "";
+    if (invite) $("chooser-invite").value = invite;
+    renderChooser();
+    $("recent-rooms-section").hidden = true;
+  } else {
+    renderRecentRooms();
+  }
+  showLobbyTab(invite || isJoining() || state.pendingInvite ? "join" : "create");
+  showBusy();
+  if (state.app && !phone.matches) (invite ? $("chooser-list").querySelector("button") : $("chooser-filter"))?.focus({ preventScroll: true });
+}
+
+function renderChooser() {
+  const { projects } = state.app;
+  const words = $("chooser-filter").value.trim().toLowerCase();
+  $("chooser-filter").hidden = projects.length < 7;
+  const shown = projects.filter((p) => `${p.title} ${p.where}`.toLowerCase().includes(words));
+  setHtml(
+    $("chooser-list"),
+    shown
+      .map(
+        (p) => `
+          <button type="button" data-project="${escapeHtml(p.path)}">
+            <span class="monogram" style="--hue:${hueOf(p.title)}" aria-hidden="true">${escapeHtml([...p.title][0]?.toUpperCase() || "M")}</span>
+            <span class="chooser-text">
+              <span class="chooser-row-title">${escapeHtml(p.title)}</span>
+              <span class="chooser-where">${escapeHtml(p.team ? `Joined ${p.team}` : p.where)}</span>
+            </span>
+            ${p.url ? `<span class="chooser-tag"><span class="dot" data-status="online"></span>Open</span>` : p.here ? `<span class="chooser-tag">This folder</span>` : ""}
+          </button>`
+      )
+      .join("") || `<p class="chooser-empty">${words ? "No project matches that." : "No projects yet. Make a new one, or choose a folder."}</p>`
+  );
+}
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Your own project opens right away; a teammate's opens once they let you in. */
+async function chooseProject({ path, title, url }) {
+  const joining = isJoining();
+  const invite = $("chooser-invite").value.trim();
+  const userName = $("chooser-name").value.trim();
+  showLobbyError("");
+  if (joining && !parseInviteUrl(invite)) {
+    showLobbyError(invite ? "That doesn't look like an invite. Paste the whole link your teammate sent." : "Paste the invite link first, then choose your copy of the project.");
+    return $("chooser-invite").focus();
+  }
+  if (userName) {
+    state.userName = userName;
+    try {
+      localStorage.setItem(STORAGE_USER, userName);
+    } catch {}
+  }
+  if (!joining && url) return location.assign(url);
+
+  let cancelled = false;
+  try {
+    if (!joining) {
+      showBusy(`Opening ${title}`, "Connecting your AI and getting an invite link ready.");
+      return location.assign((await appApi("POST", "open", { path, title, userName })).url);
+    }
+    showWaiting(userName || state.app.userName, () => {
+      cancelled = true;
+      void appApi("DELETE", "join").catch(() => {});
+      void showStart();
+    });
+    let now = await appApi("POST", "join", { invite, path, userName });
+    while (now.state === "waiting") {
+      await pause(1000);
+      if (cancelled) return;
+      now = await appApi("GET", "join");
+    }
+    if (cancelled) return;
+    if (now.state === "failed") throw new Error(now.error);
+    location.assign(now.url);
+  } catch (err) {
+    if (cancelled) return;
+    await showStart();
+    showLobbyError(err.status || joining ? err.message : "Multiplayer isn't running any more. Start it again with npx t3-multiplayer.");
+  }
+}
+
+async function browseTo(path) {
+  const folder = await appApi("GET", `folders?${new URLSearchParams({ path })}`);
+  state.folder = folder;
+  $("folder-error").hidden = true;
+  $("folder-path").value = folder.where;
+  const name = folder.path.split(/[\\/]/).filter(Boolean).pop() || folder.path;
+  $("btn-use-folder").textContent = `Use ${name}`;
+  const row = (path, label) =>
+    `<button type="button" data-folder="${escapeHtml(path)}">${icon("folder")}<span class="chooser-row-title">${escapeHtml(label)}</span></button>`;
+  setHtml($("folder-list"), (folder.parent ? row(folder.parent, "..") : "") + folder.folders.map((f) => row(f.path, f.title)).join(""));
+  $("folder-list").scrollTop = 0;
+}
+
+const tryBrowseTo = (path) =>
+  browseTo(path).catch((err) => {
+    $("folder-error").textContent = err.message;
+    $("folder-error").hidden = false;
+  });
 
 /* ---------- Chat actions ---------- */
 
@@ -1709,6 +1852,78 @@ function bindEvents() {
   click("tab-create", () => showLobbyTab("create"));
   click("tab-join", () => showLobbyTab("join"));
 
+  on("chooser-list", "click", (e) => {
+    const path = e.target.closest("[data-project]")?.dataset.project;
+    const project = state.app?.projects.find((p) => p.path === path);
+    if (project) void chooseProject(project);
+  });
+  on("chooser-filter", "input", renderChooser);
+  on("chooser-filter", "keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing) $("chooser-list").querySelector("button")?.click();
+  });
+  on("chooser-invite", "input", () => showLobbyError(""));
+
+  click("btn-new-project", () => {
+    $("new-project-name").value = "";
+    $("new-project-error").hidden = true;
+    $("new-project-dialog").showModal();
+  });
+  on("new-project-form", "submit", async (e) => {
+    e.preventDefault();
+    const button = $("btn-create-project");
+    button.disabled = true;
+    button.textContent = /[/@]/.test($("new-project-name").value) ? "Copying…" : "Creating…";
+    try {
+      const project = await appApi("POST", "new", { name: $("new-project-name").value });
+      $("new-project-dialog").close();
+      // While joining without an invite yet, it's just one more in the list.
+      if (isJoining() && !$("chooser-invite").value.trim()) await showStart();
+      await chooseProject(project);
+    } catch (err) {
+      $("new-project-error").textContent = err.message;
+      $("new-project-error").hidden = false;
+    } finally {
+      button.disabled = false;
+      button.textContent = "Create";
+    }
+  });
+
+  click("btn-other-folder", async () => {
+    await browseTo(state.folder?.path || "~");
+    $("folder-dialog").showModal();
+  });
+  on("folder-list", "click", (e) => {
+    const path = e.target.closest("[data-folder]")?.dataset.folder;
+    if (path) void tryBrowseTo(path);
+  });
+  on("folder-form", "submit", (e) => {
+    e.preventDefault();
+    void tryBrowseTo($("folder-path").value);
+  });
+  click("btn-use-folder", async () => {
+    // What was typed counts, even without pressing Enter first.
+    if ($("folder-path").value.trim() !== state.folder.where) await tryBrowseTo($("folder-path").value);
+    if (!$("folder-error").hidden) return;
+    $("folder-dialog").close();
+    const { path } = state.folder;
+    await chooseProject(state.app.projects.find((p) => p.path === path) || { path, title: path.split(/[\\/]/).filter(Boolean).pop() || path });
+  });
+
+  // Back from a project, or from T3 Code where one was just added.
+  window.addEventListener("pageshow", (e) => {
+    if (e.persisted && !state.room && state.app) void showStart();
+  });
+  window.addEventListener("focus", async () => {
+    if (state.room || !state.app || $("chooser").hidden || $("lobby-forms").hidden) return;
+    const app = await appApi("GET", "").catch(() => null);
+    if (!app || !state.app) return;
+    // It only knows the terminal's folder the first time.
+    const here = state.app.projects.find((p) => p.here)?.path;
+    state.app = { ...app, projects: app.projects.map((p) => ({ ...p, here: p.path === here })) };
+    $("chooser-problem").hidden = !app.problem;
+    renderChooser();
+  });
+
   on("create-room-form", "submit", async (e) => {
     e.preventDefault();
     const userName = $("create-user-name").value.trim();
@@ -1776,7 +1991,12 @@ function bindEvents() {
   // Sidebar
   click("nav-ai-activity", () => setActiveView("activity"));
   click("btn-new-tab", newChat);
-  click("btn-back-lobby", leaveToLobby);
+  click("btn-back-lobby", () => {
+    leaveToLobby();
+    // On a teammate's page, your own projects are back on your own computer.
+    const home = homeUrl();
+    if (home && home !== location.origin) location.assign(home);
+  });
   on("chat-tabs-list", "click", (e) => {
     const del = e.target.closest("[data-delete-tab]")?.dataset.deleteTab;
     if (del && state.confirmDelete !== del) {
@@ -1795,11 +2015,9 @@ function bindEvents() {
     }
   });
   click("btn-stop-waiting", () => {
-    clearTimeout(waitTimer);
-    forgetRoom(decodeURIComponent(location.pathname.split("/")[2] || ""));
-    showWaiting(null);
-    leaveToLobby();
-    showLobbyTab("join");
+    const { cancel } = state;
+    showBusy();
+    cancel?.();
   });
   document.addEventListener("click", (e) => {
     if (state.confirmRemove && !e.target.closest("[data-remove]")) {
@@ -1823,7 +2041,7 @@ function bindEvents() {
     else if ("openChat" in data) attempt(async () => (myTabs()[0] ? setActiveView(myTabs()[0].id) : newChat()));
     else if ("changes" in data) attempt(() => openChanges(data.changes));
     else if ("openInvite" in data) attempt(openInvite);
-    else if ("copyInvite" in data) void copyText(buildInvite(), "Command copied. Send it to your teammate.");
+    else if ("copyInvite" in data) void copyText(inviteMessage(), "Invite copied. Send it to your teammates.");
     else if ("answer" in data) {
       const allow = data.answer === "allow";
       attempt(async () => {
@@ -1834,7 +2052,7 @@ function bindEvents() {
     else if ("closeDialog" in data) target.closest("dialog").close();
     else if ("copyCode" in data) void copyText(target.parentElement.querySelector("code").textContent, "Copied");
     else if ("suggest" in data) attempt(() => sendMessage(data.suggest));
-    else if ("copyOneliner" in data) void copyText(buildOneLiner(), "Command copied. Paste it into a terminal in your project folder.");
+    else if ("copyOneliner" in data) void copyText(buildOneLiner(), "Command copied. Paste it into a terminal.");
     else if ("copyMessage" in data) {
       const m = state.tabs.get(state.activeView)?.messages.find((x) => x.id === data.copyMessage);
       if (m) void copyText(m.text, "Reply copied");
@@ -2030,22 +2248,35 @@ function bindEvents() {
   });
 }
 
+const homeUrl = () => {
+  try {
+    return sessionStorage.getItem(STORAGE_HOME);
+  } catch {
+    return null;
+  }
+};
+
 async function bootFromUrl() {
-  renderRecentRooms();
   const match = location.pathname.match(/^\/r\/([^/]+)/);
+  const hash = new URLSearchParams(location.hash.slice(1));
   const health = await api("GET", "/health").catch(() => ({ open: true }));
   state.canCreate = health.open !== false;
-  if (!state.canCreate) {
-    $("lobby-tabs").hidden = true;
-    showLobbyTab("join");
-  }
-  if (!match) return;
 
+  if (hash.get("app")) save(STORAGE_APP, hash.get("app"));
+  if (/^http:\/\/127\.0\.0\.1:\d+$/.test(hash.get("home") || "")) {
+    try {
+      sessionStorage.setItem(STORAGE_HOME, hash.get("home"));
+    } catch {}
+  }
+
+  if (!match) {
+    if (location.hash) history.replaceState({}, "", "/");
+    return showStart({ here: hash.get("here") || "", invite: hash.get("invite") || "" });
+  }
   const roomId = decodeURIComponent(match[1]);
-  const hash = new URLSearchParams(location.hash.slice(1));
   const token = hash.get("token") || savedToken(roomId);
   if (token) return openLink(roomId, token, hash.get("name") || state.userName);
-  showLobbyTab("join");
+  await showStart();
   showLobbyError("This link is incomplete. Ask your teammate to copy it again.");
 }
 

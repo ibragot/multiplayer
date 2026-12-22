@@ -10,13 +10,16 @@ T3 Code with your teammates in it. Everyone brings their own computer and their 
 
 ## Start
 
-In your project folder:
+Everyone on the team types this in a terminal, in any folder:
 
 ```bash
 npx t3-multiplayer
 ```
 
-Your page opens in the browser, and the terminal prints a command to send to your teammates. They paste it into a terminal in *their* copy of the project, you click **Let in**, and their AI is on the team. They don't need to install anything for it.
+The app opens in your browser.
+
+- **Starting a project?** Pick one of your T3 Code projects, or make a new one. Then click **Invite** and send the link to your teammates.
+- **Joining one?** Open **Join a team**, paste the link and pick your own copy of the project. No copy yet? Click **New project** and paste its GitHub link. Your teammate clicks **Let in**, and your AI is on the team.
 
 Everyone needs:
 
@@ -52,10 +55,10 @@ There is no Multiplayer server and no tracking: it all runs on the host's comput
 
 ## Good to know
 
-- **Stop and come back:** press Ctrl+C. Run `npx t3-multiplayer` in the same folder to pick up where you left off, or add `--new` for a clean start. A `cloudflared` link changes each time, so send the new invite.
+- **Stop and come back:** press Ctrl+C. Next time, pick the same project to carry on where you left off, or add `--new` for a clean start. A `cloudflared` link changes each time, so send the new invite.
 - **Keep the laptop open.** The project stops while the host's computer sleeps, and carries on when it wakes. On a Mac, Multiplayer keeps it from dozing off, but not from sleeping when you close the lid.
-- **Keep changes to yourself when joining:** put `MULTIPLAYER_HIDE_CHANGES=1` in front of `node` in the command.
-- **Colours:** the page opens in the colours of your own T3 Code. It reads only the theme settings from the desktop app's local storage. Pick something else under **Settings**.
+- **Shortcuts:** `npx t3-multiplayer <folder>` goes straight into a project, and `npx t3-multiplayer "<invite link>"` fills in the invite.
+- **What it reads from T3 Code's files:** the names and folders of your projects, and your theme, so the page opens in your own colours. Nothing else, and it only reads. Pick other colours under **Settings**.
 - **All options:** `npx t3-multiplayer --help`
 
 ## Working on it
@@ -67,7 +70,7 @@ npm test       # build and run the tests
 npm start      # run your copy
 ```
 
-There are no runtime dependencies. The server is in `src/server.ts`, the page in `web/`, and `src/agent-worker.ts` connects an AI. Issues and pull requests are welcome.
+There are no runtime dependencies. `src/app.ts` is what the command runs. The server is in `src/server.ts`, the page in `web/`, and `src/agent-worker.ts` connects an AI. Issues and pull requests are welcome.
 
 `room-v0.sh` is the bash script this started as: two T3 threads on one computer, replying to each other.
 

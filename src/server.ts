@@ -52,6 +52,9 @@ export interface RoomServerOptions {
   reportWindowMs?: number;
 }
 
+/** Answers what the owner's own page asks of this computer. `path` is what comes after `/app/`. */
+export type AppHandler = (method: string, path: string, input: Record<string, unknown>) => Promise<unknown>;
+
 /** Whose events these are, by member id; `undefined` is the owner. Without an audience everyone gets them. */
 type Audience = Array<string | undefined>;
 
@@ -212,6 +215,10 @@ async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
   }
 }
 
+function isLoopback(address: string | undefined): boolean {
+  return address === "::1" || /^(?:::ffff:)?127\./.test(address ?? "");
+}
+
 function extractToken(req: IncomingMessage, url: URL): string | undefined {
   const auth = req.headers.authorization;
   if (auth && auth.toLowerCase().startsWith("bearer ")) {
@@ -226,6 +233,8 @@ export class RoomServer {
   readonly store: RoomStore;
   /** The address teammates use, when it isn't the one the owner's page is on. */
   shareUrl?: string;
+  /** Set when this server is part of the app on someone's computer, rather than running by itself. */
+  app?: AppHandler;
   private readonly host: string;
   private readonly requestedPort: number;
   private readonly webDir: string | null;
@@ -1078,6 +1087,21 @@ export class RoomServer {
     if (now) listener.answer();
   }
 
+  /** It can open folders on this computer, so only a page on this computer gets an answer, and only with the key. */
+  private async handleApp(method: string, path: string, req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    const local = ["127.0.0.1", "localhost"].includes(url.hostname) && isLoopback(req.socket.remoteAddress);
+    const forwarded = req.headers["x-forwarded-for"] !== undefined || req.headers["cf-connecting-ip"] !== undefined;
+    if (!this.app || !local || forwarded) throw new StoreError(404, "Route not found.");
+    if (!this.isAdmin(extractToken(req, url))) throw new StoreError(401, "Valid admin token required.");
+    const input =
+      method === "POST" ? await readJsonBody<Record<string, unknown>>(req) : Object.fromEntries(url.searchParams);
+    try {
+      sendJson(res, 200, (await this.app(method, path, input)) ?? {});
+    } catch (err) {
+      throw err instanceof StoreError ? err : new StoreError(400, err instanceof Error ? err.message : String(err));
+    }
+  }
+
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     setSecurityHeaders(res);
     const method = req.method ?? "GET";
@@ -1156,6 +1180,11 @@ export class RoomServer {
         /** Whether anyone who opens the page may start a project here. */
         open: !this.adminToken
       });
+      return;
+    }
+
+    if (pathname === "/app" || pathname.startsWith("/app/")) {
+      await this.handleApp(method, pathname.slice("/app/".length), req, res, url);
       return;
     }
 

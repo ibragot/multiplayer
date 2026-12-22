@@ -29,6 +29,7 @@
         <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.500 4.500 4.500L19 7.500" /></symbol>
         <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18" /></symbol>
         <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6" /></symbol>
+        <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.500h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" /></symbol>
         <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6" /></symbol>
       </defs>
     </svg>
@@ -43,16 +44,33 @@
         </header>
 
         <section id="lobby-wait" class="lobby-wait" role="status" hidden>
-          <h2><span class="dot" data-status="thinking"></span>Waiting for the host to let you in</h2>
+          <h2><span class="dot" data-status="thinking"></span><span id="lobby-wait-title"></span></h2>
           <p id="lobby-wait-text"></p>
           <button id="btn-stop-waiting" class="btn btn-quiet" type="button">Cancel</button>
         </section>
 
-        <div id="lobby-forms" class="lobby-forms">
+        <div id="lobby-forms" class="lobby-forms" hidden>
         <div class="segmented" role="tablist" id="lobby-tabs">
           <button id="tab-create" type="button" role="tab" aria-selected="true">New project</button>
           <button id="tab-join" type="button" role="tab" aria-selected="false">Join a team</button>
         </div>
+
+        <!-- When this page belongs to the app running on this computer -->
+        <section id="chooser" class="chooser" hidden>
+          <p id="chooser-problem" class="form-error" role="alert" hidden></p>
+          <label class="field" id="chooser-invite-field" hidden>
+            <span>Invite link</span>
+            <input id="chooser-invite" type="text" placeholder="Paste what your teammate sent" autocomplete="off" spellcheck="false" />
+          </label>
+          <div class="chooser-head">
+            <h2 id="chooser-title"></h2>
+            <button id="btn-new-project" class="btn btn-quiet btn-sm" type="button"><svg class="i"><use href="#i-plus" /></svg>New project</button>
+          </div>
+          <input id="chooser-filter" class="chooser-filter" type="search" placeholder="Find a project" aria-label="Find a project" autocomplete="off" spellcheck="false" hidden />
+          <div id="chooser-list" class="chooser-list"></div>
+          <button id="btn-other-folder" class="link-btn" type="button">Choose another folder</button>
+          <label class="chooser-name">Teammates see you as <input id="chooser-name" type="text" autocomplete="given-name" maxlength="40" spellcheck="false" /></label>
+        </section>
 
         <form id="create-room-form" class="form">
           <label class="field">
@@ -92,6 +110,35 @@
         </footer>
       </div>
     </main>
+
+    <dialog id="new-project-dialog" class="dialog" aria-labelledby="new-project-title">
+      <header>
+        <h2 id="new-project-title">New project</h2>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close"><svg class="i"><use href="#i-close" /></svg></button>
+      </header>
+      <form id="new-project-form" class="form">
+        <label class="field">
+          <span>Name, or a GitHub link to copy</span>
+          <input id="new-project-name" type="text" placeholder="Hackathon MVP" autocomplete="off" spellcheck="false" required autofocus />
+        </label>
+        <p id="new-project-error" class="form-error" role="alert" hidden></p>
+        <p class="dialog-note">It also shows up in T3 Code.</p>
+        <div class="dialog-actions"><button id="btn-create-project" type="submit" class="btn btn-primary">Create</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="folder-dialog" class="dialog" aria-labelledby="folder-title">
+      <header>
+        <h2 id="folder-title">Choose a folder</h2>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close"><svg class="i"><use href="#i-close" /></svg></button>
+      </header>
+      <form id="folder-form" class="form">
+        <input id="folder-path" class="chooser-filter" type="text" aria-label="Folder" autocomplete="off" spellcheck="false" autofocus />
+        <div id="folder-list" class="chooser-list"></div>
+        <p id="folder-error" class="form-error" role="alert" hidden></p>
+        <div class="dialog-actions"><button id="btn-use-folder" type="button" class="btn btn-primary"></button></div>
+      </form>
+    </dialog>
 
     <!-- Workspace -->
     <div id="workspace-view" class="workspace" hidden>
@@ -324,10 +371,10 @@
       <p id="invite-warning" class="dialog-warning" hidden>
         This invite only works on this computer. Connect to the internet and start the project again to invite people elsewhere.
       </p>
-      <p class="dialog-note">They paste this into a terminal in their project folder. Nothing to clone or install. You let each person in when they show up here.</p>
+      <p class="dialog-note">Teammates run <code>npx t3-multiplayer</code>, choose <strong>Join a team</strong> and paste this link. You let each person in when they show up here.</p>
       <div class="copy-box">
-        <code id="invite-command"></code>
-        <button class="btn btn-primary btn-sm" type="button" data-copy-invite autofocus>Copy command</button>
+        <code id="invite-link"></code>
+        <button class="btn btn-primary btn-sm" type="button" data-copy-invite autofocus>Copy invite</button>
       </div>
       <div id="invite-watch" hidden>
         <h3>Just watching</h3>

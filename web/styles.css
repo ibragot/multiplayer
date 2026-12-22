@@ -2135,3 +2135,154 @@ div > .file-head:not(summary) .file-name {
 .crumb-project {
   min-width: 48px;
 }
+
+/* ---------- Choosing a project ---------- */
+
+.chooser {
+  display: grid;
+  gap: 10px;
+  margin-top: 20px;
+}
+
+.chooser .form-error {
+  margin: 0;
+}
+
+.chooser-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.chooser .field + .chooser-head {
+  margin-top: 8px;
+}
+
+.chooser-head h2 {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.chooser-filter {
+  width: 100%;
+  padding: 9px 12px;
+  border: 1px solid var(--input);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.chooser-filter:focus {
+  outline: 2px solid var(--focus);
+  outline-offset: -1px;
+}
+
+.chooser-list {
+  max-height: min(372px, 46dvh);
+  margin: 0 -10px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.chooser-list button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  text-align: left;
+}
+
+.chooser-list button:hover {
+  background: var(--accent-surface);
+  color: var(--accent-surface-foreground);
+}
+
+.chooser-list button:focus-visible {
+  outline-offset: -2px;
+}
+
+.chooser-list .monogram {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  font-size: 14px;
+}
+
+.chooser-text {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+
+.chooser-row-title,
+.chooser-where {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chooser-row-title {
+  font-weight: 500;
+}
+
+.chooser-where {
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.chooser-list button:hover .chooser-where,
+.chooser-list button:hover .chooser-tag {
+  color: inherit;
+}
+
+.chooser-tag {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.chooser-empty {
+  padding: 14px 10px;
+  color: var(--text-muted);
+}
+
+.chooser > .link-btn {
+  justify-self: start;
+}
+
+.chooser-name {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: 6px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.chooser-name input {
+  flex: 1;
+  min-width: 0;
+  max-width: 180px;
+  padding: 2px 6px;
+  border: 0;
+  border-bottom: 1px solid var(--input);
+  background: none;
+  color: var(--text);
+}
+
+#folder-dialog .chooser-list {
+  height: min(340px, 44dvh);
+}
+
+#folder-dialog .chooser-list button {
+  padding-block: 6px;
+}
+
+#folder-dialog .chooser-list .i {
+  color: var(--text-muted);
+}
