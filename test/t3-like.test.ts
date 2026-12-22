@@ -30,7 +30,7 @@ async function waitFor(check: () => Promise<boolean> | boolean, timeoutMs = 15_0
 
 function tempDir(): string {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mp-t3-")));
-  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
   return dir;
 }
 

@@ -311,15 +311,15 @@ describe("Zero-install 1-line /join/:roomId script (curl | node)", () => {
       const snap = await client.getSnapshot(room.id);
       assert.equal(snap.room.status, "paused");
 
-      // Clean SIGTERM disconnect -> leaves room cleanly
+      // Clean SIGTERM disconnect -> leaves room cleanly. Windows ends it without a goodbye, so there the server notices.
       child.kill("SIGTERM");
       await waitFor(async () => {
         const s = await client.getSnapshot(room.id);
         return s.participants.some((p) => p.name === "Friend's AI" && p.status === "offline");
-      });
+      }, process.platform === "win32" ? 45_000 : undefined);
     } finally {
       if (child.exitCode === null) child.kill("SIGKILL");
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10 });
     }
   });
 });

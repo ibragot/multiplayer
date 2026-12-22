@@ -305,6 +305,7 @@ async function cmdApp(parsed: ParsedArgs, invite?: string): Promise<void> {
     };
     process.on("SIGINT", stop);
     process.on("SIGTERM", stop);
+    if (process.platform === "win32") process.on("SIGHUP", stop); // the window was closed
   });
 
   try {

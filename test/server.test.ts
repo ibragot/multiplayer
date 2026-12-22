@@ -17,7 +17,7 @@ afterEach(async () => {
   }
   while (cleanupDirs.length > 0) {
     const dir = cleanupDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 });
   }
 });
 

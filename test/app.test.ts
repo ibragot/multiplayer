@@ -16,7 +16,7 @@ afterEach(async () => {
 });
 
 const shared = fs.mkdtempSync(path.join(os.tmpdir(), "mp-app-"));
-process.on("exit", () => fs.rmSync(shared, { recursive: true, force: true }));
+process.on("exit", () => fs.rmSync(shared, { recursive: true, force: true, maxRetries: 10 }));
 // Stands in for the t3 command: writes down what it was asked to do. Set up before anything
 // else rather than in a hook, so no test can ever reach the real one.
 const bin = fakeT3(
@@ -31,7 +31,7 @@ Object.assign(process.env, { T3_BIN: bin, MULTIPLAYER_KEYS_FILE: path.join(share
 
 function tempDir(): string {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mp-app-")));
-  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
   return dir;
 }
 

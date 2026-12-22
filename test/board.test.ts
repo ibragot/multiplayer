@@ -33,7 +33,7 @@ const boardFile = (dir: string, id: string): [file: string, node?: string] =>
 
 async function setup() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mp board-")); // the space is on purpose
-  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
   const server = new RoomServer({ host: "127.0.0.1", port: 0, dataDir: null, reportWindowMs: 30 });
   cleanup.push(() => server.close());
   const { url } = await server.listen();
@@ -253,7 +253,7 @@ describe("The team board", () => {
     const { tab } = await client.createTab(room.id, { ownerId: human.id, agentId: noor.id }).then((tab) => ({ tab }));
     await client.postTabMessage(room.id, tab.id, { senderId: human.id, text: "What is my role?" });
     await waitFor(() => noor.prompts.length > 0);
-    assert.match(noor.prompts[0]!, /When you're asked about the team.*board\/pt_\w+'? team/);
+    assert.match(noor.prompts[0]!, /When you're asked about the team.*board\/pt_\w+(?:'|\.cjs")? team/);
   });
 
   it("frees the files of an AI that left", async () => {

@@ -3,6 +3,7 @@ on:
   push:
     branches: [main, windows]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -21,8 +22,9 @@ jobs:
       - run: npm ci
       - run: npm test
 
-  # Installs T3 Code the way people do and opens it.
+  # Installs T3 Code the way people do and opens it. A big download, so only when asked for.
   windows-with-t3-code:
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/windows'
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -44,6 +46,13 @@ jobs:
           for ($i = 0; $i -lt 60 -and -not (Test-Path $command); $i++) { Start-Sleep 2 }
           Get-Content $command
           Start-Sleep 15
+      - name: Install cloudflared
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir "$env:RUNNER_TEMP\bin"
+          gh release download -R cloudflare/cloudflared -p cloudflared-windows-amd64.exe -O "$env:RUNNER_TEMP\bin\cloudflared.exe"
+          "$env:RUNNER_TEMP\bin" >> $env:GITHUB_PATH
       - run: npm ci
       - run: npm run build
       - run: node --test dist/test/real-t3.test.js

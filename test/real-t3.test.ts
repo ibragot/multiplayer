@@ -48,6 +48,16 @@ describe("With the real T3 Code", { skip: !enabled && "needs MULTIPLAYER_REAL_T3
     assert.match(await (await fetch(app.url)).text(), /<title>/);
   });
 
+  it("makes a link that works from anywhere", async () => {
+    const [project] = await listProjects();
+    const app = await MultiplayerApp.start({ port: 0, dataDir: null });
+    cleanup.push(() => app.close());
+    const { url } = await app.invite((await app.openProject(project!.path)).roomId);
+    assert.match(url, /^https:\/\/[\w-]+\.trycloudflare\.com\/r\//);
+    const res = await fetch(new URL("/", url));
+    assert.match(await res.text(), /<title>/);
+  });
+
   it("starts from the command line", async () => {
     const child: ChildProcess = spawn(process.execPath, [fileURLToPath(new URL("../src/bin.js", import.meta.url)), "--no-open", "--local", "--port", "4399"], { stdio: ["ignore", "pipe", "pipe"] });
     cleanup.push(() => child.kill());

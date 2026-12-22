@@ -27,7 +27,7 @@ async function waitFor(check: () => Promise<boolean> | boolean, timeoutMs = 15_0
 
 function tempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mp-access-"));
-  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
   return dir;
 }
 
@@ -384,7 +384,8 @@ describe("The command a teammate pastes", () => {
     assert.ok(!first.said.out.includes(inviteToken!));
     first.child.kill("SIGINT");
     await waitFor(() => first.said.exited);
-    await waitFor(async () => !(await online()));
+    // Windows ends it without a goodbye, so there it's the server that notices.
+    await waitFor(async () => !(await online()), process.platform === "win32" ? 45_000 : undefined);
 
     const second = run();
     await waitFor(online);

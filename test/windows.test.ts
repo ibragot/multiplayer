@@ -17,7 +17,7 @@ afterEach(async () => {
 
 function tempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mp wïn-")); // the space and the ï are on purpose
-  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
   return dir;
 }
 

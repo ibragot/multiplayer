@@ -186,6 +186,7 @@ export async function runJoin(options: JoinOptions): Promise<void> {
   const url = `${options.serverUrl.replace(/\/+$/, "")}/r/${encodeURIComponent(options.roomId)}#${hash}`;
   process.once("SIGINT", () => quit(0));
   process.once("SIGTERM", () => quit(0));
+  if (process.platform === "win32") process.once("SIGHUP", () => quit(0)); // the window was closed
 
   console.log(`
   ${agentName} is connected. Leave this window open while you work.
