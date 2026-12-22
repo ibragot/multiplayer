@@ -27,6 +27,10 @@ async function waitFor(check: () => Promise<boolean> | boolean, timeoutMs = 15_0
 /** What an AI does during a turn: `run` is its shell. */
 type Mind = (message: string, run: (args: string[], input?: string) => Promise<{ code: number; out: string }>) => Promise<string> | string;
 
+/** On Windows Node has to be named to run it. */
+const boardFile = (dir: string, id: string): [file: string, node?: string] =>
+  process.platform === "win32" ? [path.join(dir, "board", `${id}.cjs`), process.execPath] : [path.join(dir, "board", id)];
+
 async function setup() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mp board-")); // the space is on purpose
   cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -41,9 +45,9 @@ async function setup() {
   const hire = async (name: string, mind: Mind, extra: Partial<AgentWorkerOptions> = {}) => {
     const prompts: string[] = [];
     const shell = (args: string[], input?: string) => {
-      const command = path.join(dir, "board", worker.getParticipant()!.id);
+      const [file, before] = boardFile(dir, worker.getParticipant()!.id);
       return new Promise<{ code: number; out: string }>((resolve) => {
-        const child = execFile(command, args, (err, stdout, stderr) => resolve({ code: err ? 1 : 0, out: stdout + stderr }));
+        const child = execFile(before ?? file, before ? [file, ...args] : args, (err, stdout, stderr) => resolve({ code: err ? 1 : 0, out: stdout + stderr }));
         child.stdin!.end(input ?? "");
       });
     };
@@ -210,17 +214,17 @@ describe("The team board", () => {
     assert.equal((await shell(["post"], "  ")).code, 1);
     assert.match((await shell(["take"])).out, /Say which files/);
     assert.match((await shell(["nonsense"])).out, /The team board/);
-    const file = path.join(dir, "board", id);
-    assert.equal(fs.statSync(file).mode & 0o777, 0o700);
+    const [file, node] = boardFile(dir, id);
+    if (!node) assert.equal(fs.statSync(file).mode & 0o777, 0o700);
     const [, port] = fs.readFileSync(file, "utf8").match(/void boardCommand\((\d+),/)!;
     const stranger = await fetch(`http://127.0.0.1:${port}/`, { method: "POST", body: `{"action":"read"}` });
     assert.equal(stranger.status, 403);
 
-    const copy = `${file}-copy`;
+    const copy = path.join(dir, "board", `copy${path.extname(file)}`);
     fs.copyFileSync(file, copy);
     await worker.stop();
     assert.ok(!fs.existsSync(file));
-    const late = await new Promise<string>((resolve) => execFile(copy, [], (_e, _o, stderr) => resolve(stderr)));
+    const late = await new Promise<string>((resolve) => execFile(node ?? copy, node ? [copy] : [], (_e, _o, stderr) => resolve(stderr)));
     assert.match(late, /isn't reachable right now/);
   });
 

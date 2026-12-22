@@ -561,7 +561,7 @@ export const ALREADY_ANSWERED = "already answered";
 
 /** "src/ai/", "./src/ai" and "SRC/AI" are the same place. */
 function tidyPath(target: string): string {
-  return target.trim().replace(/^(?:\.\/)+/, "").replace(/\/+$/, "").toLowerCase();
+  return target.trim().replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "").toLowerCase();
 }
 
 /** Whether two files or folders are the same, or one lies inside the other. */

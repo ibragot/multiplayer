@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,7 +8,9 @@ import { RoomClient } from "../src/client.js";
 import { Participant, RoomEvent, TurnAssignment } from "../src/protocol.js";
 import { RoomServer, RoomServerOptions } from "../src/server.js";
 import { AgentDriver, AgentTurnResult, SendThreadOptions, StartThreadOptions } from "../src/t3-driver.js";
+import { spawnT3 } from "../src/command.js";
 import { T3Progress, createT3Runner } from "../src/t3-run.js";
+import { fakeT3 } from "./fake-t3.js";
 
 const cleanup: Array<() => Promise<unknown> | unknown> = [];
 afterEach(async () => {
@@ -315,12 +316,10 @@ describe("Live progress", () => {
 
   it("follows a real t3 process, including a question to the owner", async () => {
     const dir = tempDir();
-    const bin = path.join(dir, "t3");
     // Same contract as the t3 CLI: thread id on stderr first, reply on stdout, exit 2 when it needs an answer.
-    fs.writeFileSync(
-      bin,
-      `#!${process.execPath}
-const fs = require("fs"); const [cmd, sub] = process.argv.slice(2); const log = ${JSON.stringify(path.join(dir, "log"))};
+    const bin = fakeT3(
+      dir,
+      `const fs = require("fs"); const [cmd, sub] = process.argv.slice(2); const log = ${JSON.stringify(path.join(dir, "log"))};
 const seen = fs.existsSync(log) ? Number(fs.readFileSync(log, "utf8")) : 0;
 if (sub === "show") {
   fs.writeFileSync(log, String(seen + 1));
@@ -331,11 +330,10 @@ if (sub === "show") {
   console.error("Thread th-1");
   setTimeout(() => { console.error("Thread th-1 is waiting for an answer. Open it in T3 Code to respond."); process.exit(2); }, 250);
 }
-`,
-      { mode: 0o755 }
+`
     );
     const updates: T3Progress[] = [];
-    const runner = createT3Runner({ spawn, bin, timeoutMs: 8000, pollMs: 40 });
+    const runner = createT3Runner({ spawn: spawnT3, bin, timeoutMs: 8000, pollMs: 40 });
     const result = await runner.turn({ message: "hi", onProgress: (p) => updates.push(p) });
     assert.deepEqual([result.threadId, result.text, result.waitingForInput], ["th-1", "SQLite it is.", false]);
     assert.ok(updates.some((u) => u.needsInput && u.text === "Which database?" && u.url === "https://t3/x"));

@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { t3Command } from "./command.js";
 
 /** A project folder on this computer. */
 export interface LocalProject {
@@ -25,12 +26,12 @@ interface Ran {
   err: string;
 }
 
-function run(bin: string, args: string[], opts: { cwd?: string; timeout?: number } = {}): Promise<Ran> {
+function run(bin: string, args: string[], opts: { cwd?: string; timeout?: number; env?: Record<string, string> } = {}): Promise<Ran> {
   return new Promise((resolve) => {
     const child = execFile(
       bin,
       args,
-      { timeout: 15_000, maxBuffer: 16 * 1024 * 1024, ...opts, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } },
+      { timeout: 15_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true, ...opts, env: { ...process.env, ...opts.env, GIT_TERMINAL_PROMPT: "0" } },
       (err, out, stderr) => resolve({ ok: !err, out: String(out), err: String(stderr) || String(err?.message ?? "") })
     );
     child.stdin?.end(); // nobody is there to answer a question
@@ -181,6 +182,7 @@ export async function createProject(nameOrLink: string, baseDir?: string): Promi
     await run("git", ["init", "--quiet"], { cwd: folder });
   }
   // If this doesn't work now, the first message to the AI adds it.
-  await run(process.env.T3_BIN ?? "t3", ["project", "add", ...(baseDir ? ["--base-dir", baseDir] : []), "--title", title, folder]);
+  const t3 = t3Command();
+  await run(t3.file, [...t3.args, "project", "add", ...(baseDir ? ["--base-dir", baseDir] : []), "--title", title, folder], { env: t3.env });
   return { title, path: folder };
 }

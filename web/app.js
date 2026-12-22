@@ -1305,7 +1305,9 @@ function renderInvite() {
     $("invite-warning"),
     here
       ? "This link only works on this computer. Connect to the internet and start Multiplayer again to invite people."
-      : "This link works on your Wi-Fi. To invite people anywhere, run <code>brew install cloudflared</code> once and start Multiplayer again."
+      : /^Win/.test(navigator.platform)
+        ? "This link works on your Wi-Fi. To invite people anywhere, run <code>winget install Cloudflare.cloudflared</code> once, then start Multiplayer again in a new terminal."
+        : "This link works on your Wi-Fi. To invite people anywhere, run <code>brew install cloudflared</code> once and start Multiplayer again."
   );
 }
 
@@ -1903,7 +1905,7 @@ function pickerRows(text) {
     ? [act("invite", "Join this team", new URL(link.origin).host, () => pickInvite(text))]
     : GIT_LINK.test(text)
       ? [clone(text)]
-      : /^(?:[~/]|[a-z]:\\)/i.test(text)
+      : /^(?:[~/]|[a-z]:[\\/])/i.test(text)
         ? [act("folder", "Browse this folder", text, () => openPicker("folder", text))]
         : null;
   if (smart) return smart;
@@ -1923,7 +1925,8 @@ function folderRows(text) {
   const { folder } = picker;
   if (!folder) return [];
   const typed = text.slice(Math.max(text.lastIndexOf("/"), text.lastIndexOf("\\")) + 1).toLowerCase();
-  const go = (path) => () => openPicker("folder", `${path}/`.replace(/\/\/$/, "/"));
+  const slash = folder.path.includes("\\") ? "\\" : "/";
+  const go = (path) => () => openPicker("folder", path.endsWith(slash) ? path : path + slash);
   const inside = folder.folders.filter((f) => f.title.toLowerCase().startsWith(typed)).map((f) => act("folder", f.title, "", go(f.path)));
   if (typed) return inside;
   return [

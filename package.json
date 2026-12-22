@@ -35,7 +35,7 @@
   "scripts": {
     "build": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --test dist/test/*.test.js",
+    "test": "npm run build && cd dist && node --test",
     "start": "npm run build && node dist/src/bin.js",
     "prepack": "npm run build"
   },

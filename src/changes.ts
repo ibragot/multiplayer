@@ -23,7 +23,7 @@ function git(cwd: string, args: string[]): Promise<string | null> {
     execFile(
       "git",
       ["-c", "core.quotePath=false", ...args],
-      { cwd, maxBuffer: 32 * 1024 * 1024, timeout: 15_000, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } },
+      { cwd, maxBuffer: 32 * 1024 * 1024, timeout: 15_000, windowsHide: true, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } },
       (err, stdout) => resolve(err ? null : stdout)
     );
   });

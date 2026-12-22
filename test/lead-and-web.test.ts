@@ -9,6 +9,7 @@ import { RoomClient } from "../src/client.js";
 import { PublicRoom, parseAgentDirectives } from "../src/protocol.js";
 import { RoomServer } from "../src/server.js";
 import { AgentDriver, AgentTurnResult, SendThreadOptions, StartThreadOptions } from "../src/t3-driver.js";
+import { alwaysSays, fakeT3 } from "./fake-t3.js";
 
 const servers: RoomServer[] = [];
 const workers: AgentWorker[] = [];
@@ -280,18 +281,10 @@ describe("Zero-install 1-line /join/:roomId script (curl | node)", () => {
 
     // Create a tiny fake `t3` executable in a temp dir
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mp-fake-t3-"));
-    const fakeT3 = path.join(tmpDir, "fake-t3.sh");
-    fs.writeFileSync(
-      fakeT3,
-      `#!/bin/sh
-cat >/dev/null
-echo '{"threadId":"fake_thr_42","text":"Hello from zero-install Friend AI! [DONE]"}'
-`,
-      { mode: 0o755 }
-    );
+    const bin = fakeT3(tmpDir, alwaysSays('{"threadId":"fake_thr_42","text":"Hello from zero-install Friend AI! [DONE]"}'));
 
     const child = spawn(process.execPath, ["-"], {
-      env: { ...process.env, T3_BIN: fakeT3, MULTIPLAYER_NO_OPEN: "1", MULTIPLAYER_KEYS_FILE: path.join(tmpDir, "keys.json") },
+      env: { ...process.env, T3_BIN: bin, MULTIPLAYER_NO_OPEN: "1", MULTIPLAYER_USER: "Noureldin", MULTIPLAYER_KEYS_FILE: path.join(tmpDir, "keys.json") },
       stdio: ["pipe", "pipe", "pipe"]
     });
     child.stdin.write(scriptSource);

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,7 +10,9 @@ import { RoomClient } from "../src/client.js";
 import { ChatTab, ModelChoice, RoomEvent, TurnAssignment, defaultRules, parseAgentDirectives } from "../src/protocol.js";
 import { RoomServer } from "../src/server.js";
 import { AgentDriver, AgentTurnResult, SendThreadOptions, StartThreadOptions } from "../src/t3-driver.js";
+import { spawnT3 } from "../src/command.js";
 import { createT3Runner } from "../src/t3-run.js";
+import { fakeT3 } from "./fake-t3.js";
 
 const cleanup: Array<() => Promise<unknown> | unknown> = [];
 afterEach(async () => {
@@ -279,19 +281,16 @@ describe("Changes", () => {
 
 describe("t3 command line", () => {
   it("lists models used before and switches a thread's model", async () => {
-    const bin = path.join(tempDir(), "t3");
-    fs.writeFileSync(
-      bin,
-      `#!${process.execPath}
-const args = process.argv.slice(2);
+    const bin = fakeT3(
+      tempDir(),
+      `const args = process.argv.slice(2);
 if (args[1] === "list") console.log(JSON.stringify([
   { providerInstanceId: "codex", model: "gpt-5" }, { providerInstanceId: "codex", model: "gpt-5" }, { providerInstanceId: "claudeAgent", model: "opus" }]));
 else if (args.includes("nope")) { console.error("Unknown model nope"); process.exit(1); }
 else { const i = args.indexOf("--model"); console.log(JSON.stringify({ instanceId: "codex", model: i < 0 ? "gpt-5" : args[i + 1], options: [] })); }
-`,
-      { mode: 0o755 }
+`
     );
-    const runner = createT3Runner({ spawn, bin, timeoutMs: 4000, pollMs: 0 });
+    const runner = createT3Runner({ spawn: spawnT3, bin, timeoutMs: 4000, pollMs: 0 });
     assert.deepEqual(await runner.models("."), [
       { provider: "codex", model: "gpt-5" },
       { provider: "claudeAgent", model: "opus" }
@@ -303,18 +302,15 @@ else { const i = args.indexOf("--model"); console.log(JSON.stringify({ instanceI
   });
 
   it("starts in a project nobody has chatted in with the model used last elsewhere", async () => {
-    const bin = path.join(tempDir(), "t3");
-    fs.writeFileSync(
-      bin,
-      `#!${process.execPath}
-const args = process.argv.slice(2);
+    const bin = fakeT3(
+      tempDir(),
+      `const args = process.argv.slice(2);
 if (args[1] === "list") console.log(JSON.stringify(args.includes("/used") ? [{ providerInstanceId: "codex", model: "gpt-5" }] : []));
 else if (!args.includes("--model")) { console.error("Pass modelSelection: the project has no default model."); process.exit(1); }
 else { console.error("Thread th1"); console.log("Hello from " + args[args.indexOf("--model") + 1]); }
-`,
-      { mode: 0o755 }
+`
     );
-    const run = (projects: string[]) => createT3Runner({ spawn, bin, timeoutMs: 4000, pollMs: 0, projects: async () => projects });
+    const run = (projects: string[]) => createT3Runner({ spawn: spawnT3, bin, timeoutMs: 4000, pollMs: 0, projects: async () => projects });
     assert.equal((await run(["/new", "/empty", "/used"]).turn({ project: "/new", message: "Hi" })).text, "Hello from gpt-5");
     const never = run(["/new"]);
     assert.match(never.explain(await never.turn({ project: "/new", message: "Hi" }).catch((e: unknown) => e)), /Send one message in T3 Code itself/);

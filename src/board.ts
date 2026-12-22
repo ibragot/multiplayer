@@ -75,18 +75,17 @@ export async function openBoard(dir: string, id: string, actions: BoardActions):
   server.unref();
 
   const { port } = server.address() as AddressInfo;
-  const file = path.join(dir, id);
+  const windows = process.platform === "win32";
+  const file = path.join(dir, windows ? `${id}.cjs` : id);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(
-    file,
-    // A shell script up to the first line's end and JavaScript after it, so it runs with this very Node.
-    `#!/bin/sh\n":" //; exec ${inShell(process.execPath)} "$0" "$@"\n${boardCommand.toString()}\nvoid boardCommand(${port}, "${key}");\n`,
-    { mode: 0o700 }
-  );
+  // A shell script up to the first line's end and JavaScript after it, so it runs with this very Node.
+  const start = windows ? "" : `#!/bin/sh\n":" //; exec ${inShell(process.execPath)} "$0" "$@"\n`;
+  fs.writeFileSync(file, `${start}${boardCommand.toString()}\nvoid boardCommand(${port}, "${key}");\n`, { mode: 0o700 });
   fs.chmodSync(file, 0o700); // an older file keeps its mode otherwise
 
   return {
-    command: inShell(file),
+    // Means the same in PowerShell, cmd and the bash some AIs use on Windows.
+    command: windows ? `node "${file.replaceAll("\\", "/")}"` : inShell(file),
     async close() {
       try {
         // Another window may have taken over with a key of its own.

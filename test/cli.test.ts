@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import path from "node:path";
 import { afterEach, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { RoomServer } from "../src/server.js";
 
 const execFileAsync = promisify(execFile);
-const cliPath = path.resolve(process.cwd(), "dist/src/bin.js");
+const cliPath = fileURLToPath(new URL("../src/bin.js", import.meta.url));
 
 const servers: RoomServer[] = [];
 

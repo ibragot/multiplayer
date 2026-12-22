@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawnT3 } from "./command.js";
 import type { ModelChoice } from "./protocol.js";
 import { listProjects } from "./projects.js";
 import { T3Progress, T3TurnResult, createT3Runner } from "./t3-run.js";
@@ -49,7 +49,7 @@ export class T3AgentDriver implements AgentDriver {
 
   constructor(config: T3DriverConfig = {}) {
     this.runner = createT3Runner({
-      spawn,
+      spawn: spawnT3,
       bin: config.t3Bin ?? process.env.T3_BIN ?? "t3",
       timeoutMs: config.defaultTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS,
       pollMs: config.pollMs ?? Number(process.env.MULTIPLAYER_POLL_MS || DEFAULT_POLL_MS),
@@ -74,16 +74,16 @@ export class T3AgentDriver implements AgentDriver {
   }
 }
 
-const { parse, explain } = createT3Runner({ spawn, bin: "", timeoutMs: 0, pollMs: 0 });
+const { parse, explain } = createT3Runner({ spawn: spawnT3, bin: "", timeoutMs: 0, pollMs: 0 });
 
 /** Why no AI can run on this computer, if so. */
 export function t3Problem(): Promise<string | null> {
-  return createT3Runner({ spawn, bin: process.env.T3_BIN ?? "t3", timeoutMs: 0, pollMs: 0 }).check();
+  return createT3Runner({ spawn: spawnT3, bin: process.env.T3_BIN ?? "t3", timeoutMs: 0, pollMs: 0 }).check();
 }
 
 /** Looks for problems before anyone sends a first message. `fatal` ones can't be fixed while this runs. */
 export async function checkT3(project: string, baseDir?: string): Promise<{ fatal?: string; note?: string }> {
-  const { check, running } = createT3Runner({ spawn, bin: process.env.T3_BIN ?? "t3", timeoutMs: 0, pollMs: 0 });
+  const { check, running } = createT3Runner({ spawn: spawnT3, bin: process.env.T3_BIN ?? "t3", timeoutMs: 0, pollMs: 0 });
   const [fatal, open] = await Promise.all([check(), running(project, baseDir)]);
   if (fatal) return { fatal };
   return open ? {} : { note: "T3 Code isn't open. Open it, or your AI can't answer." };

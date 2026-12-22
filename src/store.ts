@@ -45,6 +45,18 @@ import {
   stripJoinToken
 } from "./protocol.js";
 
+/** Windows refuses while a virus scanner or backup has the old file open, which passes in no time. */
+function replaceFile(from: string, to: string): void {
+  for (let tries = 0; ; tries++) {
+    try {
+      return fs.renameSync(from, to);
+    } catch (err) {
+      if (process.platform !== "win32" || tries >= 20 || !/^(?:EPERM|EACCES|EBUSY)$/.test((err as NodeJS.ErrnoException).code ?? "")) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
+}
+
 /** Owners read all of what they agree to, so it's long enough for real messages and says when there is more. */
 const clipText = (text: string) => (text.length > 4000 ? `${text.slice(0, 4000)}… (cut off, the rest is in AI Activity)` : text);
 
@@ -290,7 +302,7 @@ export class RoomStore {
       activeTurn: record.activeTurn
     };
     fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
-    fs.renameSync(tmp, target);
+    replaceFile(tmp, target);
   }
 
   private appendMessageToDisk(roomId: string, message: Message): void {

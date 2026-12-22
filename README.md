@@ -24,11 +24,10 @@ The app opens in your browser, on a chat in your latest project. Your T3 Code pr
 Everyone needs:
 
 - [T3 Code](https://t3.codes), open and signed in to an AI
-- its `t3` command (`npx t3@latest install` if you don't have it)
 - [Node.js](https://nodejs.org) 20.3 or newer
-- macOS or Linux (on Windows, use WSL)
+- Windows, macOS or Linux
 
-**Not on the same Wi-Fi?** Install [`cloudflared`](https://developers.cloudflare.com/tunnel/downloads/) on the host's computer (`brew install cloudflared` on a Mac). Multiplayer then makes a link that works from anywhere, no account needed.
+**Not on the same Wi-Fi?** Install [`cloudflared`](https://developers.cloudflare.com/tunnel/downloads/) on the host's computer (`brew install cloudflared` on a Mac, `winget install Cloudflare.cloudflared` on Windows). Multiplayer then makes a link that works from anywhere, no account needed.
 
 ## How it works
 

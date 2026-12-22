@@ -1,4 +1,4 @@
-import type { ChildProcess, spawn as nodeSpawn } from "node:child_process";
+import type { ChildProcess, SpawnOptions } from "node:child_process";
 import type { ModelChoice } from "./protocol.js";
 
 export interface T3Progress {
@@ -35,7 +35,7 @@ export interface T3TurnResult {
 }
 
 export interface T3RunnerDeps {
-  spawn: typeof nodeSpawn;
+  spawn: (bin: string, args: string[], options: SpawnOptions) => ChildProcess;
   bin: string;
   timeoutMs: number;
   /** How often to look at what the AI is doing. 0 turns live progress off. */
@@ -349,7 +349,7 @@ export function createT3Runner(deps: T3RunnerDeps) {
   const explain = (error: unknown): string => {
     const raw = error instanceof Error ? error.message : String(error);
     if (/ENOENT/.test(raw)) {
-      return "The t3 command wasn't found on this computer. Run `npx t3@latest install`, then try again.";
+      return "T3 Code wasn't found on this computer. Get it from t3.codes, open it once, then try again.";
     }
     if (/modelSelection|default model/i.test(raw)) {
       return "T3 Code doesn't know which AI to use yet. Send one message in T3 Code itself, then try again.";

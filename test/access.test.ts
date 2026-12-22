@@ -9,6 +9,7 @@ import { ClientError, RoomClient } from "../src/client.js";
 import { AccessInfo, RoomEvent } from "../src/protocol.js";
 import { RoomServer } from "../src/server.js";
 import { AgentDriver } from "../src/t3-driver.js";
+import { alwaysSays, fakeT3 } from "./fake-t3.js";
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => {
@@ -350,18 +351,17 @@ describe("Other websites", () => {
   });
 });
 
-describe("The command a teammate pastes", { skip: process.platform === "win32" }, () => {
+describe("The command a teammate pastes", () => {
   it("asks once, waits for the host, and needs no asking the next time", async () => {
     const { room, host, url } = await setup();
     const { inviteToken } = await host.getAccess(room.id);
     const dir = tempDir();
-    const fakeT3 = path.join(dir, "t3");
-    fs.writeFileSync(fakeT3, "#!/bin/sh\ncat >/dev/null\necho '[]'\n", { mode: 0o755 });
+    const bin = fakeT3(dir, alwaysSays("[]"));
     const script = await (await fetch(`${url}/join/${room.id}?token=${inviteToken}&noOpen=1`)).text();
     const run = () => {
       const child = spawn(process.execPath, ["-"], {
         cwd: dir,
-        env: { ...process.env, T3_BIN: fakeT3, MULTIPLAYER_USER: "Leo", MULTIPLAYER_KEYS_FILE: path.join(dir, "keys.json") }
+        env: { ...process.env, T3_BIN: bin, MULTIPLAYER_USER: "Leo", MULTIPLAYER_KEYS_FILE: path.join(dir, "keys.json") }
       });
       const said = { out: "", exited: false };
       child.stdout.on("data", (d) => (said.out += d));
@@ -401,7 +401,7 @@ describe("The command a teammate pastes", { skip: process.platform === "win32" }
     child.stdin.end(script);
     const code = await new Promise((r) => child.on("close", r));
     assert.equal(code, 1);
-    assert.match(out, /npx t3@latest install/);
+    assert.match(out, /T3 Code wasn't found on this computer/);
     assert.deepEqual((await host.getAccess(room.id)).requests, []);
   });
 });

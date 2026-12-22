@@ -7,6 +7,7 @@ export type { JoinScriptConfig } from "./join-main.js";
 const MODULES = [
   "protocol",
   "client",
+  "command",
   "projects",
   "t3-run",
   "t3-driver",

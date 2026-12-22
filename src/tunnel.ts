@@ -8,21 +8,16 @@ export interface TunnelHandle {
   close(): Promise<void>;
 }
 
-export function detectLanIp(): string | null {
-  const ifaces = os.networkInterfaces();
-  const candidates: string[] = [];
-  for (const [name, list] of Object.entries(ifaces)) {
-    if (!list) continue;
-    for (const addr of list) {
-      if (addr.family !== "IPv4" || addr.internal) continue;
-      // Prefer primary Wi-Fi / Ethernet interfaces over virtual adapters
-      if (/^(en0|eth0|wlan0)$/i.test(name)) {
-        return addr.address;
-      }
-      candidates.push(addr.address);
-    }
-  }
-  return candidates[0] ?? null;
+/** The address teammates on the same Wi-Fi can reach, rather than one of a virtual machine or VPN. */
+export function detectLanIp(ifaces = os.networkInterfaces()): string | null {
+  const rank = (name: string) =>
+    /^(?:en0|eth0|wlan0|wlp\w+|wi-?fi|wlan)$/i.test(name) ? 0 : /^(?:enp\w+|ethernet)$/i.test(name) ? 1 : /virtual|vethernet|vmware|vbox|wsl|docker|^(?:br-|bridge|utun|tun|tap|veth)/i.test(name) ? 3 : 2;
+  const found = Object.entries(ifaces).flatMap(([name, list]) =>
+    (list ?? [])
+      .filter((addr) => addr.family === "IPv4" && !addr.internal && !addr.address.startsWith("169.254."))
+      .map((addr) => ({ address: addr.address, rank: rank(name) }))
+  );
+  return found.sort((a, b) => a.rank - b.rank)[0]?.address ?? null;
 }
 
 export function detectUserFirstName(): string {
@@ -57,7 +52,8 @@ export function openBrowser(url: string): void {
     if (process.platform === "darwin") {
       spawn("open", [url], { stdio: "ignore", detached: true }).unref();
     } else if (process.platform === "win32") {
-      spawn("cmd", ["/c", "start", "", url], { stdio: "ignore", detached: true }).unref();
+      // `start` would take the & in a link for the end of a command.
+      spawn("rundll32", ["url.dll,FileProtocolHandler", url], { stdio: "ignore", detached: true }).unref();
     } else {
       spawn("xdg-open", [url], { stdio: "ignore", detached: true }).unref();
     }
@@ -125,7 +121,7 @@ export async function startCloudflaredTunnel(
       child = spawn(
         "cloudflared",
         ["tunnel", "--url", localUrl, "--no-autoupdate"],
-        { stdio: ["ignore", "pipe", "pipe"] }
+        { stdio: ["ignore", "pipe", "pipe"], windowsHide: true }
       );
     } catch {
       resolve(null);

@@ -1,7 +1,7 @@
 name: Test
 on:
   push:
-    branches: [main]
+    branches: [main, windows]
   pull_request:
 permissions:
   contents: read
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         node: [20, 22, 24]
     runs-on: ${{ matrix.os }}
     steps:
@@ -20,3 +20,32 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm ci
       - run: npm test
+
+  # Installs T3 Code the way people do and opens it.
+  windows-with-t3-code:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install and open T3 Code
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R pingdotgg/t3code -p "T3-Code-*-x64.exe" -D $env:RUNNER_TEMP
+          $installer = Get-ChildItem $env:RUNNER_TEMP -Filter "T3-Code-*-x64.exe" | Select-Object -First 1
+          Start-Process $installer.FullName -ArgumentList "/S" -Wait
+          $app = Get-ChildItem "$env:LOCALAPPDATA\Programs", $env:ProgramFiles -Filter "T3 Code*.exe" -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -First 1
+          $app.FullName
+          Start-Process $app.FullName
+          $command = "$HOME\.t3\bin\t3.cmd"
+          for ($i = 0; $i -lt 60 -and -not (Test-Path $command); $i++) { Start-Sleep 2 }
+          Get-Content $command
+          Start-Sleep 15
+      - run: npm ci
+      - run: npm run build
+      - run: node --test dist/test/real-t3.test.js
+        env:
+          MULTIPLAYER_REAL_T3: 1

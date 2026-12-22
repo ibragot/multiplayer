@@ -1,0 +1,61 @@
+import assert from "node:assert/strict";
+import { ChildProcess, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { MultiplayerApp } from "../src/app.js";
+import { t3Command } from "../src/command.js";
+import { createProject, listProjects } from "../src/projects.js";
+import { checkT3, explainT3Error, T3AgentDriver } from "../src/t3-driver.js";
+
+/** Needs T3 Code installed and open, and adds a project to it, so only GitHub's throwaway computers run it. */
+const enabled = process.env.MULTIPLAYER_REAL_T3 === "1";
+
+describe("With the real T3 Code", { skip: !enabled && "needs MULTIPLAYER_REAL_T3=1" }, () => {
+  const cleanup: Array<() => unknown> = [];
+  after(async () => {
+    while (cleanup.length > 0) await cleanup.pop()!();
+  });
+
+  it("finds its command, the running app and its projects", async () => {
+    console.log(t3Command());
+    const made = await createProject("Real try 100% & more");
+    assert.deepEqual(await checkT3(made.path), {});
+    const project = (await listProjects()).find((p) => p.path === made.path);
+    if (Number(process.versions.node.split(".")[0]) >= 24) assert.equal(project?.title, "Real try 100% & more");
+    else assert.ok(project);
+  });
+
+  it("asks an AI, or says why it can't", async () => {
+    const [project] = await listProjects();
+    const driver = new T3AgentDriver();
+    const answer = await driver.start({ project: project!.path, title: "Say hi & %PATH%", message: "Say hi. ünï" }).then(
+      (r) => r.text,
+      (err: unknown) => explainT3Error(err)
+    );
+    console.log(`Answer: ${answer}`);
+    assert.doesNotMatch(answer, /wasn't found|ENOENT|EINVAL|isn't open/);
+  });
+
+  it("opens the app on a project", async () => {
+    const [project] = await listProjects();
+    const app = await MultiplayerApp.start({ port: 0, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "mp-real-")), localOnly: true });
+    cleanup.push(() => app.close());
+    const room = await app.openProject(project!.path);
+    assert.ok(room.roomId);
+    assert.match(await (await fetch(app.url)).text(), /<title>/);
+  });
+
+  it("starts from the command line", async () => {
+    const child: ChildProcess = spawn(process.execPath, [fileURLToPath(new URL("../src/bin.js", import.meta.url)), "--no-open", "--local", "--port", "4399"], { stdio: ["ignore", "pipe", "pipe"] });
+    cleanup.push(() => child.kill());
+    let out = "";
+    child.stdout!.on("data", (d) => (out += d));
+    child.stderr!.on("data", (d) => (out += d));
+    for (let i = 0; i < 100 && !/127\.0\.0\.1:4399|localhost:4399/.test(out); i++) await new Promise((r) => setTimeout(r, 200));
+    console.log(out.replace(/app=[^&\s]+/g, "app=…"));
+    assert.match(out, /:4399/);
+  });
+});
