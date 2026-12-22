@@ -98,7 +98,10 @@ function renderMarkdown(raw) {
   const stash = [];
   const keep = (html) => `\u0000${stash.push(html) - 1}\u0000`;
 
-  let text = String(raw ?? "").replace(/\u0000/g, "");
+  let text = String(raw ?? "")
+    .replace(/\u0000/g, "")
+    // The details of a task are for the AI that does it. People find them by clicking the task.
+    .replace(/^(Assigned @[^:\n]+: )(.+)$/gm, (_m, who, task) => who + headline(task));
   text = text.replace(/```[^\n`]*\n?([\s\S]*?)```/g, (_m, code) => {
     const body = escapeHtml(code.replace(/\n$/, ""));
     const button = `<button class="icon-btn icon-btn-sm" type="button" data-copy-code aria-label="Copy code" title="Copy">${icon("copy")}</button>`;
@@ -529,9 +532,11 @@ function renderAttention() {
       ${question.threadUrl ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(question.threadUrl)}" target="_blank" rel="noopener noreferrer">Answer in T3 Code</a>` : ""}`;
   } else if (ask) {
     const news = ask.kind === "news";
+    const title = headline(ask.text);
+    const details = title.endsWith("…") ? ask.text : ask.text.slice(title.length).replace(/^[\s.!?:;|–—]+/, "");
     const what =
       ask.kind === "task"
-        ? `<strong>${escapeHtml(ask.from)} wants your AI to:</strong> ${inlineCode(ask.text)}`
+        ? `<strong>${escapeHtml(ask.from)} wants your AI to:</strong> ${inlineCode(title)}${details ? `<span class="ask-details">${inlineCode(details)}</span>` : ""}`
         : news
           ? `<strong>${inlineCode(ask.text)}</strong> Should your AI look at it and plan what's next?`
           : `<strong>${escapeHtml(ask.from)} wrote to your AI:</strong> ${inlineCode(ask.text)}`;
@@ -645,12 +650,19 @@ function renderChatState(tab, unread) {
 
 const inlineCode = (text) => escapeHtml(text).replace(/`([^`]+)`/g, "<code>$1</code>");
 
+/** AIs write a task as a title followed by details. This is the title, same rule as the server's. */
+function headline(task) {
+  const text = task.trim();
+  const first = /^(.{3,90}?)(?:[.!?:;](?=\s|$)|\n|\s+[|–—]\s)/s.exec(text)?.[1] ?? text;
+  return first.length > 90 ? `${first.slice(0, 88).replace(/\s+\S*$/, "")}…` : first;
+}
+
 const plain = (text) => escapeHtml(String(text).replace(/[`*#]/g, ""));
 
 /** What an AI is up to, in one or two lines. */
 function describeAgent(agent) {
   const open = openTasksFor(agent).sort((a, b) => (b.status === "in_progress") - (a.status === "in_progress"));
-  const title = open[0] ? escapeHtml(open[0].title) : "";
+  const title = open[0] ? plain(headline(open[0].title)) : "";
   if (!isOnline(agent)) return "Offline";
   if (isWorking(agent)) {
     const activity = agent.activity;
@@ -1019,9 +1031,9 @@ function renderTask(item) {
   const label = item.status === "in_progress" ? "Continue" : "Start";
   return `
     <div class="task" data-status="${escapeHtml(item.status)}">
-      <button class="task-mark" type="button" data-task-toggle="${id}" aria-label="${item.status === "done" ? "Mark as not done" : "Mark as done"}: ${escapeHtml(item.title)}" title="${item.status === "done" ? "Mark as not done" : "Mark as done"}"><span>${icon("check")}</span></button>
-      <button class="task-text" type="button" data-task-edit="${id}" title="Edit task">
-        <span class="task-title">${inlineCode(item.title)}</span>
+      <button class="task-mark" type="button" data-task-toggle="${id}" aria-label="${item.status === "done" ? "Mark as not done" : "Mark as done"}: ${escapeHtml(headline(item.title))}" title="${item.status === "done" ? "Mark as not done" : "Mark as done"}"><span>${icon("check")}</span></button>
+      <button class="task-text" type="button" data-task-edit="${id}" title="${headline(item.title) === item.title.trim() ? "Edit task" : escapeHtml(item.title)}">
+        <span class="task-title">${inlineCode(headline(item.title))}</span>
         ${waiting ? `<span class="task-state">Waiting for ${waiting.id === getMyAgent()?.id ? "you" : escapeHtml(ownerOf(waiting))} to agree</span>` : ""}
         ${item.status === "in_progress" ? `<span class="task-state">${isWorking(agent) ? "In progress" : "Started"}</span>` : ""}
       </button>

@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import type { ModelChoice } from "./protocol.js";
+import { listProjects } from "./projects.js";
 import { T3Progress, T3TurnResult, createT3Runner } from "./t3-run.js";
 
 export interface StartThreadOptions {
@@ -51,7 +52,8 @@ export class T3AgentDriver implements AgentDriver {
       spawn,
       bin: config.t3Bin ?? process.env.T3_BIN ?? "t3",
       timeoutMs: config.defaultTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS,
-      pollMs: config.pollMs ?? Number(process.env.MULTIPLAYER_POLL_MS || DEFAULT_POLL_MS)
+      pollMs: config.pollMs ?? Number(process.env.MULTIPLAYER_POLL_MS || DEFAULT_POLL_MS),
+      projects: async (baseDir) => (await listProjects(baseDir)).map((p) => p.path)
     });
   }
 

@@ -125,6 +125,18 @@ describe("Only its owner prompts an AI", () => {
     assert.deepEqual(turns.map((t) => t.participantId), [maya.ai.id, leo.ai.id]);
   });
 
+  it("ticks off the lead's own work when it says the goal is reached, and nobody else's", async () => {
+    const { id, maya, turns, tasks } = await setup();
+    await maya.client.createTask(id, { assignedById: maya.ai.id, assigneeName: "Maya's AI", title: "Hero" });
+    await maya.client.createTask(id, { assignedById: maya.ai.id, assigneeName: "Leo's AI", title: "Schedule" });
+    const [hero] = await tasks();
+    await maya.client.triggerTurn(id, { participantId: maya.ai.id, taskIds: [hero!.id], requestedById: maya.person.id });
+    await waitFor(() => turns.length === 1);
+    await maya.client.postMessage(id, { senderId: maya.ai.id, text: "All merged.", done: true });
+    await waitFor(async () => (await tasks())[0]!.status === "done");
+    assert.equal((await tasks())[1]!.status, "todo");
+  });
+
   it("holds for every way of taking turns", async () => {
     for (const policy of ["free", "round-robin", "mention-or-broadcast"] as const) {
       const { id, maya, leo, turns, asks } = await setup(policy);

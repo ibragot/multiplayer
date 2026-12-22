@@ -35,6 +35,7 @@ import {
   UpdateTaskRequest,
   ALREADY_ANSWERED,
   hasGoal,
+  headline,
   sameOwner,
   stripJoinToken
 } from "./protocol.js";
@@ -93,7 +94,7 @@ const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_EVENT_LOG = 500;
 /** Tools rewrite these, so two people changing them is normal. */
 const GENERATED_FILE = /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|[^/]+\.lockb?|pnpm-lock\.yaml|go\.sum|\.DS_Store)$/;
-export const SERVER_VERSION = "0.3.0"; // same as package.json
+export const SERVER_VERSION = "0.3.1"; // same as package.json
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -658,13 +659,13 @@ export class RoomServer {
 
     if (!agree) {
       if (ask.kind === "news") return null;
-      this.postSystemMessage(roomId, `${owner} said no to ${ask.from}: ${ask.text}`, "system", { aside: true, participantId: agent.id });
+      this.postSystemMessage(roomId, `${owner} said no to ${ask.from}: ${ask.taskId ? headline(ask.text) : ask.text}`, "system", { aside: true, participantId: agent.id });
       if (ask.taskId) {
         this.emit(roomId, "task.updated", this.store.updateTask(roomId, ask.taskId, { assigneeId: null, status: "todo" }));
         this.emitArtifact(roomId);
         const room = this.store.getRoom(roomId);
         if (room.status === "open" && room.turnPolicy === "lead" && this.resolveLeadAgent(room, this.store.getParticipants(roomId))?.id !== agent.id) {
-          this.reportToLead(roomId, 0, agent, `${owner} doesn't want ${agent.name} to do "${ask.text}"`);
+          this.reportToLead(roomId, 0, agent, `${owner} doesn't want ${agent.name} to do "${headline(ask.text)}"`);
         }
       }
       return null;
@@ -674,7 +675,7 @@ export class RoomServer {
     let reason: string;
     if (ask.taskId) {
       this.startTasks(roomId, agent, [ask.taskId]);
-      this.postSystemMessage(roomId, `${owner} agreed: ${agent.name} takes on "${ask.text}"`, "system", { aside: true, participantId: agent.id });
+      this.postSystemMessage(roomId, `${owner} agreed: ${agent.name} takes on "${headline(ask.text)}"`, "system", { aside: true, participantId: agent.id });
       reason = `${ask.from} asked for this and ${owner} agreed: ${ask.text}. Do the work, then report back with \`[COMPLETE: task title]\``;
     } else if (ask.kind === "message") {
       reason = `${ask.from} wrote to you and ${owner} agreed that you deal with it: ${ask.text}`;
@@ -744,6 +745,10 @@ export class RoomServer {
     if (lead && sender.id === lead.id) {
       if (sender.status === "done") {
         if (rt.busy.size === 0) {
+          // It can't have reached the goal with its own work half done; it just didn't tick it off.
+          const own = this.store.openTasksFor(roomId, lead).filter((t) => t.status === "in_progress");
+          for (const task of own) this.emit(roomId, "task.updated", this.store.updateTask(roomId, task.id, { status: "done" }));
+          if (own.length > 0) this.emitArtifact(roomId);
           this.pauseRoom(roomId, `${lead.name} says the goal is reached.`, "consensus");
         } else {
           // Others are still working, so it isn't over yet. The lead hears from them first.
@@ -1138,7 +1143,7 @@ export class RoomServer {
       this.dropAsks(roomId, (a) => tasks.some((t) => t.id === a.taskId));
       if (tasks.length === 0) throw new StoreError(404, "Those tasks are already done or belong to someone else.");
       const titles = tasks.map((t) => t.title).join("; ");
-      this.postSystemMessage(roomId, `${who} started ${target.name} on: ${titles}`);
+      this.postSystemMessage(roomId, `${who} started ${target.name} on: ${tasks.map((t) => headline(t.title)).join("; ")}`);
       reason = `${who} asked you to work on this now: ${titles}. Do the work, then report back with \`[COMPLETE: task title]\` for each one you finish`;
     } else if (body.resume) {
       if (wasPaused) this.postSystemMessage(roomId, `${who} resumed the AIs.`);

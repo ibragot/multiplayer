@@ -40,6 +40,8 @@ export interface T3RunnerDeps {
   timeoutMs: number;
   /** How often to look at what the AI is doing. 0 turns live progress off. */
   pollMs: number;
+  /** Folders of the projects in T3 Code, latest used first. */
+  projects?: (baseDir?: string) => Promise<string[]>;
 }
 
 /** Runs T3 Code threads through the `t3` CLI and reports what the AI is doing along the way. */
@@ -229,8 +231,22 @@ export function createT3Runner(deps: T3RunnerDeps) {
     return null;
   };
 
-  /** Models used in this project before, latest first. The CLI has no list of all of them. */
+  /**
+   * Models used in this project before, latest first. The CLI has no list of all of them, so for a
+   * project nobody has chatted in yet these are the ones used in the latest other project.
+   */
   const models = async (project: string, baseDir?: string): Promise<ModelChoice[]> => {
+    const here = await modelsIn(project, baseDir);
+    if (here.length > 0) return here;
+    const others = (await deps.projects?.(baseDir).catch(() => [])) ?? [];
+    for (const other of others.filter((p) => p !== project).slice(0, 8)) {
+      const found = await modelsIn(other, baseDir);
+      if (found.length > 0) return found;
+    }
+    return [];
+  };
+
+  const modelsIn = async (project: string, baseDir?: string): Promise<ModelChoice[]> => {
     const args = ["thread", "list", ...baseArgs(baseDir), "--project", project, "--json"];
     const res = await exec(args, "", 15_000).catch(() => null);
     if (!res || res.code !== 0) return [];
@@ -334,6 +350,9 @@ export function createT3Runner(deps: T3RunnerDeps) {
     const raw = error instanceof Error ? error.message : String(error);
     if (/ENOENT/.test(raw)) {
       return "The t3 command wasn't found on this computer. Run `npx t3@latest install`, then try again.";
+    }
+    if (/modelSelection|default model/i.test(raw)) {
+      return "T3 Code doesn't know which AI to use yet. Send one message in T3 Code itself, then try again.";
     }
     if (/timed out/.test(raw)) {
       return "It took too long to answer. The work may still be running in T3 Code.";

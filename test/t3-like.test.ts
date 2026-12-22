@@ -301,4 +301,22 @@ else { const i = args.indexOf("--model"); console.log(JSON.stringify({ instanceI
     const err = await runner.configure("t1", { provider: "codex", model: "nope" }).catch((e: unknown) => e);
     assert.equal(runner.explain(err), "Unknown model nope");
   });
+
+  it("starts in a project nobody has chatted in with the model used last elsewhere", async () => {
+    const bin = path.join(tempDir(), "t3");
+    fs.writeFileSync(
+      bin,
+      `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[1] === "list") console.log(JSON.stringify(args.includes("/used") ? [{ providerInstanceId: "codex", model: "gpt-5" }] : []));
+else if (!args.includes("--model")) { console.error("Pass modelSelection: the project has no default model."); process.exit(1); }
+else { console.error("Thread th1"); console.log("Hello from " + args[args.indexOf("--model") + 1]); }
+`,
+      { mode: 0o755 }
+    );
+    const run = (projects: string[]) => createT3Runner({ spawn, bin, timeoutMs: 4000, pollMs: 0, projects: async () => projects });
+    assert.equal((await run(["/new", "/empty", "/used"]).turn({ project: "/new", message: "Hi" })).text, "Hello from gpt-5");
+    const never = run(["/new"]);
+    assert.match(never.explain(await never.turn({ project: "/new", message: "Hi" }).catch((e: unknown) => e)), /Send one message in T3 Code itself/);
+  });
 });

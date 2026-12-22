@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { parseAgentSpec } from "../src/cli.js";
-import { Participant, parseAgentDirectives, parseMentions } from "../src/protocol.js";
+import { Participant, headline, parseAgentDirectives, parseMentions } from "../src/protocol.js";
 import { parseT3Output } from "../src/t3-driver.js";
 
 function makeParticipant(name: string): Participant {
@@ -113,5 +113,15 @@ describe("parseT3Output", () => {
     const res = parseT3Output("Let's add /health first.\n", "Thread thr_789\n");
     assert.equal(res.threadId, "thr_789");
     assert.equal(res.text, "Let's add /health first.");
+  });
+});
+
+describe("Task titles", () => {
+  it("are the first sentence of what the lead wrote", () => {
+    assert.equal(headline("Build the schedule section. Your files: schedule.js only."), "Build the schedule section");
+    assert.equal(headline("Profile page, in `profile/`"), "Profile page, in `profile/`");
+    assert.equal(headline("Schedule section | Your files are a.css"), "Schedule section");
+    assert.equal(headline("Move to v1.2 of the API"), "Move to v1.2 of the API");
+    assert.ok(headline("word ".repeat(60)).length <= 90);
   });
 });

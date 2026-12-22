@@ -1,4 +1,5 @@
 import { ChildProcess, execFileSync, spawn } from "node:child_process";
+import dns from "node:dns";
 import os from "node:os";
 
 export interface TunnelHandle {
@@ -84,6 +85,32 @@ export function isCommandAvailable(bin: string): boolean {
   }
 }
 
+/**
+ * cloudflared names its address a few seconds before that exists. Whoever opens it too early is told
+ * there's no such address, and their computer or router remembers that for minutes. So this asks the
+ * name servers in charge of it, which nobody else's lookups go through, and gives up quietly.
+ */
+export async function addressExists(host: string, timeoutMs = 40_000): Promise<boolean> {
+  const end = Date.now() + timeoutMs;
+  const resolver = new dns.promises.Resolver({ timeout: 2000, tries: 1 });
+  try {
+    const names = await resolver.resolveNs(host.split(".").slice(-2).join("."));
+    resolver.setServers((await Promise.all(names.slice(0, 2).map((n) => resolver.resolve4(n)))).flat());
+  } catch {
+    return false; // this network only lets its own name servers be asked
+  }
+  let failures = 0;
+  while (Date.now() < end && failures < 3) {
+    try {
+      if ((await resolver.resolve4(host)).length > 0) return true;
+    } catch (err) {
+      if (!["ENOTFOUND", "ENODATA"].includes((err as NodeJS.ErrnoException).code ?? "")) failures++;
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return false;
+}
+
 export async function startCloudflaredTunnel(
   localUrl: string,
   timeoutMs = 15_000
@@ -141,10 +168,10 @@ export async function startCloudflaredTunnel(
       if (match) {
         settled = true;
         clearTimeout(timer);
-        resolve({
-          publicUrl: match[0],
-          provider: "cloudflared",
-          close: cleanup
+        const tunnel: TunnelHandle = { publicUrl: match[0], provider: "cloudflared", close: cleanup };
+        void addressExists(new URL(match[0]).hostname).then(async (exists) => {
+          if (!exists) await new Promise((r) => setTimeout(r, 5000)); // couldn't tell, but it usually exists by then
+          resolve(tunnel);
         });
       }
     };
