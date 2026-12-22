@@ -12,7 +12,7 @@ import { sanitizeT3Theme } from "../src/store.js";
 import { readT3Theme, t3LocalStorageDirs } from "../src/t3-theme.js";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mp-theme-"));
-after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10 }));
+after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {

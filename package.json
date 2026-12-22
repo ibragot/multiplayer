@@ -35,7 +35,7 @@
   "scripts": {
     "build": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && cd dist && node --test",
+    "test": "npm run build && node -e \"process.exitCode=child_process.spawnSync(process.execPath,['--test',...fs.readdirSync('dist/test').filter(f=>f.endsWith('.test.js')).map(f=>'dist/test/'+f)],{stdio:'inherit'}).status??1\"",
     "start": "npm run build && node dist/src/bin.js",
     "prepack": "npm run build"
   },

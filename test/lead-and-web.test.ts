@@ -10,6 +10,7 @@ import { PublicRoom, parseAgentDirectives } from "../src/protocol.js";
 import { RoomServer } from "../src/server.js";
 import { AgentDriver, AgentTurnResult, SendThreadOptions, StartThreadOptions } from "../src/t3-driver.js";
 import { alwaysSays, fakeT3 } from "./fake-t3.js";
+import { removeDir } from "./remove-dir.js";
 
 const servers: RoomServer[] = [];
 const workers: AgentWorker[] = [];
@@ -319,7 +320,7 @@ describe("Zero-install 1-line /join/:roomId script (curl | node)", () => {
       }, process.platform === "win32" ? 45_000 : undefined);
     } finally {
       if (child.exitCode === null) child.kill("SIGKILL");
-      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10 });
+      await removeDir(tmpDir);
     }
   });
 });

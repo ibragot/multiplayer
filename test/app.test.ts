@@ -9,6 +9,7 @@ import { AppOptions, MultiplayerApp, findRunningApp, parseInviteLink } from "../
 import { RoomClient } from "../src/client.js";
 import { createProject, listFolders, listProjects, projectAt } from "../src/projects.js";
 import { fakeT3 } from "./fake-t3.js";
+import { removeDir } from "./remove-dir.js";
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => {
@@ -16,7 +17,7 @@ afterEach(async () => {
 });
 
 const shared = fs.mkdtempSync(path.join(os.tmpdir(), "mp-app-"));
-process.on("exit", () => fs.rmSync(shared, { recursive: true, force: true, maxRetries: 10 }));
+process.on("exit", () => fs.rmSync(shared, { recursive: true, force: true }));
 // Stands in for the t3 command: writes down what it was asked to do. Set up before anything
 // else rather than in a hook, so no test can ever reach the real one.
 const bin = fakeT3(
@@ -31,7 +32,7 @@ Object.assign(process.env, { T3_BIN: bin, MULTIPLAYER_KEYS_FILE: path.join(share
 
 function tempDir(): string {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mp-app-")));
-  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
+  cleanup.push(() => removeDir(dir));
   return dir;
 }
 

@@ -8,6 +8,7 @@ import { openBoard } from "../src/board.js";
 import { readCmdFile, spawnT3, t3Command } from "../src/command.js";
 import { detectLanIp } from "../src/tunnel.js";
 import { fakeT3 } from "./fake-t3.js";
+import { removeDir } from "./remove-dir.js";
 
 const windows = process.platform === "win32";
 const cleanup: Array<() => Promise<unknown> | unknown> = [];
@@ -17,7 +18,7 @@ afterEach(async () => {
 
 function tempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mp wïn-")); // the space and the ï are on purpose
-  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
+  cleanup.push(() => removeDir(dir));
   return dir;
 }
 

@@ -10,6 +10,7 @@ import { AccessInfo, RoomEvent } from "../src/protocol.js";
 import { RoomServer } from "../src/server.js";
 import { AgentDriver } from "../src/t3-driver.js";
 import { alwaysSays, fakeT3 } from "./fake-t3.js";
+import { removeDir } from "./remove-dir.js";
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => {
@@ -27,7 +28,7 @@ async function waitFor(check: () => Promise<boolean> | boolean, timeoutMs = 15_0
 
 function tempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mp-access-"));
-  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
+  cleanup.push(() => removeDir(dir));
   return dir;
 }
 

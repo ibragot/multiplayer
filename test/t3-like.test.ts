@@ -13,6 +13,7 @@ import { AgentDriver, AgentTurnResult, SendThreadOptions, StartThreadOptions } f
 import { spawnT3 } from "../src/command.js";
 import { createT3Runner } from "../src/t3-run.js";
 import { fakeT3 } from "./fake-t3.js";
+import { removeDir } from "./remove-dir.js";
 
 const cleanup: Array<() => Promise<unknown> | unknown> = [];
 afterEach(async () => {
@@ -30,7 +31,7 @@ async function waitFor(check: () => Promise<boolean> | boolean, timeoutMs = 15_0
 
 function tempDir(): string {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mp-t3-")));
-  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
+  cleanup.push(() => removeDir(dir));
   return dir;
 }
 
