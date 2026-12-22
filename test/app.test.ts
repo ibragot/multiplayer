@@ -4,7 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { after, afterEach, before, describe, it } from "node:test";
+import { afterEach, describe, it } from "node:test";
 import { AppOptions, MultiplayerApp, findRunningApp, parseInviteLink } from "../src/app.js";
 import { RoomClient } from "../src/client.js";
 import { createProject, listFolders, listProjects, projectAt } from "../src/projects.js";
@@ -14,27 +14,21 @@ afterEach(async () => {
   while (cleanup.length > 0) await cleanup.pop()!();
 });
 
-const saved = { ...process.env };
-let shared = "";
-before(() => {
-  shared = fs.mkdtempSync(path.join(os.tmpdir(), "mp-app-"));
-  // Stands in for the t3 command: writes down what it was asked to do.
-  const bin = path.join(shared, "t3.mjs");
-  fs.writeFileSync(
-    bin,
-    `#!/usr/bin/env node
+const shared = fs.mkdtempSync(path.join(os.tmpdir(), "mp-app-"));
+process.on("exit", () => fs.rmSync(shared, { recursive: true, force: true }));
+// Stands in for the t3 command: writes down what it was asked to do. Set up before anything
+// else rather than in a hook, so no test can ever reach the real one.
+const bin = path.join(shared, "t3.mjs");
+fs.writeFileSync(
+  bin,
+  `#!/usr/bin/env node
 import fs from "node:fs";
 fs.appendFileSync(${JSON.stringify(path.join(shared, "calls"))}, JSON.stringify(process.argv.slice(2)) + "\\n");
 console.log(process.argv[2] === "thread" ? "[]" : "0.1.16");
 `,
-    { mode: 0o755 }
-  );
-  Object.assign(process.env, { T3_BIN: bin, MULTIPLAYER_KEYS_FILE: path.join(shared, "keys.json"), MULTIPLAYER_USER: "Maya" });
-});
-after(() => {
-  process.env = saved;
-  fs.rmSync(shared, { recursive: true, force: true });
-});
+  { mode: 0o755 }
+);
+Object.assign(process.env, { T3_BIN: bin, MULTIPLAYER_KEYS_FILE: path.join(shared, "keys.json"), MULTIPLAYER_USER: "Maya" });
 
 function tempDir(): string {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mp-app-")));
