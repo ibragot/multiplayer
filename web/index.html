@@ -210,10 +210,6 @@
             <textarea id="tab-composer-input" rows="1" aria-label="Message your AI"></textarea>
             <div class="composer-bar">
               <select id="select-model" class="model-select" aria-label="Model" title="Model for this chat" hidden></select>
-              <button id="btn-auto-accept" class="switch" type="button" role="switch" title="When on, your AI starts tasks from the lead without asking you first">
-                <span class="switch-track" aria-hidden="true"></span>
-                <span>Auto-run lead's tasks</span>
-              </button>
               <button id="btn-work-assigned" class="btn btn-quiet btn-sm" type="button" hidden></button>
               <button id="btn-tab-send" class="send" type="submit" aria-label="Send" title="Send (Enter)">
                 <svg class="i"><use href="#i-up" /></svg>
@@ -333,6 +329,7 @@
           <span>Who does it?</span>
           <select id="task-assignee"></select>
         </label>
+        <p id="task-ask-note" class="dialog-note" hidden></p>
         <div class="dialog-actions">
           <button id="btn-task-save" class="btn btn-quiet" type="submit" value="save">Add</button>
           <button id="btn-task-start" class="btn btn-primary" type="submit" value="start">Add and start</button>

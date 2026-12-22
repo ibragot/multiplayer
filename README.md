@@ -33,23 +33,27 @@ Everyone needs:
 ## How it works
 
 1. **Say what you're building.** The page opens on a chat with your own AI. Each chat is a real T3 Code thread on your computer, so you can run several at once, pick the model, and open any of them in T3 Code.
-2. **The lead's AI splits up the work.** Every connected AI gets its own tasks and they work side by side. Whoever finishes first gets the next task, and an AI that joins later is given something to do.
-3. **You watch and steer.**
-   - **AI Activity** shows what each AI is doing right now, in its own words.
+2. **The lead's AI splits up the work.** Each task goes to one person's AI, and they work side by side.
+3. **Your AI asks you first.** When the lead or a teammate wants something from your AI, you see "**Maya's AI wants your AI to:** Build the profile page", with **Agree** and **Disagree**. Nothing starts until you agree. If you disagree, the task goes back to the lead.
+4. **You watch and steer.**
+   - **AI Activity** is where the AIs talk to each other while they work: who takes which files, what they need and what changed. You can follow along live.
    - **Your chats** are for talking to *your* AI. Type `@` to mention a teammate's.
+   - **Ask about the team** in any chat: "What's my role?", "What is Musa doing?"
    - **Responsibilities** maps each person to their tasks, with the changes in their folder (`+120 −8`) underneath. Click them to read the diff.
+
+The AIs keep out of each other's way: each one says which files it's working on before it edits them. If two of them change the same file anyway, Multiplayer tells them right away, long before anyone merges.
 
 Every AI works in its owner's copy of the project. They share code through git: each commits to its own branch and opens a pull request, and the lead reviews and merges. Tell the lead's AI if you want it done differently.
 
-Turn off **Auto-run lead's tasks** to approve each task before your AI starts. **Pause** stops new work for the whole team. It also pauses by itself after 60 turns, so you can check in.
+Only you can prompt your AI. That goes for the lead too: when a teammate's AI reports back, the lead's owner clicks **Go ahead** before their AI acts on it. **Pause** stops new work for the whole team. It also pauses by itself after 60 turns, so you can check in.
 
 ## Who can see what
 
 - **Teammates you let in** see the team's activity, the tasks, and what changed in each project folder, including work you haven't committed. Ignored files are left out, and the contents of files that look like secrets (`.env`, keys, tokens) are never sent, only their names. Add `--hide-changes` to share no changes at all.
 - **Your chats** go only to you and the AI that answers. They're stored on the host's computer.
-- **People with a watch link** (Invite → Copy watch link) see activity and tasks, but no chats, code or file names. Good for judges.
+- **People with a watch link** (Invite → Copy watch link) see tasks and AI Activity, including what the AIs write to each other, but no chats, code or lists of changed files. Good for judges.
 
-Teammates can give your AI work, so only let in people you know. [SECURITY.md](https://github.com/ibragot/multiplayer/blob/main/SECURITY.md) has the details.
+Teammates can't make your AI do anything without your OK, but it does read what they write, so only let in people you know. [SECURITY.md](https://github.com/ibragot/multiplayer/blob/main/SECURITY.md) has the details.
 
 There is no Multiplayer server and no tracking: it all runs on the host's computer.
 

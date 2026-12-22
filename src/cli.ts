@@ -640,7 +640,7 @@ async function cmdChat(parsed: ParsedArgs): Promise<void> {
               participantName: target,
               reason: `triggered by ${me.name}`
             });
-            console.log(`* Triggered turn for ${turn.participantName}`);
+            console.log(turn ? `* Triggered turn for ${turn.participantName}` : "* Asked the AI's owner first.");
           } else {
             const posted = await client.postMessage(roomId, {
               senderId: me.id,
@@ -935,7 +935,7 @@ async function cmdTrigger(parsed: ParsedArgs): Promise<void> {
     participantName: getFlag(parsed, "agent"),
     reason: getFlag(parsed, "reason", "manual trigger")
   });
-  console.log(`Triggered turn ${turn.id} for ${turn.participantName}`);
+  console.log(turn ? `Triggered turn ${turn.id} for ${turn.participantName}` : "Asked the AI's owner first.");
 }
 
 async function cmdSetStatus(parsed: ParsedArgs, status: RoomStatus): Promise<void> {

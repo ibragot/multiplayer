@@ -39,8 +39,8 @@ async function setup(options: RoomServerOptions = {}, maxTurns = 0) {
   const base = new RoomClient({ serverUrl: url });
   const { room, joinToken } = await base.createRoom({ name: "Flow", task: "Ship it", turnPolicy: "lead", maxTurns });
   const client = base.withToken(joinToken);
-  const join = async (name: string, kind: "agent" | "human", autoAcceptLead?: boolean) =>
-    (await client.joinRoom(room.id, { name, kind, autoAcceptLead })).participant;
+  const join = async (name: string, kind: "agent" | "human", ownerName?: string) =>
+    (await client.joinRoom(room.id, { name, kind, ownerName })).participant;
   const post = (route: string, body: unknown, method = "POST") =>
     fetch(`${url}/rooms/${room.id}${route}`, {
       method,
@@ -139,17 +139,18 @@ describe("Lead mode runs the team side by side", () => {
 
   it("waits for approval, then starts exactly the approved tasks and reopens a paused room", async () => {
     const { client, room, join, turns, arrive } = await setup({}, 2);
-    const lead = await join("Lead", "agent");
-    const a = await join("Ana", "agent", false);
-    const human = await join("Noor", "human");
+    const lead = await join("Lead", "agent", "Noor");
+    const a = await join("Ana's AI", "agent", "Ana");
+    const human = await join("Ana", "human");
     await client.setLead(room.id, lead.id);
-    const task = await client.createTask(room.id, { assignedById: lead.id, assigneeName: "Ana", title: "API" });
-    const same = await client.createTask(room.id, { assignedById: lead.id, assigneeName: "Ana", title: "api" });
+    const task = await client.createTask(room.id, { assignedById: lead.id, assigneeName: "Ana's AI", title: "API" });
+    const same = await client.createTask(room.id, { assignedById: lead.id, assigneeName: "Ana's AI", title: "api" });
     assert.equal(same.id, task.id, "a repeated assignment is not a second task");
 
-    const said = await client.postMessage(room.id, { senderId: lead.id, text: "@Ana please." });
+    const said = await client.postMessage(room.id, { senderId: lead.id, text: "@Ana's AI please." });
     assert.equal(said.assignedTurns.length, 0);
-    assert.match((await client.getMessages(room.id)).at(-1)!.text, /Ana is waiting for/);
+    const { asks } = (await client.getSnapshot(room.id)).participants.find((p) => p.id === a.id)!;
+    assert.deepEqual(asks!.map((x) => [x.kind, x.from, x.text]), [["task", "Lead", "API"]], "one question, not two");
 
     // Out of turns: pauses, and pressing Start gives the team another batch
     await client.postMessage(room.id, { senderId: lead.id, text: "Waiting." });

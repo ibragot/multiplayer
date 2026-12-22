@@ -221,8 +221,9 @@ export class RoomClient {
     });
   }
 
-  async triggerTurn(roomId: string, input: TriggerTurnRequest = {}): Promise<TurnAssignment> {
-    const res = await this.request<{ turn: TurnAssignment }>(
+  /** Null when the AI is someone else's: then its owner is asked first. */
+  async triggerTurn(roomId: string, input: TriggerTurnRequest = {}): Promise<TurnAssignment | null> {
+    const res = await this.request<{ turn: TurnAssignment | null }>(
       "POST",
       `/rooms/${encodeURIComponent(roomId)}/trigger`,
       input
@@ -281,6 +282,11 @@ export class RoomClient {
       patch
     );
     return res.participant;
+  }
+
+  /** Whether your AI may do what someone else wants from it. */
+  async answerAsk(roomId: string, agentId: string, askId: string, agree: boolean): Promise<void> {
+    await this.request("POST", `/rooms/${encodeURIComponent(roomId)}/participants/${encodeURIComponent(agentId)}/asks/${encodeURIComponent(askId)}`, { agree });
   }
 
   async createTab(roomId: string, input: CreateTabRequest): Promise<ChatTab> {

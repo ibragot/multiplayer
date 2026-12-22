@@ -72,7 +72,7 @@ describe("Companion Web App static serving & security", () => {
     assert.match(roomHtml, /id="workspace-view"/);
     assert.match(roomHtml, /id="nav-ai-activity"/);
     assert.match(roomHtml, /id="right-panel-artifact"/);
-    assert.match(roomHtml, /id="btn-auto-accept"/);
+    assert.doesNotMatch(roomHtml, /auto-accept/);
     // Clutter removed: no Mode or Policy selectors in the Web App
     assert.doesNotMatch(roomHtml, /id="select-mode"/);
     assert.doesNotMatch(roomHtml, /id="select-policy"/);
@@ -291,7 +291,7 @@ echo '{"threadId":"fake_thr_42","text":"Hello from zero-install Friend AI! [DONE
     );
 
     const child = spawn(process.execPath, ["-"], {
-      env: { ...process.env, T3_BIN: fakeT3, MULTIPLAYER_NO_OPEN: "1" },
+      env: { ...process.env, T3_BIN: fakeT3, MULTIPLAYER_NO_OPEN: "1", MULTIPLAYER_KEYS_FILE: path.join(tmpDir, "keys.json") },
       stdio: ["pipe", "pipe", "pipe"]
     });
     child.stdin.write(scriptSource);
@@ -331,8 +331,8 @@ echo '{"threadId":"fake_thr_42","text":"Hello from zero-install Friend AI! [DONE
   });
 });
 
-describe("Personal chat tabs, Responsibilities Artifact & autoAcceptLead gating", () => {
-  it("keeps private AI Q&A in personal tabs, updates Responsibilities Artifact on assignment, and respects autoAcceptLead=false", async () => {
+describe("Personal chat tabs and the Responsibilities Artifact", () => {
+  it("keeps private AI Q&A in personal tabs, updates Responsibilities Artifact on assignment, and asks the owner before a task from the lead", async () => {
     const server = new RoomServer({ host: "127.0.0.1", port: 0, dataDir: null });
     servers.push(server);
     const { url } = await server.listen();
@@ -374,7 +374,6 @@ describe("Personal chat tabs, Responsibilities Artifact & autoAcceptLead gating"
       name: "Alex's AI",
       ownerName: "Alex",
       role: "Frontend",
-      autoAcceptLead: false, // Alex wants manual approval before his AI runs Lead tasks!
       project: ".",
       driver: alexDriver
     });
@@ -415,9 +414,9 @@ describe("Personal chat tabs, Responsibilities Artifact & autoAcceptLead gating"
       return s.tasks.length === 1;
     });
 
-    // Give a brief moment to verify Alex's AI does NOT auto-run while autoAcceptLead=false
+    // Give a brief moment to verify Alex's AI doesn't start by itself
     await new Promise((r) => setTimeout(r, 80));
-    assert.equal(alexCalled, 0, "Alex's AI should wait when autoAcceptLead is false");
+    assert.equal(alexCalled, 0, "Alex's AI waits for Alex");
 
     // Verify Responsibilities Artifact lists both Noureldin (Lead) and Alex with the assigned task!
     snap = await client.getSnapshot(room.id);
@@ -441,9 +440,7 @@ describe("Personal chat tabs, Responsibilities Artifact & autoAcceptLead gating"
       return entry?.items[0]?.status === "done";
     });
     assert.equal(alexCalled, 1);
-
-    // Verify Alex can toggle autoAcceptLead ON via PATCH /participants/:pid
-    const updatedAlex = await client.updateParticipant(room.id, pAlex.id, { autoAcceptLead: true });
-    assert.equal(updatedAlex.autoAcceptLead, true);
+    // It's done, so there is nothing left to ask.
+    assert.equal((await client.getSnapshot(room.id)).participants.find((p) => p.id === pAlex.id)!.asks, undefined);
   });
 });

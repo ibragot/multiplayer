@@ -240,7 +240,7 @@ describe("Sharing the theme with the room", () => {
     });
     const script = await (await fetch(`${url}/join/${r.id}?token=${joinToken}&noOpen=1`)).text();
     const child = spawn(process.execPath, ["-"], {
-      env: { ...process.env, T3_BIN: process.execPath, MULTIPLAYER_NO_OPEN: "1", MULTIPLAYER_T3_STORAGE: dir },
+      env: { ...process.env, T3_BIN: process.execPath, MULTIPLAYER_NO_OPEN: "1", MULTIPLAYER_T3_STORAGE: dir, MULTIPLAYER_KEYS_FILE: path.join(dir, "keys.json") },
       stdio: ["pipe", "ignore", "inherit"]
     });
     cleanups.push(() => void child.kill("SIGKILL"));

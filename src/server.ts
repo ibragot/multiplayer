@@ -16,6 +16,8 @@ import {
   MessageMetadata,
   ChatTab,
   Participant,
+  AnswerAskRequest,
+  OwnerAsk,
   PutChangesRequest,
   PostMessageRequest,
   PostTabMessageRequest,
@@ -31,7 +33,9 @@ import {
   UpdateRoomRequest,
   UpdateTabRequest,
   UpdateTaskRequest,
+  ALREADY_ANSWERED,
   hasGoal,
+  sameOwner,
   stripJoinToken
 } from "./protocol.js";
 import { renderJoinScript } from "./join-script.js";
@@ -87,7 +91,9 @@ interface RoomRuntime {
 export const TURN_BATCH = 60;
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_EVENT_LOG = 500;
-export const SERVER_VERSION = "0.2.0"; // same as package.json
+/** Tools rewrite these, so two people changing them is normal. */
+const GENERATED_FILE = /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|[^/]+\.lockb?|pnpm-lock\.yaml|go\.sum|\.DS_Store)$/;
+export const SERVER_VERSION = "0.3.0"; // same as package.json
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -164,7 +170,11 @@ function watchedParticipant(p: Participant): Participant {
 }
 
 function watchedMessage({ senderMachine: _machine, metadata, ...message }: Message): Message {
-  return { ...message, metadata: metadata && { ...metadata, threadId: undefined } };
+  return {
+    ...message,
+    ...(metadata?.overlap ? { text: "Two AIs changed the same files." } : {}),
+    metadata: metadata && { ...metadata, threadId: undefined, overlap: undefined }
+  };
 }
 
 function eventFor(access: Access, event: RoomEvent, audience?: Audience): RoomEvent | null {
@@ -173,7 +183,7 @@ function eventFor(access: Access, event: RoomEvent, audience?: Audience): RoomEv
     return isTeam && audience.includes(scopeOf(access)) ? event : null;
   }
   if (access.role !== "watcher") return event;
-  if (event.type === "turn.assigned") return null;
+  if (event.type === "turn.assigned" || event.type.startsWith("claim.")) return null;
   if (event.type === "message.created") return { ...event, data: watchedMessage(event.data as Message) };
   if (/^participant\.(?:joined|updated|left)$/.test(event.type)) {
     return { ...event, data: watchedParticipant(event.data as Participant) };
@@ -352,6 +362,11 @@ export class RoomServer {
     }
   }
 
+  /** Words count as their sender's, so nobody speaks for someone else, not even the host. */
+  private mustBe(access: Access, sender: Participant): void {
+    if (access.role === "watcher" || sender.memberId !== scopeOf(access)) throw new StoreError(403, "You can only speak for yourself or your own AI.");
+  }
+
   private accessInfo(roomId: string, access: Access): AccessInfo {
     const room = this.store.getRoom(roomId);
     const info: AccessInfo = { role: access.role, roomName: room.name };
@@ -384,6 +399,7 @@ export class RoomServer {
       ...snapshot,
       participants: snapshot.participants.map(watchedParticipant),
       messages: snapshot.messages.map(watchedMessage),
+      claims: [],
       tabs: [],
       activeTurn: null
     };
@@ -540,12 +556,15 @@ export class RoomServer {
     roomId: string,
     agent: Participant,
     seq: number,
-    reason: string
+    reason: string,
+    always = false
   ): TurnAssignment[] {
     const { busy } = this.getRuntime(roomId);
     const queued = busy.get(agent.id) ?? 0;
-    if (queued >= 2) return [];
+    if (queued >= 2 && !always) return [];
     busy.set(agent.id, queued + 1);
+    // Whatever news there is reaches it with this turn.
+    this.dropAsks(roomId, (a, p) => p.id === agent.id && a.kind === "news");
     this.wake(roomId, agent);
     return [this.assignTurn(roomId, agent, seq, reason, false)];
   }
@@ -553,7 +572,7 @@ export class RoomServer {
   private startTasks(roomId: string, agent: Participant, ids?: string[]): TaskItem[] {
     const tasks = this.store
       .openTasksFor(roomId, agent)
-      .filter((t) => (ids ? ids.includes(t.id) : t.status === "todo"));
+      .filter((t) => (ids ? ids.includes(t.id) : t.status === "todo" && !agent.asks?.some((a) => a.taskId === t.id)));
     for (const task of tasks) {
       if (task.status === "in_progress") continue;
       this.emit(roomId, "task.updated", this.store.updateTask(roomId, task.id, { status: "in_progress" }));
@@ -562,9 +581,50 @@ export class RoomServer {
     return tasks;
   }
 
-  /** Hands the lead a turn once reports stop coming in, so three AIs finishing together cost one turn. */
-  private reportToLead(roomId: string, seq: number, reason: string): TurnAssignment[] {
+  /** Asks an AI's owner whether it may do something for someone else. */
+  private askOwner(roomId: string, agent: Participant, ask: Omit<OwnerAsk, "id" | "createdAt">): void {
+    const asked = this.store.addAsk(roomId, agent.id, ask);
+    if (asked) this.emit(roomId, "participant.updated", asked);
+  }
+
+  private dropAsks(roomId: string, which: (ask: OwnerAsk, agent: Participant) => boolean): void {
+    for (const agent of this.store.dropAsks(roomId, which)) this.emit(roomId, "participant.updated", agent);
+  }
+
+  /** A task from someone else is a question to the owner until they say yes. */
+  private askAboutTask(roomId: string, task: TaskItem, by: Participant | undefined, from: string): void {
+    const agent = this.store.getParticipants(roomId).find((p) => p.kind === "agent" && this.store.openTasksFor(roomId, p).some((t) => t.id === task.id));
+    if (!agent || task.status !== "todo" || sameOwner(by, agent)) return;
+    this.askOwner(roomId, agent, { kind: "task", from, text: task.title, taskId: task.id, seq: 0 });
+  }
+
+  /**
+   * The only way from a message to an AI's turn: it starts when the message came from its owner,
+   * and otherwise the owner is asked.
+   */
+  private prompt(
+    roomId: string,
+    agent: Participant,
+    by: Participant | undefined,
+    message: { seq: number; text: string },
+    start: () => TurnAssignment[]
+  ): TurnAssignment[] {
+    if (sameOwner(by, agent)) return start();
+    this.askOwner(roomId, agent, { kind: "message", from: by?.name ?? "The team", text: message.text, seq: message.seq });
+    return [];
+  }
+
+  /**
+   * News for the lead's AI. If it comes from the lead's own side, the lead gets a turn once reports stop
+   * coming in, so three AIs finishing together cost one turn. If not, the lead's owner is asked.
+   */
+  private reportToLead(roomId: string, seq: number, by: Participant | undefined, news: string, hint = ""): TurnAssignment[] {
     const rt = this.getRuntime(roomId);
+    const now = this.resolveLeadAgent(this.store.getRoom(roomId), this.store.getParticipants(roomId));
+    if (now && !sameOwner(by, now)) {
+      this.askOwner(roomId, now, { kind: "news", from: by?.name ?? "The team", text: `${news}.`, seq });
+      return [];
+    }
     if (rt.reportTimer) clearTimeout(rt.reportTimer);
     rt.reportTimer = null;
 
@@ -572,10 +632,10 @@ export class RoomServer {
       const room = this.store.getRoom(roomId);
       const participants = this.store.getParticipants(roomId);
       const lead = this.resolveLeadAgent(room, participants);
-      if (!lead || room.status !== "open") return [];
+      if (!lead || room.status !== "open" || !sameOwner(by, lead)) return [];
       const working = participants.filter((p) => p.id !== lead.id && rt.busy.has(p.id)).map((p) => p.name);
       const rest = working.length > 0 ? `; still working: ${working.join(", ")}` : "; nobody else is working";
-      return this.assignParallel(roomId, lead, seq, `${reason}${rest}`);
+      return this.assignParallel(roomId, lead, seq, `${news}${hint}${rest}`);
     };
 
     if (rt.busy.size === 0) return deliver();
@@ -585,6 +645,45 @@ export class RoomServer {
     }, this.reportWindowMs);
     rt.reportTimer.unref();
     return [];
+  }
+
+  /** The owner said yes or no to what someone else wants from their AI. */
+  private answerAsk(roomId: string, agentId: string, askId: string, agree: boolean): TurnAssignment | null {
+    const agent = this.store.getParticipant(roomId, agentId);
+    const ask = agent?.asks?.find((a) => a.id === askId);
+    if (!agent || !ask) throw new StoreError(404, "That was already answered.");
+    if (agree && agent.status === "offline") throw new StoreError(409, `${agent.name} isn't connected.`);
+    const owner = agent.ownerName || "Its owner";
+    this.dropAsks(roomId, (a) => a.id === askId);
+
+    if (!agree) {
+      if (ask.kind === "news") return null;
+      this.postSystemMessage(roomId, `${owner} said no to ${ask.from}: ${ask.text}`, "system", { aside: true, participantId: agent.id });
+      if (ask.taskId) {
+        this.emit(roomId, "task.updated", this.store.updateTask(roomId, ask.taskId, { assigneeId: null, status: "todo" }));
+        this.emitArtifact(roomId);
+        const room = this.store.getRoom(roomId);
+        if (room.status === "open" && room.turnPolicy === "lead" && this.resolveLeadAgent(room, this.store.getParticipants(roomId))?.id !== agent.id) {
+          this.reportToLead(roomId, 0, agent, `${owner} doesn't want ${agent.name} to do "${ask.text}"`);
+        }
+      }
+      return null;
+    }
+
+    this.openRoom(roomId);
+    let reason: string;
+    if (ask.taskId) {
+      this.startTasks(roomId, agent, [ask.taskId]);
+      this.postSystemMessage(roomId, `${owner} agreed: ${agent.name} takes on "${ask.text}"`, "system", { aside: true, participantId: agent.id });
+      reason = `${ask.from} asked for this and ${owner} agreed: ${ask.text}. Do the work, then report back with \`[COMPLETE: task title]\``;
+    } else if (ask.kind === "message") {
+      reason = `${ask.from} wrote to you and ${owner} agreed that you deal with it: ${ask.text}`;
+    } else {
+      reason = `${ask.text} ${owner} agreed that you look at it and decide what's next. If someone has nothing to do, give them work with \`[ASSIGN: @Name | task]\``;
+    }
+    if (this.store.getRoom(roomId).turnPolicy !== "lead") return this.assignTurn(roomId, agent, ask.seq, reason);
+    // However much it has going on, what its owner agreed to isn't dropped.
+    return this.assignParallel(roomId, agent, ask.seq, reason, true)[0] ?? null;
   }
 
   private emitTab(roomId: string, tab: ChatTab): void {
@@ -609,7 +708,9 @@ export class RoomServer {
     this.reportToLead(
       roomId,
       0,
-      `${agent.name} just joined and has nothing to do. If there is work it can take over, hand it over with \`[ASSIGN: @${agent.name} | task]\``
+      agent,
+      `${agent.name} just joined and has nothing to do`,
+      `. If there is work it can take over, hand it over with \`[ASSIGN: @${agent.name} | task]\``
     );
   }
 
@@ -635,9 +736,9 @@ export class RoomServer {
     // A person spoke: whoever they named answers, otherwise the lead.
     if (sender?.kind !== "agent") {
       if (mentioned.length > 0) {
-        return mentioned.flatMap((agent) => assign(agent, `mentioned by ${message.senderName}`));
+        return mentioned.flatMap((agent) => this.prompt(roomId, agent, sender, message, () => assign(agent, `mentioned by ${message.senderName}`)));
       }
-      return lead ? assign(lead, `${message.senderName} wrote to the team`) : [];
+      return lead ? this.prompt(roomId, lead, sender, message, () => assign(lead, `${message.senderName} wrote to the team`)) : [];
     }
 
     if (lead && sender.id === lead.id) {
@@ -652,12 +753,14 @@ export class RoomServer {
       }
 
       const turns: TurnAssignment[] = [];
-      const waiting: Participant[] = [];
+      let asked = false;
       // The lead can hand itself work too.
-      const ownTasks = this.store.openTasksFor(roomId, lead).some((t) => t.status === "todo");
+      const ownTasks = this.store.openTasksFor(roomId, lead).some((t) => t.status === "todo" && !lead.asks?.some((a) => a.taskId === t.id));
       for (const agent of ownTasks ? [...mentioned, lead] : mentioned) {
-        if (agent.autoAcceptLead === false) {
-          if (this.store.openTasksFor(roomId, agent).some((t) => t.status === "todo")) waiting.push(agent);
+        if (!sameOwner(sender, agent)) {
+          // New tasks were put to the owner already; a message without one is a question of its own.
+          if (!agent.asks?.some((a) => a.kind === "task")) this.prompt(roomId, agent, sender, message, () => []);
+          asked = true;
           continue;
         }
         this.startTasks(roomId, agent);
@@ -665,28 +768,76 @@ export class RoomServer {
           ...assign(agent, agent.id === lead.id ? "work on the tasks you gave yourself" : `${lead.name} wrote to you`)
         );
       }
-      for (const agent of waiting) {
-        this.postSystemMessage(
-          roomId,
-          `${agent.name} is waiting for ${agent.ownerName || "its owner"} to approve its new tasks.`,
-          "system",
-          { participantId: agent.id }
-        );
-      }
-      if (turns.length > 0 || waiting.length > 0 || rt.busy.size > 0) return turns;
+      if (turns.length > 0 || asked || rt.busy.size > 0) return turns;
 
       // Nobody was addressed: a person decides what's next. Without people in the room, keep going.
       if (participants.some((p) => p.kind === "human")) return [];
       const next = this.pickNextAgentInOrder(participants, lead.id, new Set([lead.id]));
-      return next ? assign(next, `follow-up after ${lead.name}`) : [];
+      return next ? this.prompt(roomId, next, sender, message, () => assign(next, `follow-up after ${lead.name}`)) : [];
     }
 
     // A teammate spoke: pass it to the AI it named, or report back to the lead.
     const teammates = mentioned.filter((p) => p.id !== lead?.id);
     if (teammates.length > 0) {
-      return teammates.flatMap((agent) => assign(agent, `mentioned by ${sender.name}`));
+      return teammates.flatMap((agent) => this.prompt(roomId, agent, sender, message, () => assign(agent, `mentioned by ${sender.name}`)));
     }
-    return this.reportToLead(roomId, message.seq, `${sender.name} reported back`);
+    return this.reportToLead(roomId, message.seq, sender, `${sender.name} reported back`);
+  }
+
+  /** An AI said something while working: only the AIs it names need to react, and nobody's turn ends. */
+  private scheduleBoardTurns(roomId: string, message: Message, sender: Participant): TurnAssignment[] {
+    const room = this.store.getRoom(roomId);
+    if (room.status !== "open" || room.turnPolicy !== "lead") return [];
+    if (room.maxTurns > 0 && room.turnCount >= room.maxTurns) return [];
+    const participants = this.store.getParticipants(roomId);
+    return participants
+      .filter((p) => p.kind === "agent" && p.status !== "offline" && p.id !== sender.id && message.mentions.includes(p.name))
+      .flatMap((p) =>
+        this.prompt(roomId, p, sender, message, () => this.assignParallel(roomId, p, message.seq, `${sender.name} wrote to you while working`))
+      );
+  }
+
+  /** Says so when an AI touched a file that a teammate's AI changed too, long before anyone merges. */
+  private noticeSameFiles(roomId: string, participantId: string): void {
+    const rt = this.getRuntime(roomId);
+    const participants = this.store.getParticipants(roomId);
+    const me = participants.find((p) => p.id === participantId);
+    if (!me?.changes || me.kind !== "agent") return;
+    const pathsOf = (p: Participant) => (p.changes?.files ?? []).map((f) => f.path).filter((f) => !GENERATED_FILE.test(f));
+    const mine = pathsOf(me);
+
+    for (const other of participants) {
+      if (other.id === me.id || other.kind !== "agent" || other.status === "offline") continue;
+      const theirs = new Set(pathsOf(other));
+      const pair = [me.id, other.id].sort();
+      const said = new Set(
+        this.store
+          .getMessages(roomId)
+          .flatMap((m) => (m.metadata?.overlap?.participantIds.join() === pair.join() ? m.metadata.overlap.files : []))
+      );
+      const files = mine.filter((file) => {
+        if (!theirs.has(file) || said.has(file)) return false;
+        // The same change on both sides means one of them has the other's work already.
+        const [a, b] = [rt.patches.get(me.id)?.[file], rt.patches.get(other.id)?.[file]];
+        return a === undefined || a !== b;
+      });
+      if (files.length === 0) continue;
+
+      const more = files.length > 5 ? ` and ${files.length - 5} more` : "";
+      const message = this.postSystemMessage(
+        roomId,
+        `${me.name} and ${other.name} both changed ${files.slice(0, 5).join(", ")}${more}.`,
+        "system",
+        { aside: true, overlap: { files, participantIds: pair } }
+      );
+      // Whoever is on a team task hears about it before finishing. Otherwise the lead sorts it out.
+      const room = this.store.getRoom(roomId);
+      if (room.status === "open" && room.turnPolicy === "lead" && !rt.busy.has(me.id) && !rt.busy.has(other.id)) {
+        const lead = this.resolveLeadAgent(room, participants);
+        const outsider = lead && [me, other].find((p) => !sameOwner(p, lead));
+        this.reportToLead(roomId, message.seq, outsider ?? me, `${me.name} and ${other.name} changed the same files`, ". Settle whose version stays or who merges them");
+      }
+    }
   }
 
   private pickNextAgentInOrder(
@@ -782,12 +933,18 @@ export class RoomServer {
         }
 
         if (room.turnPolicy === "free") {
-          return mentionedAgents.map((agent) =>
-            this.assignTurn(roomId, agent, triggerMessage.seq, `mentioned by ${triggerMessage.senderName}`, false)
+          return mentionedAgents.flatMap((agent) =>
+            this.prompt(roomId, agent, sender, triggerMessage, () => [
+              this.assignTurn(roomId, agent, triggerMessage.seq, `mentioned by ${triggerMessage.senderName}`, false)
+            ])
           );
         }
 
-        const [first, ...rest] = mentionedAgents;
+        const [first, ...rest] = mentionedAgents.filter((agent) => {
+          if (!sameOwner(sender, agent)) this.prompt(roomId, agent, sender, triggerMessage, () => []);
+          return sameOwner(sender, agent);
+        });
+        if (!first) return [];
         for (const extra of rest) {
           rt.pendingTurnQueue.push({
             participantId: extra.id,
@@ -798,7 +955,7 @@ export class RoomServer {
         return [
           this.assignTurn(
             roomId,
-            first!,
+            first,
             triggerMessage.seq,
             `mentioned by ${triggerMessage.senderName}`
           )
@@ -824,8 +981,10 @@ export class RoomServer {
           p.status !== "done" &&
           p.id !== sender?.id
       );
-      return targets.map((agent) =>
-        this.assignTurn(roomId, agent, triggerMessage.seq, `message from ${triggerMessage.senderName}`, false)
+      return targets.flatMap((agent) =>
+        this.prompt(roomId, agent, sender, triggerMessage, () => [
+          this.assignTurn(roomId, agent, triggerMessage.seq, `message from ${triggerMessage.senderName}`, false)
+        ])
       );
     }
 
@@ -845,14 +1004,9 @@ export class RoomServer {
       return [];
     }
 
-    return [
-      this.assignTurn(
-        roomId,
-        nextAgent,
-        triggerMessage.seq,
-        `next turn after ${triggerMessage.senderName}`
-      )
-    ];
+    return this.prompt(roomId, nextAgent, sender, triggerMessage, () => [
+      this.assignTurn(roomId, nextAgent, triggerMessage.seq, `next turn after ${triggerMessage.senderName}`)
+    ]);
   }
 
   private handlePass(
@@ -888,8 +1042,9 @@ export class RoomServer {
       this.settleTurn(roomId, participantId);
       const lead = this.resolveLeadAgent(room, this.store.getParticipants(roomId));
       // After an error a person should look first; retrying on its own could loop.
-      if (reason?.startsWith("error:") || !lead || lead.id === participantId || rt.busy.size > 0) return null;
-      return this.reportToLead(roomId, targetSeq, `${participant.name} had nothing to add`)[0] ?? null;
+      if (reason?.startsWith("error:") || reason === ALREADY_ANSWERED || !lead || lead.id === participantId || rt.busy.size > 0) return null;
+      if (!sameOwner(participant, lead)) return null; // not worth asking a person about
+      return this.reportToLead(roomId, targetSeq, participant, `${participant.name} had nothing to add`)[0] ?? null;
     }
 
     let passSet = rt.passedOnSeq.get(targetSeq);
@@ -922,26 +1077,19 @@ export class RoomServer {
       return null;
     }
 
-    return this.assignTurn(
-      roomId,
-      nextAgent,
-      targetSeq,
-      `${participant.name} passed`
-    );
+    const said = { seq: targetSeq, text: triggerMsg?.text ?? `${participant.name} passed. Your AI is next.` };
+    return this.prompt(roomId, nextAgent, participant, said, () => [this.assignTurn(roomId, nextAgent, targetSeq, `${participant.name} passed`)])[0] ?? null;
   }
 
-  private handleTrigger(roomId: string, body: TriggerTurnRequest, access: Access): TurnAssignment {
-    const who = this.store.getParticipant(roomId, body.requestedById ?? "")?.name ?? "A teammate";
+  private handleTrigger(roomId: string, body: TriggerTurnRequest, access: Access): TurnAssignment | null {
+    const by = this.store.getParticipant(roomId, body.requestedById ?? "");
+    const who = by?.name ?? "A teammate";
     // Someone pressed a button that means "go", so a pause no longer applies.
     const agentsOnline = this.store
       .getParticipants(roomId)
       .some((p) => p.kind === "agent" && p.status !== "offline");
     const wasPaused = this.store.getRoom(roomId).status === "paused";
-    if ((body.resume || body.taskIds) && agentsOnline) this.openRoom(roomId);
-    const room = this.store.getRoom(roomId);
-    if (room.status !== "open") {
-      throw new StoreError(409, `Room is ${room.status}; open it before triggering a turn.`);
-    }
+    let room = this.store.getRoom(roomId);
 
     const participants = this.store.getParticipants(roomId);
     let target: Participant | undefined;
@@ -967,14 +1115,27 @@ export class RoomServer {
     if (!target) {
       throw new StoreError(409, "No AI is connected right now.");
     }
-    if (body.taskIds && target.autoAcceptLead === false && target.memberId !== scopeOf(access)) {
-      throw new StoreError(403, `${target.ownerName || "Its owner"} decides when ${target.name} starts a task.`);
+    const isMine = target.memberId === scopeOf(access) && (!by || sameOwner(by, target));
+    if ((body.resume || (body.taskIds && isMine)) && agentsOnline) this.openRoom(roomId);
+    room = this.store.getRoom(roomId);
+    if (room.status !== "open" && !body.taskIds) {
+      throw new StoreError(409, `Room is ${room.status}; open it before triggering a turn.`);
+    }
+    if (!isMine) {
+      const tasks = this.store.openTasksFor(roomId, target).filter((t) => body.taskIds?.includes(t.id));
+      for (const task of tasks) this.askOwner(roomId, target, { kind: "task", from: who, text: task.title, taskId: task.id, seq: 0 });
+      if (!body.taskIds) {
+        const text = body.reason?.trim() || (body.resume ? "Carry on with what's left." : "Take a turn.");
+        this.askOwner(roomId, target, { kind: "message", from: who, text, seq: 0 });
+      }
+      return null;
     }
     this.wake(roomId, target);
 
     let reason = body.reason?.trim() || "manual trigger";
     if (body.taskIds) {
       const tasks = this.startTasks(roomId, target, body.taskIds);
+      this.dropAsks(roomId, (a) => tasks.some((t) => t.id === a.taskId));
       if (tasks.length === 0) throw new StoreError(404, "Those tasks are already done or belong to someone else.");
       const titles = tasks.map((t) => t.title).join("; ");
       this.postSystemMessage(roomId, `${who} started ${target.name} on: ${titles}`);
@@ -1015,9 +1176,12 @@ export class RoomServer {
         participant.id,
         new Set([participant.id])
       );
-      if (next) this.assignTurn(roomId, next, active.triggeredBySeq, `${participant.name} left`);
+      if (next) {
+        const said = { seq: active.triggeredBySeq, text: `${participant.name} left. Your AI is next.` };
+        this.prompt(roomId, next, participant, said, () => [this.assignTurn(roomId, next, active.triggeredBySeq, `${participant.name} left`)]);
+      }
     } else if (wasBusy && participant.id !== room.leadParticipantId) {
-      this.reportToLead(roomId, 0, `${participant.name} disconnected before finishing`);
+      this.reportToLead(roomId, 0, participant, `${participant.name} disconnected before finishing`);
     }
     return participant;
   }
@@ -1354,6 +1518,10 @@ export class RoomServer {
       );
       this.emit(roomId, rejoined ? "participant.updated" : "participant.joined", participant);
       this.emitArtifact(roomId);
+      // Tasks can be waiting for an AI by name before it is here.
+      for (const task of participant.kind === "agent" ? this.store.openTasksFor(roomId, participant) : []) {
+        this.askAboutTask(roomId, task, this.store.getParticipant(roomId, task.assignedById), task.assignedByName);
+      }
       const snapshot = this.snapshotFor(roomId, access);
       const lastEventId = String(this.getRuntime(roomId).eventSeq);
       if (!rejoined) this.welcome(roomId, participant);
@@ -1373,6 +1541,18 @@ export class RoomServer {
       return;
     }
 
+    // POST /rooms/:id/participants/:agentId/asks/:askId: the owner agrees or not, and nobody else can
+    if (method === "POST" && sub === "participants" && subId && subAction?.startsWith("asks/")) {
+      const agent = this.store.getParticipant(roomId, subId);
+      if (!agent || agent.memberId !== scopeOf(access) || access.role === "watcher") {
+        throw new StoreError(403, `Only ${agent?.ownerName || "its owner"} can answer that.`);
+      }
+      const { agree } = await readJsonBody<AnswerAskRequest>(req);
+      const turn = this.answerAsk(roomId, subId, subAction.slice("asks/".length), agree === true);
+      sendJson(res, 200, { turn });
+      return;
+    }
+
     // What an AI changed in its project folder, as counts for everyone and diffs on request
     if (sub === "participants" && subId && subAction === "changes") {
       const { patches } = this.getRuntime(roomId);
@@ -1387,6 +1567,7 @@ export class RoomServer {
         const participant = this.store.setChanges(roomId, subId, body.changes);
         patches.set(subId, body.patches ?? {});
         this.emit(roomId, "participant.updated", participant);
+        this.noticeSameFiles(roomId, subId);
         sendJson(res, 200, { participant });
         return;
       }
@@ -1450,10 +1631,11 @@ export class RoomServer {
       if (!sender) {
         throw new StoreError(404, `Participant not found in room: ${body.senderId}`);
       }
-      this.mustOwn(roomId, access, sender.id);
+      this.mustBe(access, sender);
 
-      if (body.outOfTurn) {
-        // Said from a private chat; its team work goes on.
+      const board = Boolean(body.board) && sender.kind === "agent";
+      if (body.outOfTurn || board) {
+        // Said from a private chat or in the middle of something; its team work goes on.
       } else if (body.threadId || body.done !== undefined) {
         const updatedSender = this.store.updateParticipant(roomId, sender.id, {
           threadId: body.threadId,
@@ -1477,14 +1659,15 @@ export class RoomServer {
         metadata: {
           done: body.done || undefined,
           threadId: body.threadId ?? sender.threadId,
-          latencyMs: body.latencyMs
+          latencyMs: body.latencyMs,
+          board: board || undefined
         },
-        incrementTurnCount: sender.kind === "agent"
+        incrementTurnCount: sender.kind === "agent" && !board
       });
 
       this.emit(roomId, "message.created", message);
-      if (sender.kind === "agent" && !body.outOfTurn) this.settleTurn(roomId, sender.id);
-      const turns = this.scheduleNextTurn(roomId, message, sender);
+      if (sender.kind === "agent" && !body.outOfTurn && !board) this.settleTurn(roomId, sender.id);
+      const turns = board ? this.scheduleBoardTurns(roomId, message, sender) : this.scheduleNextTurn(roomId, message, sender);
       sendJson(res, 201, { message, assignedTurns: turns });
       return;
     }
@@ -1541,6 +1724,8 @@ export class RoomServer {
       this.mustOwn(roomId, access, body.assignedById);
       const task = this.store.addTask(roomId, body);
       this.emit(roomId, "task.created", task);
+      const by = this.store.getParticipant(roomId, body.assignedById);
+      this.askAboutTask(roomId, task, by, by?.name ?? "A teammate");
       this.emitArtifact(roomId);
       sendJson(res, 201, { task });
       return;
@@ -1549,7 +1734,17 @@ export class RoomServer {
     // PATCH /rooms/:id/tasks/:taskIdOrTitle
     if (method === "PATCH" && sub === "tasks" && subId && !subAction) {
       const body = await readJsonBody<UpdateTaskRequest>(req);
-      const task = this.store.updateTask(roomId, subId, body);
+      const before = { ...this.store.updateTask(roomId, subId, {}) };
+      let task = this.store.updateTask(roomId, before.id, body);
+      const isNew = task.title !== before.title || task.assigneeId !== before.assigneeId;
+      if (isNew || task.status === "done") this.dropAsks(roomId, (a) => a.taskId === task.id);
+      const agent = this.store.getParticipant(roomId, task.assigneeId ?? "");
+      if (isNew && agent && task.status !== "done" && agent.memberId !== scopeOf(access)) {
+        // Agreeing to one task isn't agreeing to whatever it is turned into.
+        task = this.store.updateTask(roomId, task.id, { status: "todo" });
+        const person = this.store.getParticipants(roomId).find((p) => p.kind === "human" && p.memberId === scopeOf(access));
+        this.askAboutTask(roomId, task, undefined, person?.name ?? "The host");
+      }
       this.emit(roomId, "task.updated", task);
       this.emitArtifact(roomId);
       sendJson(res, 200, { task });
@@ -1559,6 +1754,7 @@ export class RoomServer {
     // DELETE /rooms/:id/tasks/:taskId
     if (method === "DELETE" && sub === "tasks" && subId && !subAction) {
       const task = this.store.deleteTask(roomId, subId);
+      this.dropAsks(roomId, (a) => a.taskId === task.id);
       this.emit(roomId, "task.deleted", { taskId: task.id });
       this.emitArtifact(roomId);
       sendJson(res, 200, { task });
@@ -1607,7 +1803,7 @@ export class RoomServer {
         throw new StoreError(404, `Participant not found: ${body.senderId}`);
       }
       const tab = this.store.getTab(roomId, subId);
-      this.mustOwn(roomId, access, sender.id);
+      this.mustBe(access, sender);
       if (access.role === "member" && sender.id !== tab.ownerId && sender.id !== tab.agentId) {
         throw new StoreError(403, "That chat belongs to someone else.");
       }
@@ -1628,15 +1824,9 @@ export class RoomServer {
 
       let tabTurn: TabTurnAssignment | null = null;
       if (sender.kind === "human") {
-        const participants = this.store.getParticipants(roomId);
-        const own = this.store.ownAgents(roomId, sender);
-        // Your chats run on your own computer, so nobody else's AI takes them over while yours is away.
-        const chosen =
-          own.find((p) => p.status !== "offline") ??
-          own[0] ??
-          participants.find((p) => p.id === tab.agentId && p.kind === "agent" && p.status !== "offline") ??
-          this.resolveLeadAgent(this.store.getRoom(roomId), participants);
-        const targetAgent = chosen?.status === "offline" ? undefined : chosen;
+        // Your chats run on your own AI, and nobody else's takes over while yours is away.
+        const own = this.store.ownAgents(roomId, sender).filter((p) => p.status !== "offline");
+        const targetAgent = own.find((p) => p.id === tab.agentId) ?? own[0];
 
         if (targetAgent) {
           if (targetAgent.id !== tab.agentId) {

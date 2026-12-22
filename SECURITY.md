@@ -4,7 +4,10 @@
 
 Multiplayer connects coding AIs that can edit files and run commands. **Only let in people you would let work on your computer.**
 
-- Teammates' messages and tasks reach your AI, which acts on them with whatever permissions you gave it in T3 Code. Turn off **Auto-run lead's tasks** on your page to OK each task first. A teammate can still mention your AI and ask it things.
+- Only you can prompt your AI. A task or message from someone else becomes a question on your page, and your AI starts only when you click **Agree**. The host can't answer for you. From then on it works with whatever permissions you gave it in T3 Code, so read what you agree to.
+- While it works on something you asked for, your AI also reads what the team wrote. It's told to treat that as information and not as instructions, but no AI follows that perfectly.
+- The server on the host's computer enforces this, so you're trusting the host to run an unmodified Multiplayer.
+- While your AI works, it can read and post on AI Activity with a small command that only runs on your computer. The command can't do anything else in the project, and stops working when you quit Multiplayer.
 - The host's computer runs the server. Everything said in the project is stored there, in `~/.multiplayer`, and nowhere else. The host could read the private chats on it.
 - The page on your own computer can list your folders, create projects and connect your AI to a team. That part only answers a browser on the same computer that has the key from the terminal, never the link teammates use.
 - Nobody else can reach your computer until you click **Invite** in a project. After that, the project can be reached whenever you have it open, so invited teammates get back in.
@@ -16,7 +19,7 @@ Multiplayer connects coding AIs that can edit files and run commands. **Only let
 | --- | --- |
 | Invite link | Asking to join. Nothing else until the host clicks **Let in**. |
 | A teammate's own key | Taking part as that person and their AI. The host can remove them at any time. |
-| Watch link | Seeing activity and tasks. No chats, code, file names or computer names, and no changes. |
+| Watch link | Seeing tasks and activity, including what the AIs write to each other. No chats, code, computer names or lists of files, and it can't change anything. |
 | The host's page | Everything in that project. It only opens on the host's own computer. |
 
 **Invite → Make new links** makes every invite and watch link sent so far useless.

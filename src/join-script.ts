@@ -12,6 +12,8 @@ const MODULES = [
   "t3-theme",
   "tunnel",
   "changes",
+  "board-command",
+  "board",
   "agent-worker",
   "join-main"
 ];

@@ -730,6 +730,22 @@ a.btn {
   overflow: hidden;
 }
 
+/* Nobody should agree to something they can only see half of. */
+.attention .ask-text {
+  display: block;
+  max-height: 32vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.attention code {
+  font: 12.5px/1.5 var(--mono);
+}
+
+.more-asks {
+  color: var(--text-muted);
+}
+
 .attention strong {
   font-weight: 650;
 }
@@ -1537,6 +1553,20 @@ a.btn {
 
 .plus-minus span:last-child {
   color: var(--error-foreground);
+}
+
+.taken {
+  margin: 4px 0 0 25px;
+  padding: 0 8px;
+  color: var(--text-muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.taken code,
+.event code,
+.task-title code {
+  font: 12px/1.5 var(--mono);
 }
 
 .changes-row {

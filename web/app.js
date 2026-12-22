@@ -50,6 +50,7 @@ const state = {
   room: null,
   participants: new Map(),
   tasks: new Map(),
+  claims: new Map(), // files an AI took, so the others stay out
   tabs: new Map(),
   artifact: null,
   messages: new Map(),
@@ -61,7 +62,6 @@ const state = {
   confirmRemove: null,
   focus: null, // show only this AI in AI Activity
   expanded: new Set(), // long messages opened by the reader
-  dismissed: new Set(), // assigned tasks answered with "Not now"
   editingTask: null,
   changesOf: null, // whose changes the dialog shows
   pendingInvite: null,
@@ -309,19 +309,15 @@ function getMyAgent() {
   const mine = agents().filter(
     (a) =>
       a.memberId === state.me.memberId &&
-      (a.memberId || a.ownerName?.toLowerCase() === me || a.name.toLowerCase().startsWith(`${me}'s`))
+      (a.memberId || !a.ownerName || a.ownerName.toLowerCase() === me || a.name.toLowerCase().startsWith(`${me}'s`))
   );
   return mine.find((a) => a.status !== "offline") || mine[0] || null;
 }
 
-/** Who answers in a chat: your own AI, or the lead's as long as you haven't connected one. Same order as the server. */
-function getChatAgent(tab) {
+/** Who answers in a chat: your own AI, never someone else's. */
+function getChatAgent() {
   const mine = getMyAgent();
-  if (mine) return isOnline(mine) ? mine : null;
-  const bound = state.participants.get(tab?.agentId);
-  if (isOnline(bound)) return bound;
-  const lead = getLead();
-  return isOnline(lead) ? lead : null;
+  return isOnline(mine) ? mine : null;
 }
 
 const myTabs = () =>
@@ -360,21 +356,21 @@ function isFinished() {
   return state.room.status === "paused" && last?.kind === "consensus";
 }
 
-/** Tasks from someone else that wait for this person's OK because auto-run is off. */
-function tasksToApprove() {
+/** What others want from this person's AI. It does none of it before they agree. */
+function myAsks() {
   const mine = getMyAgent();
-  if (!isOnline(mine) || mine.autoAcceptLead !== false) return [];
-  return openTasksFor(mine).filter(
-    (t) => t.status === "todo" && t.assignedById !== state.me.id && !state.dismissed.has(t.id)
-  );
+  return isOnline(mine) ? mine.asks || [] : [];
 }
+
+/** The AI whose owner still has to agree to a task. */
+const waitingFor = (taskId) => agents().find((a) => a.asks?.some((x) => x.taskId === taskId));
 
 /** Whether this person can press Start on a task. */
 function canStart(task) {
   if (isWatching()) return false;
   const agent = taskAssignee(task);
   if (task.status === "done" || !isOnline(agent) || isWorking(agent)) return false;
-  return agent.autoAcceptLead !== false || agent.id === getMyAgent()?.id;
+  return agent.id === getMyAgent()?.id && !waitingFor(task.id);
 }
 
 /** Keep the page in the colours of this person's own T3 Code. */
@@ -508,7 +504,7 @@ function renderTopbar() {
   pause.title = paused ? "Let the AIs carry on" : "Stop handing out new work. AIs finish what they're on.";
   setHtml(pause, `${icon(paused ? "play" : "pause")}<span>${paused ? "Resume" : "Pause"}</span>`);
 
-  const waiting = state.unread.size + (state.access.requests?.length || 0) + (tasksToApprove().length ? 1 : 0) + (myQuestion() ? 1 : 0);
+  const waiting = state.unread.size + (state.access.requests?.length || 0) + myAsks().length + (myQuestion() ? 1 : 0);
   document.title = `${waiting ? `(${waiting}) ` : ""}${name} · Multiplayer`;
 }
 
@@ -516,7 +512,7 @@ function renderTopbar() {
 function renderAttention() {
   const el = $("attention");
   const mine = getMyAgent();
-  const approve = tasksToApprove();
+  const [ask, ...moreAsks] = myAsks();
   const question = myQuestion();
   let html = "";
   if (state.lostSince && Date.now() - state.lostSince > 3000) {
@@ -524,18 +520,25 @@ function renderAttention() {
   } else if (state.access.requests?.length) {
     const [{ id, name }, ...others] = state.access.requests;
     html = `
-      <p><strong>${escapeHtml(name)} wants to join.</strong> Teammates can see your changes and give your AI work, so only let in people you know.${others.length ? ` ${others.length} more waiting.` : ""}</p>
+      <p><strong>${escapeHtml(name)} wants to join.</strong> Teammates can see your changes, so only let in people you know.${others.length ? ` ${others.length} more waiting.` : ""}</p>
       <button class="btn btn-quiet btn-sm" type="button" data-answer="deny" data-request="${escapeHtml(id)}">Decline</button>
       <button class="btn btn-primary btn-sm" type="button" data-answer="allow" data-request="${escapeHtml(id)}">Let in</button>`;
   } else if (question) {
     html = `
       <p><strong>Your AI has a question.</strong> It carries on once you answer in T3 Code.</p>
       ${question.threadUrl ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(question.threadUrl)}" target="_blank" rel="noopener noreferrer">Answer in T3 Code</a>` : ""}`;
-  } else if (approve.length) {
+  } else if (ask) {
+    const news = ask.kind === "news";
+    const what =
+      ask.kind === "task"
+        ? `<strong>${escapeHtml(ask.from)} wants your AI to:</strong> ${inlineCode(ask.text)}`
+        : news
+          ? `<strong>${inlineCode(ask.text)}</strong> Should your AI look at it and plan what's next?`
+          : `<strong>${escapeHtml(ask.from)} wrote to your AI:</strong> ${inlineCode(ask.text)}`;
     html = `
-      <p><strong>Your AI got ${approve.length === 1 ? "a new task" : `${approve.length} new tasks`}:</strong> ${escapeHtml(approve.map((t) => t.title).join("; "))}</p>
-      <button class="btn btn-quiet btn-sm" type="button" data-approve="later">Not now</button>
-      <button class="btn btn-primary btn-sm" type="button" data-approve="start">Start</button>`;
+      <p class="ask-text">${what}${moreAsks.length ? ` <span class="more-asks">${moreAsks.length} more after this</span>` : ""}</p>
+      <button class="btn btn-quiet btn-sm" type="button" data-ask="${escapeHtml(ask.id)}" data-agree="no">${news ? "Not now" : "Disagree"}</button>
+      <button class="btn btn-primary btn-sm" type="button" data-ask="${escapeHtml(ask.id)}" data-agree="yes">${news ? "Go ahead" : "Agree"}</button>`;
   } else if (!state.app && mine && !isOnline(mine) && state.tabs.get(state.activeView)?.messages.length !== 0) {
     // An empty chat already shows the command.
     html = `
@@ -640,6 +643,8 @@ function renderChatState(tab, unread) {
   return tab.messages?.length ? `<span class="chat-state" data-ago="${escapeHtml(tab.updatedAt)}"></span>` : "";
 }
 
+const inlineCode = (text) => escapeHtml(text).replace(/`([^`]+)`/g, "<code>$1</code>");
+
 const plain = (text) => escapeHtml(String(text).replace(/[`*#]/g, ""));
 
 /** What an AI is up to, in one or two lines. */
@@ -659,8 +664,8 @@ function describeAgent(agent) {
   // What is said in a private chat stays between the AI and its owner.
   if (agent.chattingSince) return `Working with ${agent.id === getMyAgent()?.id ? "you" : escapeHtml(ownerOf(agent))} in a chat`;
   if (title) {
-    return open[0].status === "todo" && agent.autoAcceptLead === false
-      ? `Waiting for ${escapeHtml(ownerOf(agent))}'s OK: ${title}`
+    return waitingFor(open[0].id)
+      ? `Waiting for ${agent.id === getMyAgent()?.id ? "you" : escapeHtml(ownerOf(agent))} to agree: ${title}`
       : `Up next: ${title}`;
   }
   const didSomething = [...state.tasks.values()].some((t) => taskAssignee(t)?.id === agent.id);
@@ -694,10 +699,10 @@ function renderEntry(m, lead) {
 function renderEvent(m, isLast) {
   const cls = m.metadata?.error ? "error" : m.kind === "consensus" ? "consensus" : "";
   const agent = state.participants.get(m.metadata?.participantId);
-  const retry = !isWatching() && m.metadata?.error && isLast && isOnline(agent) && !isWorking(agent);
+  const retry = !isWatching() && m.metadata?.error && isLast && agent && agent.id === getMyAgent()?.id && isOnline(agent) && !isWorking(agent);
   return `
     <div class="event ${cls}">
-      <span>${escapeHtml(m.text)}</span>
+      <span>${inlineCode(m.text)}</span>
       ${retry ? `<button class="link-btn" type="button" data-retry-agent="${escapeHtml(agent.id)}">Try again</button>` : timeTag(m.createdAt)}
     </div>`;
 }
@@ -735,9 +740,9 @@ function renderActivity(forceScroll = false) {
   if (state.messages.size === 0 && !focus) {
     $("paused-banner").hidden = true;
     const text = isWatching()
-      ? "When the team's AIs share work or finish something, it shows up here."
+      ? "When the team's AIs talk to each other or finish something, it shows up here."
       : onlineAgents().length
-      ? "Tell your AI what you're building. When AIs share work or finish something, it shows up here for everyone."
+      ? "Tell your AI what you're building. The AIs talk to each other here while they work, and everyone can follow along."
       : "Once AIs are connected and working, everyone can follow along here.";
     fillFeed(
       $("activity-feed"),
@@ -749,7 +754,7 @@ function renderActivity(forceScroll = false) {
   const ordered = [...state.messages.values()].sort((a, b) => a.seq - b.seq);
   const shown = focus
     ? ordered.filter(
-        (m) => m.senderId === focus.id || m.mentions?.includes(focus.name) || m.metadata?.participantId === focus.id
+        (m) => m.senderId === focus.id || m.mentions?.includes(focus.name) || m.metadata?.participantId === focus.id || m.metadata?.overlap?.participantIds.includes(focus.id)
       )
     : ordered;
   let html = shown
@@ -781,8 +786,9 @@ function renderPaused() {
   const paused = state.room.status === "paused";
   // Tasks are left but nobody is on them: offer to get the lead going again.
   const left = [...state.tasks.values()].some((t) => t.status !== "done");
-  const idle = !paused && left && state.idleSince > 0 && Date.now() - state.idleSince > 4000;
-  $("paused-banner").hidden = online.length === 0 || (!paused && !idle) || tasksToApprove().length > 0;
+  const asking = agents().some((a) => isOnline(a) && a.asks?.length);
+  const idle = !paused && left && !asking && state.idleSince > 0 && Date.now() - state.idleSince > 4000;
+  $("paused-banner").hidden = online.length === 0 || (!paused && !idle) || myAsks().length > 0;
   const finished = isFinished();
   const stillGoing = online.filter(isWorking).length;
   $("paused-banner").firstElementChild.textContent = finished
@@ -844,8 +850,8 @@ function renderChat(forceScroll = false) {
             .map((s) => `<button class="btn btn-quiet" type="button" data-suggest="${escapeHtml(s)}">${escapeHtml(s)}</button>`)
             .join("");
       body = `
-        ${mineOnline ? (help ? `<p>${help}</p>` : "") : `<p>${escapeHtml(agent.name)} answers here until you connect your own AI.</p>`}
-        <div class="suggestions">${suggestions}${mineOnline ? "" : `<button class="btn btn-quiet" type="button" data-copy-oneliner>Connect my own AI</button>`}</div>`;
+        ${help ? `<p>${help}</p>` : ""}
+        <div class="suggestions">${suggestions}</div>`;
     }
     html = `<div class="empty"><h2>${title}</h2>${body}</div>`;
   } else {
@@ -898,12 +904,8 @@ function renderChat(forceScroll = false) {
 
   renderModelPicker(tab, agent);
 
-  const toggle = $("btn-auto-accept");
-  toggle.hidden = !mineOnline;
-  toggle.setAttribute("aria-checked", String(mine?.autoAcceptLead !== false));
-
   const work = $("btn-work-assigned");
-  work.hidden = !mineOnline || pending.length === 0 || tasksToApprove().length > 0;
+  work.hidden = !mineOnline || pending.length === 0 || myAsks().length > 0;
   work.textContent = pending.length === 1 ? "Start my task" : `Start my ${pending.length} tasks`;
 }
 
@@ -942,6 +944,14 @@ function renderChangesRow(agent) {
     <button class="changes-row" type="button" data-changes="${escapeHtml(agent.id)}" title="See what changed">
       <span>${files.length === 1 ? "1 changed file" : `${files.length} changed files`}</span>${plusMinus(sumChanges(files))}
     </button>`;
+}
+
+/** The files an AI is on right now. The others stay out of them. */
+function renderTaken(agent) {
+  const files = isOnline(agent) ? [...state.claims.values()].filter((c) => c.ownerId === agent.id).map((c) => c.target) : [];
+  if (!files.length) return "";
+  const more = files.length > 3 ? ` +${files.length - 3}` : "";
+  return `<p class="taken" title="${escapeHtml(files.join("\n"))}">Working in ${files.slice(0, 3).map((f) => `<code>${escapeHtml(f)}</code>`).join(", ")}${more}</p>`;
 }
 
 function renderDiff(patch) {
@@ -1004,13 +1014,15 @@ function renderTask(item) {
   const task = state.tasks.get(item.id);
   const agent = task && taskAssignee(task);
   const id = escapeHtml(item.id);
+  const waiting = item.status === "todo" && waitingFor(item.id);
   // Under way, but its AI isn't working right now.
   const label = item.status === "in_progress" ? "Continue" : "Start";
   return `
     <div class="task" data-status="${escapeHtml(item.status)}">
       <button class="task-mark" type="button" data-task-toggle="${id}" aria-label="${item.status === "done" ? "Mark as not done" : "Mark as done"}: ${escapeHtml(item.title)}" title="${item.status === "done" ? "Mark as not done" : "Mark as done"}"><span>${icon("check")}</span></button>
       <button class="task-text" type="button" data-task-edit="${id}" title="Edit task">
-        <span class="task-title">${escapeHtml(item.title)}</span>
+        <span class="task-title">${inlineCode(item.title)}</span>
+        ${waiting ? `<span class="task-state">Waiting for ${waiting.id === getMyAgent()?.id ? "you" : escapeHtml(ownerOf(waiting))} to agree</span>` : ""}
         ${item.status === "in_progress" ? `<span class="task-state">${isWorking(agent) ? "In progress" : "Started"}</span>` : ""}
       </button>
       ${task && canStart(task) ? `<button class="btn btn-quiet btn-sm task-start" type="button" data-task-start="${id}">${label}</button>` : ""}
@@ -1053,6 +1065,7 @@ function renderArtifact() {
               ${agent && !isOnline(agent) ? `<span class="person-count">Offline</span>` : ""}
             </div>
             ${entry.items.map(renderTask).join("")}${empty}
+            ${renderTaken(agent)}
             ${renderChangesRow(agent)}
             ${canAsk ? `<button class="link-btn person-ask" type="button" data-ask-lead="${escapeHtml(agent.id)}">Ask the lead for work</button>` : ""}
           </section>`;
@@ -1080,7 +1093,9 @@ function openTaskDialog(task) {
 
 function updateTaskDialog() {
   const agent = state.participants.get($("task-assignee").value);
-  const mayRun = isOnline(agent) && (agent.autoAcceptLead !== false || agent.id === getMyAgent()?.id);
+  const mayRun = isOnline(agent) && agent.id === getMyAgent()?.id;
+  $("task-ask-note").hidden = !agent || agent.id === getMyAgent()?.id;
+  $("task-ask-note").textContent = agent ? `${ownerOf(agent)} is asked first. Their AI starts if they agree.` : "";
   $("btn-task-start").hidden = !mayRun || state.tasks.get(state.editingTask)?.status === "done";
 }
 
@@ -1098,7 +1113,12 @@ async function submitTask(start) {
 /** Have an AI work on tasks it was given. Its card and the task show that it started. */
 const startTasks = (agentId, taskIds) => trigger({ participantId: agentId, taskIds });
 
-const trigger = (body) => api("POST", roomPath("/trigger"), { requestedById: state.me.id, ...body });
+async function trigger(body) {
+  const { turn } = await api("POST", roomPath("/trigger"), { requestedById: state.me.id, ...body });
+  if (turn) return;
+  const agent = state.participants.get(body.participantId) || getLead();
+  if (agent) showToast(`Asked ${ownerOf(agent)}. Their AI goes on if they agree.`);
+}
 
 function artifactToMarkdown() {
   const art = state.artifact;
@@ -1308,6 +1328,7 @@ function applySnapshot(snap) {
     room: snap.room,
     participants: new Map(snap.participants.map((p) => [p.id, p])),
     tasks: new Map((snap.tasks || []).map((t) => [t.id, t])),
+    claims: new Map((snap.claims || []).map((c) => [c.id, c])),
     tabs: new Map((snap.tabs || []).map((t) => [t.id, t])),
     artifact: snap.artifact,
     messages: new Map(snap.messages.map((m) => [m.seq, m]))
@@ -1407,6 +1428,11 @@ function eventHandlers() {
     state.participants.set(p.id, p);
     if (p.id === state.me?.id) state.me = p;
     if (p.id === getMyAgent()?.id && p.activity?.needsInput && !before?.activity?.needsInput) notifyQuestion("activity");
+    if (p.id === getMyAgent()?.id) {
+      const known = new Set(before?.asks?.map((a) => a.id));
+      const fresh = p.asks?.find((a) => !known.has(a.id));
+      if (fresh) notify(fresh.kind === "news" ? "News for your AI" : `${fresh.from} wants something from your AI`, fresh.text, "activity");
+    }
     if ($("changes-dialog").open && state.changesOf === p.id && JSON.stringify(p.changes) !== JSON.stringify(before?.changes)) {
       void loadChanges();
     }
@@ -1429,12 +1455,12 @@ function eventHandlers() {
     if (m.kind === "consensus") notify(state.room.name, m.text, "activity");
   });
   bind("task.created", (t) => {
-    const fresh = !state.tasks.has(t.id);
     state.tasks.set(t.id, t);
-    if (fresh && tasksToApprove().some((x) => x.id === t.id)) notify("New task for your AI", t.title, "activity");
   });
   bind("task.updated", (t) => state.tasks.set(t.id, t));
   bind("task.deleted", ({ taskId }) => state.tasks.delete(taskId));
+  bind("claim.created", (c) => state.claims.set(c.id, c));
+  bind("claim.released", (c) => state.claims.delete(c.id));
   bind("artifact.updated", (art) => (state.artifact = art));
   bind("tab.created", (tab) => state.tabs.set(tab.id, tab));
   bind("tab.updated", (tab) => {
@@ -1630,7 +1656,6 @@ async function joinRoom(roomId, token, name) {
     userName: name,
     me: joined.participant,
     unread: new Set(),
-    dismissed: new Set(load(`multiplayer_dismissed_${roomId}`, [])),
     focus: null,
     clockSkew: Date.now() - Date.parse(joined.participant.lastSeenAt),
     activeView: "activity"
@@ -2305,7 +2330,7 @@ function bindEvents() {
   // Dialogs and buttons that can appear anywhere
   document.addEventListener("click", (e) => {
     const target = e.target.closest(
-      "[data-open-settings], [data-open-invite], [data-close-dialog], [data-copy-code], [data-suggest], [data-jump], [data-copy-oneliner], [data-copy-message], [data-edit-project], [data-expand], [data-focus], [data-retry-agent], [data-ask-again], [data-ask-lead], [data-approve], [data-open-chat], [data-changes], [data-answer], [data-copy-invite], [data-pick-project]"
+      "[data-open-settings], [data-open-invite], [data-close-dialog], [data-copy-code], [data-suggest], [data-jump], [data-copy-oneliner], [data-copy-message], [data-edit-project], [data-expand], [data-focus], [data-retry-agent], [data-ask-again], [data-ask-lead], [data-ask], [data-open-chat], [data-changes], [data-answer], [data-copy-invite], [data-pick-project]"
     );
     if (!target) return;
     const data = target.dataset;
@@ -2345,18 +2370,13 @@ function bindEvents() {
         await trigger({
           participantId: getLead()?.id,
           resume: true,
-          reason: `${name} has nothing to do. Give it a useful task with \`[ASSIGN: @${name} | task]\``
+          reason: `${name} has nothing to do. Give it a useful task.`
         });
-        showToast(`Asked the lead to find work for ${name}`);
+        if (getLead()?.id === getMyAgent()?.id) showToast(`Your AI is finding work for ${name}`);
       });
-    } else if ("approve" in data) {
-      const tasks = tasksToApprove().map((t) => t.id);
-      if (data.approve === "start") attempt(() => startTasks(getMyAgent().id, tasks));
-      else {
-        tasks.forEach((id) => state.dismissed.add(id));
-        save(`multiplayer_dismissed_${state.roomId}`, [...state.dismissed]);
-        render();
-      }
+    } else if ("ask" in data) {
+      const agentId = getMyAgent().id;
+      attempt(() => api("POST", roomPath(`/participants/${encodeURIComponent(agentId)}/asks/${encodeURIComponent(data.ask)}`), { agree: data.agree === "yes" }));
     } else if ("jump" in data) {
       const feed = $(data.jump);
       feed.scrollTo({ top: feed.scrollHeight, behavior: "smooth" });
@@ -2469,13 +2489,6 @@ function bindEvents() {
       await api("PATCH", roomPath(), { status: "paused" });
       showToast("Paused. AIs finish what they're on, then wait.");
     }
-  });
-  click("btn-auto-accept", async () => {
-    const mine = getMyAgent();
-    if (!mine) return;
-    await api("PATCH", roomPath(`/participants/${encodeURIComponent(mine.id)}`), {
-      autoAcceptLead: mine.autoAcceptLead === false
-    });
   });
   click("btn-work-assigned", async () => {
     const mine = getMyAgent();

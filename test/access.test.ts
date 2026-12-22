@@ -129,7 +129,7 @@ describe("What a member can do", () => {
     const id = room.id;
     await refuses(403, client.postMessage(id, { senderId: hostPerson.id, text: "I'm Maya" }));
     await refuses(403, client.heartbeat(id, { participantId: hostAi.id, status: "done" }));
-    await refuses(403, client.updateParticipant(id, hostAi.id, { autoAcceptLead: true }));
+    await refuses(403, client.updateParticipant(id, hostAi.id, { role: "Mine" }));
     await refuses(403, client.putChanges(id, hostAi.id, { changes: null }));
     await refuses(403, client.leaveRoom(id, hostAi.id));
     await refuses(403, client.passTurn(id, hostAi.id));
@@ -170,12 +170,12 @@ describe("What a member can do", () => {
     await refuses(403, invite.removeMember(room.id, memberId));
   });
 
-  it("can't start tasks on an AI whose owner approves them", async () => {
+  it("can't start tasks on someone else's AI", async () => {
     const { room, host, letIn, hostPerson, hostAi } = await setup();
     const { client, person } = await letIn("Leo");
-    await host.updateParticipant(room.id, hostAi.id, { autoAcceptLead: false });
     const task = await client.createTask(room.id, { assignedById: person.id, title: "Wipe disk", assigneeId: hostAi.id });
-    await refuses(403, client.triggerTurn(room.id, { participantId: hostAi.id, taskIds: [task.id], requestedById: person.id }));
+    assert.equal(await client.triggerTurn(room.id, { participantId: hostAi.id, taskIds: [task.id], requestedById: person.id }), null);
+    assert.equal((await client.getSnapshot(room.id)).tasks[0]!.status, "todo");
     await host.triggerTurn(room.id, { participantId: hostAi.id, taskIds: [task.id], requestedById: hostPerson.id });
   });
 });
@@ -213,8 +213,9 @@ describe("Private chats", () => {
     const sam = await letIn("Sam");
     const tab = await leo.client.createTab(room.id, { ownerId: leo.person.id, agentId: sam.ai.id });
     assert.equal(tab.agentId, leo.ai.id);
-    // Without an AI of your own, the lead's answers.
+    // Without an AI of your own, nobody else's answers.
     await leo.client.leaveRoom(room.id, leo.ai.id);
+    assert.equal((await leo.client.postTabMessage(room.id, tab.id, { senderId: leo.person.id, text: "hello" })).tabTurn, null);
     const { tabTurn } = await sam.client.postTabMessage(
       room.id,
       (await sam.client.createTab(room.id, { ownerId: sam.person.id })).id,

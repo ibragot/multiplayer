@@ -106,6 +106,12 @@ describe("Works like T3 Code", () => {
     const tab = await client.createTab(room.id, { ownerId: ana.id });
 
     await client.postTabMessage(room.id, tab.id, { senderId: ana.id, text: "Let's build a recipe app" });
+    const waiting = () => client.getSnapshot(room.id).then((s) => s.participants.find((p) => p.asks));
+    await waitFor(async () => Boolean(await waiting()));
+    assert.equal(ben.calls.length, 0, "Ben hasn't agreed yet");
+    const benAgent = (await waiting())!;
+    assert.deepEqual([benAgent.name, benAgent.asks!.length, benAgent.asks![0]!.from, benAgent.asks![0]!.text], ["Ben's AI", 1, "Ana's AI", "Build the API"]);
+    await client.answerAsk(room.id, benAgent.id, benAgent.asks![0]!.id, true);
     await waitFor(async () => (await client.getSnapshot(room.id)).tasks[0]?.status === "done");
 
     const snap = await client.getSnapshot(room.id);
@@ -194,9 +200,14 @@ describe("Works like T3 Code", () => {
 
     await client.updateRoom(room.id, { task: "A recipe app" });
     await connect("Cleo", quiet());
+    const news = (await client.getSnapshot(room.id)).participants.find((p) => p.id === lead.id)!.asks!;
+    assert.deepEqual([news.length, news[0]!.kind, news[0]!.text], [1, "news", "Cleo's AI just joined and has nothing to do."]);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(turns.length, 0, "Ana decides whether her AI looks into it");
+    await client.answerAsk(room.id, lead.id, news[0]!.id, true);
     await waitFor(() => turns.length === 1);
     assert.equal(turns[0]!.participantId, lead.id);
-    assert.match(turns[0]!.reason, /Cleo's AI just joined/);
+    assert.match(turns[0]!.reason, /Cleo's AI just joined.*Ana agreed/);
   });
 
   it("keeps someone's chats on their own AI while it is away", async () => {

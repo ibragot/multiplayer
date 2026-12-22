@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AgentWorker, AgentWorkerOptions } from "./agent-worker.js";
+import { boardDir } from "./board.js";
 import { readChanges } from "./changes.js";
 import { ClientError, RoomClient } from "./client.js";
 import { checkT3 } from "./t3-driver.js";
@@ -26,7 +27,7 @@ export type JoinOptions = JoinScriptConfig & {
   userName?: string;
   /** Don't show teammates what changed in this folder. */
   hideChanges?: boolean;
-} & Pick<AgentWorkerOptions, "modelOptions" | "existingThreadId" | "baseDir" | "turnTimeoutMs">;
+} & Pick<AgentWorkerOptions, "modelOptions" | "existingThreadId" | "baseDir" | "turnTimeoutMs" | "boardDir">;
 
 /** One line of progress for the terminal window that keeps the AI connected. */
 export function sayStatus(line: string): void {
@@ -156,6 +157,7 @@ export async function connectToTeam(
       model: env.MULTIPLAYER_MODEL || options.model,
       readTheme: detectT3Theme,
       readChanges: sharesChanges ? () => readChanges(project) : undefined,
+      boardDir: options.boardDir ?? boardDir(path.dirname(KEYS_FILE())),
       onStatus: hooks.onStatus ?? sayStatus,
       onGone: hooks.onGone
     });
@@ -187,7 +189,7 @@ export async function runJoin(options: JoinOptions): Promise<void> {
 
   console.log(`
   ${agentName} is connected. Leave this window open while you work.
-  Your teammates can give it tasks. To OK each one first, turn off "Auto-run lead's tasks" on your page.
+  When a teammate wants it to do something, your page asks you first.
   ${sharesChanges ? "They can see what changes in this folder. Ignored files and secrets like .env stay private.\n  " : ""}Press Ctrl+C to disconnect.
 
   Your page (this link is only for you): ${url}

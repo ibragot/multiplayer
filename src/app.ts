@@ -4,6 +4,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { AgentWorker, AgentWorkerOptions } from "./agent-worker.js";
+import { boardDir } from "./board.js";
 import { readChanges } from "./changes.js";
 import { RoomClient } from "./client.js";
 import { connectToTeam } from "./join-main.js";
@@ -247,6 +248,7 @@ export class MultiplayerApp {
       existingThreadId: options.existingThreadId ?? before?.threadId,
       readTheme: detectT3Theme,
       readChanges: this.sharesChanges ? () => readChanges(project) : undefined,
+      boardDir: boardDir(options.dataDir),
       onStatus: (line) => ready && this.say(line)
     });
     const agent = await worker.start();
@@ -292,7 +294,7 @@ export class MultiplayerApp {
     if (already) await this.leave(already);
 
     const joined = await connectToTeam(
-      { ...this.options, ...link, name: this.options.agentName, project, userName: userName || this.userName },
+      { ...this.options, ...link, boardDir: boardDir(this.options.dataDir), name: this.options.agentName, project, userName: userName || this.userName },
       {
         signal,
         onWaiting: (name) => this.say(`Asked the host to let you in as ${name}.`),

@@ -19,6 +19,7 @@ import {
   MessageKind,
   MessageMetadata,
   ModelChoice,
+  OwnerAsk,
   Participant,
   ParticipantKind,
   ParticipantStatus,
@@ -39,8 +40,13 @@ import {
   UpdateTaskRequest,
   defaultRules,
   parseMentions,
+  sameArea,
+  sameOwner,
   stripJoinToken
 } from "./protocol.js";
+
+/** Owners read all of what they agree to, so it's long enough for real messages and says when there is more. */
+const clipText = (text: string) => (text.length > 4000 ? `${text.slice(0, 4000)}… (cut off, the rest is in AI Activity)` : text);
 
 interface StoredMember extends Member {
   keyHash: string;
@@ -623,7 +629,6 @@ export class RoomStore {
         memberId: member?.id,
         role: input.role ?? existing.role,
         ownerName: ownerName ?? existing.ownerName,
-        autoAcceptLead: input.autoAcceptLead ?? existing.autoAcceptLead,
         t3Theme: sanitizeT3Theme(input.t3Theme) ?? existing.t3Theme,
         machine: input.machine ?? existing.machine,
         provider: input.provider ?? existing.provider,
@@ -648,7 +653,6 @@ export class RoomStore {
       role: input.role?.trim() || undefined,
       ownerName: ownerName || undefined,
       memberId: member?.id,
-      autoAcceptLead: input.kind === "agent" ? (input.autoAcceptLead ?? true) : undefined,
       t3Theme: sanitizeT3Theme(input.t3Theme),
       machine: input.machine?.trim() || "unknown",
       provider: input.provider?.trim() || undefined,
@@ -705,9 +709,6 @@ export class RoomStore {
     if (patch.ownerName !== undefined) {
       participant.ownerName = patch.ownerName.trim() || undefined;
     }
-    if (patch.autoAcceptLead !== undefined) {
-      participant.autoAcceptLead = patch.autoAcceptLead;
-    }
     if (patch.t3Theme !== undefined) {
       participant.t3Theme = sanitizeT3Theme(patch.t3Theme) ?? participant.t3Theme;
     }
@@ -715,6 +716,40 @@ export class RoomStore {
     record.room.updatedAt = participant.lastSeenAt;
     this.persistState(record);
     return participant;
+  }
+
+  /** Puts something to an AI's owner. Returns the AI if that is new. */
+  addAsk(roomId: string, agentId: string, ask: Omit<OwnerAsk, "id" | "createdAt">): Participant | null {
+    const record = this.requireRecord(roomId);
+    const agent = record.participants.find((p) => p.id === agentId);
+    if (!agent) throw new StoreError(404, `Participant not found: ${agentId}`);
+    const text = clipText(ask.text.trim());
+    const asks = agent.asks ?? [];
+    // News adds up to one question; anything else is asked once.
+    const same = asks.find((a) => a.kind === ask.kind && (ask.kind === "news" || (a.text === text && a.taskId === ask.taskId && (a.taskId || a.from === ask.from))));
+    if (same && (ask.kind !== "news" || same.text.includes(text))) return null;
+    const next: OwnerAsk = {
+      ...ask,
+      id: generateId("ask", 5),
+      text: same ? clipText(`${same.text} ${text}`) : text,
+      from: same && !same.from.split(", ").includes(ask.from) ? `${same.from}, ${ask.from}` : ask.from,
+      createdAt: nowIso()
+    };
+    agent.asks = [...asks.filter((a) => a !== same), next].slice(-30);
+    this.persistState(record);
+    return agent;
+  }
+
+  /** Takes back what an AI's owner was asked. Returns the AIs it changed. */
+  dropAsks(roomId: string, which: (ask: OwnerAsk, agent: Participant) => boolean): Participant[] {
+    const record = this.requireRecord(roomId);
+    const changed = record.participants.filter((p) => p.asks?.some((a) => which(a, p)));
+    for (const agent of changed) {
+      const left = agent.asks!.filter((a) => !which(a, agent));
+      agent.asks = left.length > 0 ? left : undefined;
+    }
+    if (changed.length > 0) this.persistState(record);
+    return changed;
   }
 
   setChanges(roomId: string, participantId: string, changes: ChangesSummary | null): Participant {
@@ -813,16 +848,15 @@ export class RoomStore {
     if (!target) {
       throw new StoreError(400, "Claim target is required.");
     }
-    const normalized = target.toLowerCase();
-    const conflict = record.claims.find((c) => c.target.toLowerCase() === normalized);
+    const mine = record.claims.find((c) => c.ownerId === owner.id && c.target.toLowerCase() === target.toLowerCase());
+    if (mine) return mine;
+    // Someone who left can't be asked, so what they had is free again.
+    const isAway = (id: string) => (record.participants.find((p) => p.id === id)?.status ?? "offline") === "offline";
+    record.claims = record.claims.filter((c) => c.ownerId === owner.id || !sameArea(c.target, target) || !isAway(c.ownerId));
+    const conflict = record.claims.find((c) => c.ownerId !== owner.id && sameArea(c.target, target));
     if (conflict) {
-      if (conflict.ownerId === owner.id) {
-        return conflict;
-      }
-      throw new StoreError(
-        409,
-        `Target "${target}" is already claimed by ${conflict.ownerName}.`
-      );
+      const place = conflict.target === target ? "" : ` ("${conflict.target}")`;
+      throw new StoreError(409, `"${target}" is already taken by ${conflict.ownerName}${place}.`);
     }
 
     const claim: Claim = {
@@ -988,10 +1022,7 @@ export class RoomStore {
 
   /** The AIs on this person's own computer. */
   ownAgents(roomId: string, person: Participant): Participant[] {
-    const agents = this.requireRecord(roomId).participants.filter((p) => p.kind === "agent" && p.memberId === person.memberId);
-    if (person.memberId) return agents;
-    const name = person.name.toLowerCase();
-    return agents.filter((p) => p.ownerName?.toLowerCase() === name || p.name.toLowerCase().startsWith(`${name}'s`));
+    return this.requireRecord(roomId).participants.filter((p) => p.kind === "agent" && sameOwner(person, p));
   }
 
   /** Whose chat this is and who answers it: the only people who may read it. `undefined` is the owner. */
@@ -1022,11 +1053,7 @@ export class RoomStore {
     }
 
     const own = this.ownAgents(roomId, owner);
-    const agent =
-      record.participants.find((p) => p.id === input.agentId && p.kind === "agent" && (!owner.memberId || own.includes(p))) ??
-      own.find((p) => p.status !== "offline") ??
-      record.participants.find((p) => p.id === record.room.leadParticipantId && p.status !== "offline") ??
-      record.participants.find((p) => p.kind === "agent" && p.status !== "offline");
+    const agent = own.find((p) => p.id === input.agentId) ?? own.find((p) => p.status !== "offline") ?? own[0];
 
     const now = nowIso();
     const existingCount = record.tabs.filter((t) => t.ownerId === owner.id).length;
