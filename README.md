@@ -16,10 +16,10 @@ Everyone on the team types this in a terminal, in any folder:
 npx t3-multiplayer
 ```
 
-The app opens in your browser.
+The app opens in your browser, on a chat in your latest project. Your T3 Code projects are in the sidebar.
 
-- **Starting a project?** Pick one of your T3 Code projects, or make a new one. Then click **Invite** and send the link to your teammates.
-- **Joining one?** Open **Join a team**, paste the link and pick your own copy of the project. No copy yet? Click **New project** and paste its GitHub link. Your teammate clicks **Let in**, and your AI is on the team.
+- **Starting a project?** Pick one from the sidebar, or press **+** to make a new one. Then click **Invite** and send the link to your teammates.
+- **Joining one?** Press **+**, paste the link and pick your own copy of the project. No copy yet? Choose **Clone from GitHub**. Your teammate clicks **Let in**, and your AI is on the team.
 
 Everyone needs:
 
@@ -55,8 +55,9 @@ There is no Multiplayer server and no tracking: it all runs on the host's comput
 
 ## Good to know
 
-- **Stop and come back:** press Ctrl+C. Next time, pick the same project to carry on where you left off, or add `--new` for a clean start. A `cloudflared` link changes each time, so send the new invite.
+- **Stop and come back:** press Ctrl+C. Next time it opens where you left off. For a clean start, run `npx t3-multiplayer <folder> --new`. A `cloudflared` link changes each time, so send the new invite.
 - **Keep the laptop open.** The project stops while the host's computer sleeps, and carries on when it wakes. On a Mac, Multiplayer keeps it from dozing off, but not from sleeping when you close the lid.
+- **Update:** `npx t3-multiplayer@latest` gets the newest version. Everyone on a team should use the same one.
 - **Shortcuts:** `npx t3-multiplayer <folder>` goes straight into a project, and `npx t3-multiplayer "<invite link>"` fills in the invite.
 - **What it reads from T3 Code's files:** the names and folders of your projects, and your theme, so the page opens in your own colours. Nothing else, and it only reads. Pick other colours under **Settings**.
 - **All options:** `npx t3-multiplayer --help`

@@ -30,6 +30,10 @@
         <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18" /></symbol>
         <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6" /></symbol>
         <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.500h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" /></symbol>
+        <symbol id="i-back" viewBox="0 0 24 24"><path d="M19 12H5M11 6l-6 6 6 6" /></symbol>
+        <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5" /></symbol>
+        <symbol id="i-team" viewBox="0 0 24 24"><circle cx="9" cy="8.500" r="3.200" /><path d="M3 19.500c.4-3.400 2.700-5.500 6-5.500s5.600 2.100 6 5.500M15.500 5.700a3 3 0 0 1 0 5.600M17.500 14.400c2 .7 3.200 2.500 3.500 5.100" /></symbol>
+        <symbol id="i-git" viewBox="0 0 24 24"><circle cx="7" cy="5.500" r="2" /><circle cx="7" cy="18.500" r="2" /><circle cx="17" cy="8.500" r="2" /><path d="M7 7.500v9M17 10.500c0 3-4 3.500-8.500 5.500" /></symbol>
         <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6" /></symbol>
       </defs>
     </svg>
@@ -54,23 +58,6 @@
           <button id="tab-create" type="button" role="tab" aria-selected="true">New project</button>
           <button id="tab-join" type="button" role="tab" aria-selected="false">Join a team</button>
         </div>
-
-        <!-- When this page belongs to the app running on this computer -->
-        <section id="chooser" class="chooser" hidden>
-          <p id="chooser-problem" class="form-error" role="alert" hidden></p>
-          <label class="field" id="chooser-invite-field" hidden>
-            <span>Invite link</span>
-            <input id="chooser-invite" type="text" placeholder="Paste what your teammate sent" autocomplete="off" spellcheck="false" />
-          </label>
-          <div class="chooser-head">
-            <h2 id="chooser-title"></h2>
-            <button id="btn-new-project" class="btn btn-quiet btn-sm" type="button"><svg class="i"><use href="#i-plus" /></svg>New project</button>
-          </div>
-          <input id="chooser-filter" class="chooser-filter" type="search" placeholder="Find a project" aria-label="Find a project" autocomplete="off" spellcheck="false" hidden />
-          <div id="chooser-list" class="chooser-list"></div>
-          <button id="btn-other-folder" class="link-btn" type="button">Choose another folder</button>
-          <label class="chooser-name">Teammates see you as <input id="chooser-name" type="text" autocomplete="given-name" maxlength="40" spellcheck="false" /></label>
-        </section>
 
         <form id="create-room-form" class="form">
           <label class="field">
@@ -111,35 +98,6 @@
       </div>
     </main>
 
-    <dialog id="new-project-dialog" class="dialog" aria-labelledby="new-project-title">
-      <header>
-        <h2 id="new-project-title">New project</h2>
-        <button class="icon-btn" type="button" data-close-dialog aria-label="Close"><svg class="i"><use href="#i-close" /></svg></button>
-      </header>
-      <form id="new-project-form" class="form">
-        <label class="field">
-          <span>Name, or a GitHub link to copy</span>
-          <input id="new-project-name" type="text" placeholder="Hackathon MVP" autocomplete="off" spellcheck="false" required autofocus />
-        </label>
-        <p id="new-project-error" class="form-error" role="alert" hidden></p>
-        <p class="dialog-note">It also shows up in T3 Code.</p>
-        <div class="dialog-actions"><button id="btn-create-project" type="submit" class="btn btn-primary">Create</button></div>
-      </form>
-    </dialog>
-
-    <dialog id="folder-dialog" class="dialog" aria-labelledby="folder-title">
-      <header>
-        <h2 id="folder-title">Choose a folder</h2>
-        <button class="icon-btn" type="button" data-close-dialog aria-label="Close"><svg class="i"><use href="#i-close" /></svg></button>
-      </header>
-      <form id="folder-form" class="form">
-        <input id="folder-path" class="chooser-filter" type="text" aria-label="Folder" autocomplete="off" spellcheck="false" autofocus />
-        <div id="folder-list" class="chooser-list"></div>
-        <p id="folder-error" class="form-error" role="alert" hidden></p>
-        <div class="dialog-actions"><button id="btn-use-folder" type="button" class="btn btn-primary"></button></div>
-      </form>
-    </dialog>
-
     <!-- Workspace -->
     <div id="workspace-view" class="workspace" hidden>
       <div id="scrim" class="scrim"></div>
@@ -162,7 +120,13 @@
             <span id="activity-dot" class="dot"></span>
           </button>
 
-          <div class="sidebar-label needs-member">
+          <div id="projects-label" class="sidebar-label" hidden>
+            <span>Projects</span>
+            <button id="btn-add-project" class="icon-btn icon-btn-sm" type="button" aria-label="Add project" title="Add project">
+              <svg class="i"><use href="#i-plus" /></svg>
+            </button>
+          </div>
+          <div id="chats-label" class="sidebar-label needs-member">
             <span>Your chats</span>
             <button id="btn-new-tab" class="icon-btn icon-btn-sm" type="button" aria-label="New chat with your AI" title="New chat with your AI">
               <svg class="i"><use href="#i-new" /></svg>
@@ -210,6 +174,15 @@
 
         <!-- Whatever needs this person right now -->
         <div id="attention" class="attention" role="status" hidden></div>
+
+        <!-- Before there is a project to show -->
+        <main id="view-blank" class="pane" hidden>
+          <div class="feed"><div class="empty">
+            <h2 id="blank-title"></h2>
+            <p id="blank-text"></p>
+            <div id="blank-actions" class="suggestions"></div>
+          </div></div>
+        </main>
 
         <!-- AI Activity: read-only -->
         <main id="view-ai-activity" class="pane">
@@ -287,12 +260,28 @@
       </aside>
     </div>
 
+    <!-- Projects: open one, add one, or join a team -->
+    <dialog id="picker" class="dialog picker" aria-label="Projects">
+      <div class="picker-head">
+        <button id="picker-back" class="icon-btn" type="button" aria-label="Back"><svg class="i"><use href="#i-back" /></svg></button>
+        <input id="picker-input" type="text" role="combobox" aria-expanded="true" aria-controls="picker-list" autocomplete="off" spellcheck="false" autofocus />
+      </div>
+      <p id="picker-note" class="picker-note" role="status" hidden></p>
+      <p id="picker-error" class="form-error" role="alert" hidden></p>
+      <div id="picker-list" class="picker-list" role="listbox"></div>
+    </dialog>
+
     <!-- Settings -->
     <dialog id="settings-dialog" class="dialog" aria-labelledby="settings-title">
       <header>
         <h2 id="settings-title">Settings</h2>
         <button class="icon-btn" type="button" data-close-dialog aria-label="Close"><svg class="i"><use href="#i-close" /></svg></button>
       </header>
+      <div id="name-setting" hidden>
+        <h3>Your name</h3>
+        <label class="field"><input id="setting-name" type="text" maxlength="40" autocomplete="given-name" spellcheck="false" aria-label="Your name" /></label>
+        <p class="dialog-note name-note">What teammates call you in projects you open from now on.</p>
+      </div>
       <h3>Colour theme</h3>
       <div id="theme-grid" class="theme-grid" role="radiogroup" aria-label="Colour theme"></div>
       <h3>Appearance</h3>
@@ -368,14 +357,12 @@
         <h2 id="invite-title">Invite a teammate</h2>
         <button class="icon-btn" type="button" data-close-dialog aria-label="Close"><svg class="i"><use href="#i-close" /></svg></button>
       </header>
-      <p id="invite-warning" class="dialog-warning" hidden>
-        This invite only works on this computer. Connect to the internet and start the project again to invite people elsewhere.
-      </p>
-      <p class="dialog-note">Teammates run <code>npx t3-multiplayer</code>, choose <strong>Join a team</strong> and paste this link. You let each person in when they show up here.</p>
+      <p class="dialog-note">Teammates run <code>npx t3-multiplayer</code>, press <strong>+</strong> and paste this link. You let each person in when they show up here.</p>
       <div class="copy-box">
         <code id="invite-link"></code>
         <button class="btn btn-primary btn-sm" type="button" data-copy-invite autofocus>Copy invite</button>
       </div>
+      <p id="invite-warning" class="dialog-note" hidden></p>
       <div id="invite-watch" hidden>
         <h3>Just watching</h3>
         <p class="dialog-note">For judges and friends. They see what each AI is doing and who does what, but no chats or code, and they can't change anything.</p>

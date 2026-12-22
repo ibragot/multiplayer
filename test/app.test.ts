@@ -170,28 +170,46 @@ describe("Choosing a project in the app", () => {
   it("opens a chosen folder with the AI connected, once", async () => {
     const dir = tempDir();
     const folder = folderIn(dir, "shop");
-    const { app, key, lines } = await startApp({ baseDir: dir });
-    const opens = await Promise.all([1, 2].map(() => ask(app, key, "POST", "open", { path: folder, title: "The Shop", userName: "Noor" })));
+    const { app, key } = await startApp({ baseDir: dir, userName: "Noor" });
+    const opens = await Promise.all([1, 2].map(() => ask(app, key, "POST", "open", { key: folder, title: "The Shop" })));
     assert.equal(opens[0]!.status, 200, opens[0]!.body.error);
-    assert.equal(opens[0]!.body.url, opens[1]!.body.url);
+    assert.deepEqual(opens[0]!.body, opens[1]!.body);
 
     const [room, ...others] = app.server.store.listRooms();
     assert.equal(others.length, 0);
     assert.equal(room!.name, "The Shop");
+    assert.deepEqual(opens[0]!.body, { key: folder, roomId: room!.id, token: room!.joinToken, userName: "Noor" });
     const [agent] = app.server.store.getParticipants(room!.id);
     assert.equal(agent!.name, "Noor's AI");
     assert.equal(room!.leadParticipantId, agent!.id);
-    assert.ok(lines.some((l) => l.includes("Invite teammates")));
 
-    const { projects } = (await ask(app, key, "GET")).body;
-    assert.deepEqual([projects[0].path, projects[0].url], [folder, opens[0]!.body.url]);
+    const { projects } = (await ask(app, key, "GET", "projects")).body;
+    assert.deepEqual([projects[0].key, projects[0].status, projects[0].roomId], [folder, "online", room!.id]);
     // Where the folder is stays between the owner and this computer.
     const page = await fetch(`${app.url}/rooms/${room!.id}`, { headers: { Authorization: `Bearer ${room!.joinToken}` } });
     assert.doesNotMatch(await page.text(), new RegExp(folder));
 
-    const missing = await ask(app, key, "POST", "open", { path: path.join(dir, "nope") });
+    const missing = await ask(app, key, "POST", "open", { key: path.join(dir, "nope") });
     assert.equal(missing.status, 400);
     assert.match(missing.body.error, /no folder/);
+  });
+
+  it("can't be reached by others until someone is invited, and stays reachable after", async () => {
+    const dir = tempDir();
+    const dataDir = path.join(dir, "data");
+    const first = await startApp({ dataDir });
+    const { roomId } = await first.app.openProject(folderIn(dir, "shop"));
+    assert.equal(first.app.server.shareUrl, undefined);
+    const { body } = await ask(first.app, first.key, "POST", "invite", { roomId });
+    assert.equal(new URL(body.url).origin, first.app.server.shareUrl);
+    assert.equal(parseInviteLink(body.url).roomId, roomId);
+    await first.app.close();
+
+    const again = await startApp({ dataDir });
+    await again.app.openProject(folderIn(dir, "other"));
+    assert.equal(again.app.server.shareUrl, undefined);
+    await again.app.openProject(path.join(dir, "shop"));
+    await until(async () => again.app.server.shareUrl);
   });
 
   it("goes back to the same project next time, and tells same-named folders apart", async () => {
@@ -200,57 +218,110 @@ describe("Choosing a project in the app", () => {
     const dataDir = path.join(dir, "data");
     const first = await startApp({ dataDir });
     const a = await first.app.openProject(one);
-    const b = await first.app.openProject(two);
+    await ask(first.app, first.key, "POST", "open", { key: one });
+    const b = (await ask(first.app, first.key, "POST", "open", { key: two })).body;
     assert.notEqual(a.roomId, b.roomId);
+    assert.equal((await ask(first.app, first.key, "POST", "name", { userName: " Someone " })).body.userName, "Someone");
+    assert.equal((await ask(first.app, first.key, "POST", "name", { userName: " " })).status, 400);
     await first.app.close();
 
     const again = await startApp({ dataDir });
-    const back = await again.app.openProject(two, { title: "Another title", userName: "Someone" });
-    assert.deepEqual([back.roomId, back.resumed], [b.roomId, true]);
+    assert.equal(again.key, first.key); // so tabs left open keep working
+    assert.notEqual(again.key, (await startApp()).key);
+    const list = (await ask(again.app, again.key, "GET")).body;
+    assert.equal(list.userName, "Someone");
+    // Latest opened first, which is the one the page opens on.
+    assert.deepEqual(list.projects.slice(0, 2).map((p: any) => [p.key, p.roomId, p.status]), [[two, b.roomId, undefined], [one, a.roomId, undefined]]);
+    const back = await again.app.openProject(two, { title: "Another title" });
+    assert.deepEqual([back.roomId, back.resumed, back.userName], [b.roomId, true, "Someone"]);
     // A different name doesn't leave a second AI behind.
-    assert.equal(again.app.server.store.getParticipants(b.roomId).filter((p) => p.kind === "agent").length, 1);
+    const agents = again.app.server.store.getParticipants(b.roomId).filter((p) => p.kind === "agent");
+    assert.deepEqual(agents.map((p) => p.ownerName), ["Someone"]);
     await again.app.close();
 
     const clean = await startApp({ dataDir });
-    assert.notEqual((await clean.app.openProject(two, { fresh: true })).roomId, b.roomId);
+    const fresh = await clean.app.openProject(two, { fresh: true });
+    assert.notEqual(fresh.roomId, b.roomId);
+    await clean.app.close();
+    assert.equal((await (await startApp({ dataDir })).app.openProject(two)).roomId, fresh.roomId);
   });
 
-  it("joins a teammate from the page once they agree", async () => {
+  it("joins a teammate and works with their project from its own page", async () => {
     const dir = tempDir();
     const host = await startApp({ userName: "Maya" });
     const project = await host.app.openProject(folderIn(dir, "host"));
-    const { app, key } = await startApp({ userName: "Leo" });
+    const dataDir = path.join(dir, "leo");
+    const { app, key } = await startApp({ userName: "Leo", dataDir });
     const copy = folderIn(dir, "copy");
 
-    const invite = `Join us!\n\nnpx t3-multiplayer\n\n${project.invite}`;
+    const link = (await host.app.invite(project.roomId)).url;
+    const invite = `Join us!\n\nnpx t3-multiplayer\n\n${link}`;
     assert.equal((await ask(app, key, "POST", "join", { invite: "hello", path: copy })).status, 400);
     assert.deepEqual((await ask(app, key, "POST", "join", { invite, path: copy })).body, { state: "waiting" });
 
-    const owner = new RoomClient({ serverUrl: host.app.url, token: host.app.server.store.getRoom(project.roomId).joinToken });
+    const owner = new RoomClient({ serverUrl: host.app.url, token: project.token });
     const request = await until(async () => (await owner.getAccess(project.roomId)).requests?.[0]);
     assert.equal(request.name, "Leo");
+    assert.equal((await ask(host.app, host.key, "GET", "projects")).body.projects.find((p: any) => p.key === project.key).requests, 1);
     await owner.answerRequest(project.roomId, request.id, true);
 
-    const done = await until(async () => {
+    const { project: joined } = await until(async () => {
       const { body } = await ask(app, key, "GET", "join");
       assert.notEqual(body.state, "failed", body.error);
       return body.state === "done" && body;
     });
-    const hash = new URLSearchParams(new URL(done.url).hash.slice(1));
-    assert.deepEqual([hash.get("name"), hash.get("home")], ["Leo", app.url]);
+    assert.deepEqual([joined.key, joined.roomId, joined.userName], [project.roomId, project.roomId, "Leo"]);
     assert.ok(host.app.server.store.getParticipants(project.roomId).some((p) => p.name === "Leo's AI" && p.status !== "offline"));
-    const { projects } = (await ask(app, key, "GET")).body;
-    assert.equal(projects[0].team, "host");
+
+    // Leo's own address answers for Maya's project, with Leo's key and no more than that key allows.
+    const leo = new RoomClient({ serverUrl: app.url, token: joined.token });
+    assert.equal((await leo.getAccess(project.roomId)).role, "member");
+    const { participant } = await leo.joinRoom(project.roomId, { name: "Leo", kind: "human" });
+    assert.equal(host.app.server.store.getParticipant(project.roomId, participant.id)?.name, "Leo");
+    const events: string[] = [];
+    const sub = leo.subscribe(project.roomId, (e) => events.push(e.type));
+    cleanup.push(() => sub.close());
+    await sub.ready;
+    await owner.createTask(project.roomId, { assignedById: participant.id, title: "Write tests" });
+    await until(async () => events.includes("task.created"));
+    await assert.rejects(leo.resetLinks(project.roomId), /403|owner|host/i);
+    const nobody = new RoomClient({ serverUrl: app.url, token: "nope" });
+    await assert.rejects(nobody.getSnapshot(project.roomId));
+
+    // Next time it's in the list and opens without asking again.
+    await app.close();
+    const again = await startApp({ userName: "Leo", dataDir });
+    const row = (await ask(again.app, again.key, "GET", "projects")).body.projects[0];
+    assert.deepEqual([row.title, row.team, row.roomId], ["host", true, project.roomId]);
+    const reopened = await ask(again.app, again.key, "POST", "open", { key: row.key });
+    assert.equal(reopened.body.token, joined.token, reopened.body.error);
+    await ask(again.app, again.key, "POST", "leave", { roomId: project.roomId });
+    assert.equal((await ask(again.app, again.key, "GET", "projects")).body.projects.some((p: any) => p.team), false);
+  });
+
+  it("says so when the teammate's computer is gone", async () => {
+    const { app } = await startApp();
+    app.server.elsewhere = () => "http://127.0.0.1:1";
+    const res = await fetch(`${app.url}/rooms/rm_x`, { headers: { Authorization: "Bearer x" } });
+    assert.equal(res.status, 502);
+    assert.match(((await res.json()) as any).error, /teammate's computer/);
+    // Only for the page on this computer.
+    const port = Number(new URL(app.url).port);
+    const status = await new Promise((resolve) =>
+      http.get({ port, path: "/rooms/rm_x", headers: { Host: "abc.trycloudflare.com" } }, (r) => (r.resume(), resolve(r.statusCode)))
+    );
+    assert.notEqual(status, 502);
   });
 
   it("says why joining failed, and can be cancelled", async () => {
     const dir = tempDir();
     const host = await startApp();
     const project = await host.app.openProject(folderIn(dir, "host"));
+    const invite = (await host.app.invite(project.roomId)).url;
     const { app, key } = await startApp({ userName: "Leo" });
     const { store } = host.app.server;
 
-    await ask(app, key, "POST", "join", { invite: project.invite, path: dir });
+    await ask(app, key, "POST", "join", { invite, path: dir });
     const asked = await until(async () => store.getRequests(project.roomId)[0]);
     store.answerRequest(project.roomId, asked.id, false);
     const failed = await until(async () => {
@@ -259,7 +330,7 @@ describe("Choosing a project in the app", () => {
     });
     assert.match(failed.error, /didn't let you in/);
 
-    await ask(app, key, "POST", "join", { invite: project.invite, path: dir });
+    await ask(app, key, "POST", "join", { invite, path: dir });
     const second = await until(async () => store.getRequests(project.roomId)[0]);
     await ask(app, key, "DELETE", "join");
     store.answerRequest(project.roomId, second.id, true);
@@ -271,12 +342,18 @@ describe("Choosing a project in the app", () => {
     const dir = tempDir();
     const dataDir = path.join(dir, "data");
     assert.equal(await findRunningApp(dataDir), null);
-    const { app } = await startApp({ dataDir });
+    const { app, key } = await startApp({ dataDir });
     const running = await findRunningApp(dataDir);
     assert.equal(running!.startUrl(), app.startUrl());
-    const url = await running!.open(folderIn(dir, "shop"));
-    assert.equal((await app.openProject(path.join(dir, "shop"))).url, url);
-    if (process.platform !== "win32") assert.equal(fs.statSync(path.join(dataDir, "running.json")).mode & 0o777, 0o600);
+    await running!.open(folderIn(dir, "shop"));
+    assert.equal((await ask(app, key, "GET")).body.projects[0].key, path.join(dir, "shop"));
+    if (process.platform !== "win32") {
+      for (const file of ["running.json", "app.json"]) assert.equal(fs.statSync(path.join(dataDir, file)).mode & 0o777, 0o600);
+    }
+    // After an update, the old one has to make way first.
+    const file = path.join(dataDir, "running.json");
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), version: "0.0.1" }));
+    await assert.rejects(findRunningApp(dataDir), /Press Ctrl\+C there/);
     await app.close();
     assert.equal(await findRunningApp(dataDir), null);
   });

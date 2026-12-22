@@ -4,7 +4,6 @@ const STORAGE_RECENT = "multiplayer_recent_rooms_v1";
 const STORAGE_USER = "multiplayer_user_name_v1";
 const STORAGE_LAYOUT = "multiplayer_layout_v1";
 const STORAGE_APP = "multiplayer_app_v1"; // key to the app on this computer
-const STORAGE_HOME = "multiplayer_home_v1"; // where that app is, seen from a teammate's page
 const STORAGE_NOTIFY = "multiplayer_notify_v1";
 
 const narrow = window.matchMedia("(max-width: 1080px)");
@@ -39,7 +38,12 @@ const state = {
   token: null,
   role: null, // "owner" | "member" | "watcher"
   access: {}, // what the owner needs to know: links, who is asking to join, who is in
-  app: null, // what the app on this computer says: { userName, problem, projects }
+  app: null, // set on a person's own computer, where the page can open projects: { userName, problem }
+  projects: [], // what the sidebar lists there
+  projectKey: null, // the one that's open
+  switching: null, // the one being opened
+  allProjects: false, // whether the sidebar shows more than the latest
+  reach: null, // who can open an invite: "anywhere" | "wifi" | "here"
   canCreate: true, // whether projects can be started on this server
   userName: loadUserName(),
   me: null,
@@ -516,7 +520,7 @@ function renderAttention() {
   const question = myQuestion();
   let html = "";
   if (state.lostSince && Date.now() - state.lostSince > 3000) {
-    html = `<p><strong>Connection lost.</strong> Trying to get back. If this stays, check that the host is still running the project.</p>`;
+    html = `<p><strong>Connection lost.</strong> Trying to get back. ${state.app && state.role === "owner" ? "If this stays, start <code>npx t3-multiplayer</code> again." : "If this stays, check that the host is still running the project."}</p>`;
   } else if (state.access.requests?.length) {
     const [{ id, name }, ...others] = state.access.requests;
     html = `
@@ -532,7 +536,7 @@ function renderAttention() {
       <p><strong>Your AI got ${approve.length === 1 ? "a new task" : `${approve.length} new tasks`}:</strong> ${escapeHtml(approve.map((t) => t.title).join("; "))}</p>
       <button class="btn btn-quiet btn-sm" type="button" data-approve="later">Not now</button>
       <button class="btn btn-primary btn-sm" type="button" data-approve="start">Start</button>`;
-  } else if (mine && !isOnline(mine) && state.tabs.get(state.activeView)?.messages.length !== 0) {
+  } else if (!state.app && mine && !isOnline(mine) && state.tabs.get(state.activeView)?.messages.length !== 0) {
     // An empty chat already shows the command.
     html = `
       <p><strong>Your AI is disconnected.</strong> Run the command again in your project folder to bring it back.</p>
@@ -560,9 +564,11 @@ function renderLeftNav() {
             ? "No one is working right now"
             : "No AIs connected";
 
-  setHtml(
-    $("chat-tabs-list"),
-    myTabs()
+  renderProjects();
+}
+
+function renderChatRows() {
+  return myTabs()
       .map((t) => {
         const title = escapeHtml(chatTitle(t));
         const id = escapeHtml(t.id);
@@ -580,8 +586,51 @@ function renderLeftNav() {
             </button>
           </div>`;
       })
-      .join("")
-  );
+      .join("");
+}
+
+const monogram = (name) =>
+  `<span class="monogram" style="--hue:${hueOf(name)}" aria-hidden="true">${escapeHtml([...name][0]?.toUpperCase() || "M")}</span>`;
+
+/** Every project with the open one's chats under it, like T3 Code. A teammate's browser only has the one. */
+function renderProjects() {
+  if (!state.app) return setHtml($("chat-tabs-list"), state.room ? renderChatRows() : "");
+  const LATEST = 8;
+  const shown = state.projects.filter((p, i) => state.allProjects || i < LATEST || p.status || p.key === state.projectKey);
+  const rows = shown.map((p) => {
+    const current = p.key === state.projectKey && state.room;
+    const title = current ? state.room.name : p.title;
+    const key = escapeHtml(p.key);
+    const asks = !current && p.requests > 0;
+    const side = current
+      ? `<button class="project-side icon-btn icon-btn-sm" type="button" data-new-chat aria-label="New chat in ${escapeHtml(title)}" title="New chat">${icon("new")}</button>`
+      : p.team && !p.status
+        ? `<button class="project-side quiet icon-btn icon-btn-sm" type="button" data-leave="${escapeHtml(p.roomId)}" aria-label="Remove ${escapeHtml(title)} from the list" title="Remove from list">${icon("close")}</button>`
+        : "";
+    const status = current
+      ? ""
+      : state.switching === p.key
+        ? `<span class="chat-state"><span class="dot" data-status="thinking"></span></span>`
+        : asks
+          ? `<span class="chat-state asks">Wants in</span>`
+          : p.status
+            ? `<span class="chat-state" title="${p.status === "thinking" ? "Your AI is working" : "Your AI is connected"}"><span class="dot" data-status="${p.status}"></span></span>`
+            : "";
+    return `
+      <div class="project-row">
+        <button class="nav-row ${current ? "current" : ""}" type="button" data-project="${key}" title="${escapeHtml(p.team ? `A teammate's project. Your copy: ${p.where}` : p.where)}" ${current ? 'aria-current="true"' : ""}>
+          ${monogram(title)}
+          <span class="nav-text"><span class="nav-title">${escapeHtml(title)}</span></span>
+          ${p.team ? `<span class="project-team" title="A teammate's project">${icon("team")}</span>` : ""}
+          ${status}
+        </button>
+        ${side}
+      </div>
+      ${current ? `<div class="project-chats">${renderChatRows()}</div>` : ""}`;
+  });
+  const hidden = state.projects.length - shown.length;
+  if (hidden > 0) rows.push(`<button class="show-more" type="button" data-show-more>Show more</button>`);
+  setHtml($("chat-tabs-list"), rows.join(""));
 }
 
 function renderChatState(tab, unread) {
@@ -773,7 +822,10 @@ function renderChat(forceScroll = false) {
   let html;
   if (messages.length === 0) {
     const building = placeholderGoal(state.room.task);
-    const title = !agent ? "Connect your AI" : building ? "What are we building?" : `What's next for ${escapeHtml(state.room.name)}?`;
+    const where = state.app
+      ? `<button class="project-pick" type="button" data-pick-project title="Choose another project">${escapeHtml(state.room.name)}${icon("chevron")}</button>`
+      : escapeHtml(state.room.name);
+    const title = !agent ? "Connect your AI" : `What should we build in ${where}?`;
     let body;
     if (!agent) {
       body = `
@@ -1167,6 +1219,8 @@ function renderSettings() {
 }
 
 function openSettings() {
+  $("name-setting").hidden = !state.app;
+  if (state.app) $("setting-name").value = state.app.userName;
   renderSettings();
   $("settings-dialog").showModal();
 }
@@ -1182,24 +1236,45 @@ function openProjectDialog() {
 const inviteLink = (origin, token) => `${origin}/r/${encodeURIComponent(state.roomId)}#token=${encodeURIComponent(token)}`;
 
 /** Connects this person's own AI. It carries their key, so nobody has to let them in again. */
-const buildOneLiner = () => `npx t3-multiplayer "${inviteLink(location.origin, state.token)}"`;
+const buildOneLiner = () => `npx t3-multiplayer "${inviteLink(shareOrigin(), state.token)}"`;
 
 /** Where teammates reach this project. The host's own page is on an address only they can open. */
 const shareOrigin = () => state.access.shareUrl || location.origin;
 const buildInvite = () => inviteLink(shareOrigin(), state.access.inviteToken);
 const inviteMessage = () =>
-  `Join ${state.room.name} on Multiplayer. Run this in a terminal, choose "Join a team" and paste the link:\n\nnpx t3-multiplayer\n\n${buildInvite()}`;
+  `Join ${state.room.name} on Multiplayer. Run this in a terminal, then press + next to Projects and paste the link:\n\nnpx t3-multiplayer\n\n${buildInvite()}`;
 
 async function openInvite() {
+  const { roomId } = state;
   state.access = await api("GET", roomPath("/access"));
+  // Nobody outside can reach this computer until there is someone to invite.
+  const own = state.app && state.role === "owner";
+  if (own) state.reach = null;
   renderInvite();
   if (!$("invite-dialog").open) $("invite-dialog").showModal();
+  if (!own) return;
+  const { reach, url } = await appApi("POST", "invite", { roomId });
+  if (state.roomId !== roomId) return;
+  state.reach = reach;
+  state.access.shareUrl = new URL(url).origin;
+  renderInvite();
+  $("invite-dialog").querySelector("[data-copy-invite]").focus();
 }
 
 function renderInvite() {
-  $("invite-link").textContent = buildInvite();
+  const ready = !state.app || state.role !== "owner" || Boolean(state.reach);
+  $("invite-link").textContent = ready ? buildInvite() : "Getting a link your teammates can open…";
+  for (const button of $("invite-dialog").querySelectorAll("[data-copy-invite], #btn-copy-chat-link")) button.disabled = !ready;
   $("invite-watch").hidden = state.role !== "owner";
-  $("invite-warning").hidden = !/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::|$)/.test(shareOrigin());
+  const here = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::|$)/.test(shareOrigin());
+  $("invite-warning").hidden = !ready || (!here && state.reach !== "wifi");
+  $("invite-warning").className = here ? "dialog-warning" : "dialog-note";
+  setHtml(
+    $("invite-warning"),
+    here
+      ? "This link only works on this computer. Connect to the internet and start Multiplayer again to invite people."
+      : "This link works on your Wi-Fi. To invite people anywhere, run <code>brew install cloudflared</code> once and start Multiplayer again."
+  );
 }
 
 function parseInviteUrl(raw) {
@@ -1250,6 +1325,11 @@ async function catchUp() {
     else render();
   } catch (err) {
     if (err.status !== 401 && err.status !== 403 && err.status !== 404) return;
+    if (state.app) {
+      leaveRoom();
+      void refreshProjects();
+      return showBlank("This project isn't available any more", "Your teammate stopped it, or removed you. If they send a new invite, paste it here.", [["Join a team", "join"], ["Open another project", "all"]]);
+    }
     leaveToLobby();
     showLobbyError("You don't have access to this project any more. Ask your teammate for a new link.");
   }
@@ -1272,6 +1352,8 @@ async function connectStream(lastEventId) {
     connected = true;
     if (!state.lostSince) return;
     state.lostSince = 0;
+    // The app was started again, so have it connect this project's AI too.
+    if (state.app && state.projectKey) void appApi("POST", "open", { key: state.projectKey }).catch(() => {});
     void catchUp();
   };
 
@@ -1511,52 +1593,9 @@ function showNameForm(roomId, token) {
 }
 
 async function enterRoom(roomId, token, userName) {
-  const { role } = await accessOf(roomId, token);
-  if (role === "watcher") return enterWatching(roomId, token);
   const name = (userName || "").trim() || "Member";
-  // Remembered per browser, so closing the tab and coming back keeps your chats.
-  const pidKey = `multiplayer_pid_${roomId}`;
-
   try {
-    const joined = await api(
-      "POST",
-      `/rooms/${encodeURIComponent(roomId)}/join`,
-      { participantId: load(pidKey, undefined), name, kind: "human", machine: "Web App" },
-      token
-    );
-    Object.assign(state, {
-      roomId,
-      token,
-      role,
-      userName: name,
-      me: joined.participant,
-      drafts: new Map(),
-      unread: new Set(),
-      dismissed: new Set(load(`multiplayer_dismissed_${roomId}`, [])),
-      focus: null,
-      clockSkew: Date.now() - Date.parse(joined.participant.lastSeenAt),
-      activeView: "activity"
-    });
-    applySnapshot(joined.snapshot);
-    state.access = await api("GET", roomPath("/access"));
-
-    save(pidKey, joined.participant.id);
-    try {
-      localStorage.setItem(STORAGE_USER, name);
-    } catch {}
-    saveRecentRoom({ roomId, name: state.room.name, token });
-    hideToken(roomId, token);
-
-    if (![...state.tabs.values()].some((t) => t.ownerId === state.me.id)) {
-      const res = await api("POST", roomPath("/tabs"), { ownerId: state.me.id, title: "My AI" }).catch(() => null);
-      if (res) state.tabs.set(res.tab.id, res.tab);
-    }
-
-    openWorkspace();
-    // Straight to the composer, like T3 Code, or back to whatever was open last time.
-    const lastView = load(`multiplayer_view_${roomId}`, null);
-    setActiveView(lastView === "activity" || state.tabs.has(lastView) ? lastView : myTabs()[0]?.id || "activity");
-    connectStream(joined.lastEventId);
+    await joinRoom(roomId, token, name);
   } catch (err) {
     if (err.status === 404 || err.status === 401) forgetRoom(roomId);
     showWorkspace(false);
@@ -1572,8 +1611,56 @@ async function enterRoom(roomId, token, userName) {
   }
 }
 
+async function joinRoom(roomId, token, name) {
+  const { role } = await accessOf(roomId, token);
+  if (role === "watcher") return enterWatching(roomId, token);
+  // Remembered per browser, so closing the tab and coming back keeps your chats.
+  const pidKey = `multiplayer_pid_${roomId}`;
+
+  const joined = await api(
+    "POST",
+    `/rooms/${encodeURIComponent(roomId)}/join`,
+    { participantId: load(pidKey, undefined), name, kind: "human", machine: "Web App" },
+    token
+  );
+  Object.assign(state, {
+    roomId,
+    token,
+    role,
+    userName: name,
+    me: joined.participant,
+    unread: new Set(),
+    dismissed: new Set(load(`multiplayer_dismissed_${roomId}`, [])),
+    focus: null,
+    clockSkew: Date.now() - Date.parse(joined.participant.lastSeenAt),
+    activeView: "activity"
+  });
+  applySnapshot(joined.snapshot);
+  state.access = await api("GET", roomPath("/access"));
+
+  save(pidKey, joined.participant.id);
+  try {
+    localStorage.setItem(STORAGE_USER, name);
+  } catch {}
+  saveRecentRoom({ roomId, name: state.room.name, token });
+  hideToken(roomId, token);
+
+  if (![...state.tabs.values()].some((t) => t.ownerId === state.me.id)) {
+    const res = await api("POST", roomPath("/tabs"), { ownerId: state.me.id, title: "My AI" }).catch(() => null);
+    if (res) state.tabs.set(res.tab.id, res.tab);
+  }
+
+  openWorkspace();
+  // Straight to the composer, like T3 Code, or back to whatever was open last time.
+  const lastView = load(`multiplayer_view_${roomId}`, null);
+  setActiveView(lastView === "activity" || state.tabs.has(lastView) ? lastView : myTabs()[0]?.id || "activity");
+  connectStream(joined.lastEventId);
+}
+
 function openWorkspace() {
   document.body.dataset.role = state.role;
+  delete document.body.dataset.blank;
+  $("view-blank").hidden = true;
   // Everything in this panel is a button that changes something.
   $("artifact-entries").inert = isWatching();
   $("top-project-name").disabled = isWatching();
@@ -1594,16 +1681,22 @@ async function enterWatching(roomId, token) {
   connectStream();
 }
 
-function leaveToLobby() {
+/** Lets go of the open project. What was typed stays. */
+function leaveRoom() {
+  if (state.activeView !== "activity") state.drafts.set(state.activeView, $("tab-composer-input").value);
   disconnectStream();
   if (state.roomId && state.me) {
     void api("POST", roomPath("/leave"), { participantId: state.me.id }).catch(() => {});
   }
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
-  Object.assign(state, { roomId: null, token: null, role: null, access: {}, me: null, room: null, pendingInvite: null });
+  Object.assign(state, { roomId: null, token: null, role: null, access: {}, me: null, room: null, pendingInvite: null, projectKey: null });
+  document.title = "Multiplayer — Companion for T3 Code";
+}
+
+function leaveToLobby() {
+  leaveRoom();
   $("join-link-field").hidden = false;
   history.replaceState({}, "", "/");
-  document.title = "Multiplayer — Companion for T3 Code";
   showWorkspace(false);
   void showStart();
 }
@@ -1611,138 +1704,326 @@ function leaveToLobby() {
 const LOBBY_LEAD = $("lobby-lead").textContent;
 
 function showLobbyTab(which) {
-  const joining = which === "join" || (!state.canCreate && !state.app);
-  // Someone who opened an invite here only has to say who they are.
-  const choosing = Boolean(state.app) && !state.pendingInvite;
+  const joining = which === "join" || !state.canCreate;
   $("tab-create").setAttribute("aria-selected", String(!joining));
   $("tab-join").setAttribute("aria-selected", String(joining));
-  $("tab-create").textContent = state.app ? "Your projects" : "New project";
-  $("chooser").hidden = !choosing;
-  $("create-room-form").hidden = choosing || joining;
-  $("join-room-form").hidden = choosing || !joining;
-  $("chooser-invite-field").hidden = !joining;
-  $("chooser-title").textContent = joining ? "Your copy of the project" : "Choose a project";
+  $("create-room-form").hidden = joining;
+  $("join-room-form").hidden = !joining;
   showLobbyError("");
 }
 
-/* ---------- Choosing a project, when this is the app on someone's own computer ---------- */
+/** The first page for someone whose own computer isn't running the app. */
+async function showStart() {
+  $("lobby-tabs").hidden = Boolean(state.pendingInvite) || !state.canCreate;
+  $("lobby-lead").textContent = LOBBY_LEAD;
+  renderRecentRooms();
+  showLobbyTab(state.pendingInvite || $("tab-join").getAttribute("aria-selected") === "true" ? "join" : "create");
+  showBusy();
+}
+
+/* ---------- Projects, on a person's own computer ---------- */
 
 const appApi = (method, path, body) => api(method, `/app/${path}`, body, load(STORAGE_APP, ""));
-const isJoining = () => $("tab-join").getAttribute("aria-selected") === "true";
 
-/** The first page: your projects if the app runs on this computer, else a form. */
-async function showStart({ here = "", invite = "" } = {}) {
-  const key = load(STORAGE_APP, "");
-  const fresh = !state.app;
-  state.app = key ? await appApi("GET", `?${new URLSearchParams(here ? { here } : {})}`).catch(() => null) : null;
-  // A project was opened in the meantime.
-  if (state.room) return;
-  $("lobby-tabs").hidden = Boolean(state.pendingInvite) || (!state.canCreate && !state.app);
-  $("lobby-lead").textContent = LOBBY_LEAD;
-  if (state.app) {
-    theme.setT3(state.app.theme);
-    if (fresh) $("chooser-name").value = state.userName || state.app.userName;
-    $("chooser-problem").hidden = !state.app.problem;
-    $("chooser-problem").textContent = state.app.problem || "";
-    if (invite) $("chooser-invite").value = invite;
-    renderChooser();
-    $("recent-rooms-section").hidden = true;
-  } else {
-    renderRecentRooms();
-  }
-  showLobbyTab(invite || isJoining() || state.pendingInvite ? "join" : "create");
-  showBusy();
-  if (state.app && !phone.matches) (invite ? $("chooser-list").querySelector("button") : $("chooser-filter"))?.focus({ preventScroll: true });
+/** Rows keep their place while the page is open, so nothing moves under the pointer. */
+function setProjects(rows) {
+  const byKey = new Map(rows.map((row) => [row.key, row]));
+  const known = new Set(state.projects.map((row) => row.key));
+  state.projects = [...rows.filter((row) => !known.has(row.key)), ...state.projects.flatMap((row) => byKey.get(row.key) || [])];
 }
 
-function renderChooser() {
-  const { projects } = state.app;
-  const words = $("chooser-filter").value.trim().toLowerCase();
-  $("chooser-filter").hidden = projects.length < 7;
-  const shown = projects.filter((p) => `${p.title} ${p.where}`.toLowerCase().includes(words));
+async function refreshProjects() {
+  if (!state.app) return;
+  try {
+    setProjects((await appApi("GET", "projects")).projects);
+    renderProjects();
+  } catch {
+    // The app is closed; the connection already says so.
+  }
+}
+
+/** What's there instead of a project: a sentence and what to do about it. */
+function showBlank(title, text = "", actions = []) {
+  document.body.dataset.blank = "";
+  delete document.body.dataset.role;
+  for (const id of ["view-ai-activity", "view-personal-tab", "attention"]) $(id).hidden = true;
+  $("view-blank").hidden = false;
+  $("blank-title").textContent = title;
+  $("blank-text").textContent = text;
   setHtml(
-    $("chooser-list"),
-    shown
+    $("blank-actions"),
+    actions.map(([label, mode], i) => `<button class="btn ${i ? "btn-quiet" : "btn-primary"}" type="button" data-blank-action="${mode}">${label}</button>`).join("")
+  );
+  setHtml($("connection-pill"), "");
+  showWorkspace(true);
+  applyLayout();
+  renderProjects();
+}
+
+/** Switches to a project and connects your AI to it. */
+async function openProject(key, title) {
+  if (state.switching || (state.room && state.projectKey === key)) return;
+  state.switching = key;
+  const row = state.projects.find((p) => p.key === key);
+  title ||= row?.title || "project";
+  if (state.room) renderProjects();
+  else showBlank(`Opening ${title}…`);
+  try {
+    await enterProject(await appApi("POST", "open", { key, title }));
+  } catch (err) {
+    state.switching = null;
+    if (state.room) return showToast(err.message);
+    showBlank(`${title} couldn't be opened`, err.message, [["Try again", "retry"], row?.team ? ["Paste a new invite", "join"] : ["Open another project", "all"]]);
+    state.retry = () => openProject(key, title);
+  } finally {
+    state.switching = null;
+    void refreshProjects();
+  }
+}
+
+async function enterProject({ key, roomId, token, userName }) {
+  leaveRoom();
+  state.projectKey = key;
+  await joinRoom(roomId, token, userName);
+}
+
+/** Straight into the project you were in last, or the one this terminal or address is about. */
+async function startApp({ invite }) {
+  const { problem, projects, here: folder, userName, theme: colours } = state.app;
+  theme.setT3(colours);
+  state.userName = userName;
+  setProjects(projects);
+  $("projects-label").hidden = false;
+  $("chats-label").hidden = true;
+  $("btn-back-lobby").hidden = true;
+  if (problem) {
+    state.retry = () => location.reload();
+    return showBlank("T3 Code isn't ready", problem, [["Try again", "retry"]]);
+  }
+  const roomId = decodeURIComponent(location.pathname.match(/^\/r\/([^/]+)/)?.[1] || "");
+  const target = projects.find((p) => roomId && p.roomId === roomId) || projects.find((p) => p.key === folder) || projects[0];
+  if (target) await openProject(target.key);
+  else showBlank("Add a project to start", "It can be a new one, a folder you have, or a teammate's.", [["Add a project", "add"], ["Join a team", "join"]]);
+  if (invite) openPicker("join", invite);
+}
+
+/* ---------- The picker: open, add or join ---------- */
+
+const GIT_LINK = /^(?:https?:\/\/|ssh:\/\/|git@|(?:github|gitlab)\.com\/)\S+$/i;
+const PICKER = {
+  all: { hint: "Search projects, or paste a link" },
+  add: { hint: "Name a new project, or paste a link" },
+  new: { hint: "Project name", back: "add" },
+  clone: { hint: "https://github.com/you/project", back: "add" },
+  folder: { hint: "~/", back: "add" },
+  join: { hint: "Paste the invite your teammate sent", back: "add" },
+  copy: { hint: "Search projects, or name a new one", back: "join" },
+  waiting: { hint: "" }
+};
+const picker = { mode: "all", rows: [], at: 0, invite: "", folder: null, busy: false, run: 0 };
+
+function openPicker(mode, text = "") {
+  if (!$("picker").open) {
+    Object.assign(picker, { invite: "", folder: null, busy: false });
+    $("picker").showModal();
+  }
+  Object.assign(picker, { mode, at: 0 });
+  $("picker-input").value = text;
+  $("picker-error").hidden = true;
+  $("picker-input").focus();
+  void pickerInput();
+}
+
+function pickerError(message) {
+  $("picker-error").textContent = message || "";
+  $("picker-error").hidden = !message;
+}
+
+const act = (icon, title, sub, run) => ({ icon, title, sub, run });
+const baseName = (path) => path.split(/[\\/]/).filter(Boolean).pop() || path;
+
+/** What the text typed so far can mean. */
+function pickerRows(text) {
+  const { mode, invite } = picker;
+  const words = text.toLowerCase();
+  const link = parseInviteUrl(text);
+  const create = (name) => act("plus", `Create "${name}"`, "New project", () => pickNew(name));
+  const clone = (url) => act("git", `Clone ${baseName(url.replace(/\.git$/, ""))}`, url, () => pickNew(url));
+  const browse = act("folder", "Browse a folder", "On this computer", () => openPicker("folder", "~/"));
+  const ways = [
+    act("plus", "New project", "In an empty folder", () => openPicker("new")),
+    browse,
+    act("git", "Clone from GitHub", "Or another link", () => openPicker("clone"))
+  ];
+
+  if (mode === "waiting") return [act("close", "Cancel", "", stopJoining)];
+  if (mode === "new") return text ? [create(text)] : [];
+  if (mode === "clone") return GIT_LINK.test(text) ? [clone(text)] : [];
+  if (mode === "folder") return folderRows(text);
+  if (mode === "join") return link ? [act("invite", "Join this team", new URL(link.origin).host, () => pickInvite(text))] : [];
+
+  const smart = link && !invite
+    ? [act("invite", "Join this team", new URL(link.origin).host, () => pickInvite(text))]
+    : GIT_LINK.test(text)
+      ? [clone(text)]
+      : /^(?:[~/]|[a-z]:\\)/i.test(text)
+        ? [act("folder", "Browse this folder", text, () => openPicker("folder", text))]
+        : null;
+  if (smart) return smart;
+
+  const mine = mode === "add" ? [] : state.projects.filter((p) => !(invite && p.team));
+  const found = mine
+    .filter((p) => `${p.title} ${p.where}`.toLowerCase().includes(words))
+    .map((p) => ({ monogram: p.title, title: p.title, sub: p.where, run: () => pickProject(p.key, p.title) }));
+  if (text) return [...found, create(text)];
+  const add = invite ? ways : [...ways, act("invite", "Join a team", "With a teammate's invite", () => openPicker("join"))];
+  if (found.length) found[0].heading = invite ? "Your copy of the project" : "Projects";
+  add[0].heading = invite ? "No copy yet?" : mode === "add" ? "Add a project" : "Add another";
+  return [...found, ...add];
+}
+
+function folderRows(text) {
+  const { folder } = picker;
+  if (!folder) return [];
+  const typed = text.slice(Math.max(text.lastIndexOf("/"), text.lastIndexOf("\\")) + 1).toLowerCase();
+  const go = (path) => () => openPicker("folder", `${path}/`.replace(/\/\/$/, "/"));
+  const inside = folder.folders.filter((f) => f.title.toLowerCase().startsWith(typed)).map((f) => act("folder", f.title, "", go(f.path)));
+  if (typed) return inside;
+  return [
+    act("check", `Use ${baseName(folder.path)}`, folder.where, () => pickProject(folder.path, baseName(folder.path))),
+    ...(folder.parent ? [act("back", "Parent folder", "", go(folder.parent))] : []),
+    ...inside
+  ];
+}
+
+async function pickerInput() {
+  const { mode } = picker;
+  const text = $("picker-input").value.trim();
+  const run = ++picker.run;
+  if (mode === "folder") {
+    const at = text.replace(/[^\\/]*$/, "") || "~/";
+    if (picker.folderAt !== at || !picker.folder) {
+      const folder = await appApi("GET", `folders?${new URLSearchParams({ path: at })}`).catch((err) => ({ error: err.message }));
+      if (run !== picker.run) return;
+      pickerError(folder.error);
+      Object.assign(picker, { folder: folder.error ? null : folder, folderAt: at });
+    }
+  }
+  picker.at = 0;
+  renderPicker();
+}
+
+function renderPicker() {
+  const { mode } = picker;
+  picker.rows = picker.busy ? [] : pickerRows($("picker-input").value.trim());
+  $("picker-back").hidden = !PICKER[mode].back;
+  $("picker-input").placeholder = PICKER[mode].hint;
+  $("picker-input").parentElement.hidden = mode === "waiting";
+  const note = picker.busy
+    ? picker.busy
+    : mode === "waiting"
+      ? `Waiting for the host to let you in. They see your name, ${state.app.userName}, on their page.`
+      : mode === "join"
+        ? `You join as ${state.app.userName}. You can change that in Settings.`
+        : mode === "copy"
+          ? "Your AI works in its own copy of the code. Which project is it?"
+          : "";
+  $("picker-note").hidden = !note;
+  $("picker-note").textContent = note;
+  setHtml(
+    $("picker-list"),
+    picker.rows
       .map(
-        (p) => `
-          <button type="button" data-project="${escapeHtml(p.path)}">
-            <span class="monogram" style="--hue:${hueOf(p.title)}" aria-hidden="true">${escapeHtml([...p.title][0]?.toUpperCase() || "M")}</span>
-            <span class="chooser-text">
-              <span class="chooser-row-title">${escapeHtml(p.title)}</span>
-              <span class="chooser-where">${escapeHtml(p.team ? `Joined ${p.team}` : p.where)}</span>
-            </span>
-            ${p.url ? `<span class="chooser-tag"><span class="dot" data-status="online"></span>Open</span>` : p.here ? `<span class="chooser-tag">This folder</span>` : ""}
+        (row, i) => `
+          ${row.heading ? `<h3>${row.heading}</h3>` : ""}
+          <button type="button" role="option" id="pick-${i}" tabindex="-1" data-pick="${i}" aria-selected="${i === picker.at}">
+            ${row.monogram ? monogram(row.monogram) : icon(row.icon)}
+            <span class="picker-title">${escapeHtml(row.title)}</span>
+            <span class="picker-sub">${escapeHtml(row.sub || "")}</span>
           </button>`
       )
-      .join("") || `<p class="chooser-empty">${words ? "No project matches that." : "No projects yet. Make a new one, or choose a folder."}</p>`
+      .join("")
   );
+  $("picker-list").hidden = !picker.rows.length;
+  $("picker-input").setAttribute("aria-activedescendant", picker.rows.length ? `pick-${picker.at}` : "");
 }
 
-const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function movePick(to) {
+  if (!picker.rows.length) return;
+  picker.at = (to + picker.rows.length) % picker.rows.length;
+  for (const el of $("picker-list").querySelectorAll("[data-pick]")) el.setAttribute("aria-selected", String(Number(el.dataset.pick) === picker.at));
+  $(`pick-${picker.at}`).scrollIntoView({ block: "nearest" });
+  $("picker-input").setAttribute("aria-activedescendant", `pick-${picker.at}`);
+}
 
-/** Your own project opens right away; a teammate's opens once they let you in. */
-async function chooseProject({ path, title, url }) {
-  const joining = isJoining();
-  const invite = $("chooser-invite").value.trim();
-  const userName = $("chooser-name").value.trim();
-  showLobbyError("");
-  if (joining && !parseInviteUrl(invite)) {
-    showLobbyError(invite ? "That doesn't look like an invite. Paste the whole link your teammate sent." : "Paste the invite link first, then choose your copy of the project.");
-    return $("chooser-invite").focus();
-  }
-  if (userName) {
-    state.userName = userName;
-    try {
-      localStorage.setItem(STORAGE_USER, userName);
-    } catch {}
-  }
-  if (!joining && url) return location.assign(url);
-
-  let cancelled = false;
+/** Shows what's going on while something takes a moment. */
+async function whileBusy(note, work) {
+  if (picker.busy) return;
+  picker.busy = note;
+  pickerError("");
+  renderPicker();
   try {
-    if (!joining) {
-      showBusy(`Opening ${title}`, "Connecting your AI and getting an invite link ready.");
-      return location.assign((await appApi("POST", "open", { path, title, userName })).url);
-    }
-    showWaiting(userName || state.app.userName, () => {
-      cancelled = true;
-      void appApi("DELETE", "join").catch(() => {});
-      void showStart();
-    });
-    let now = await appApi("POST", "join", { invite, path, userName });
+    return await work();
+  } catch (err) {
+    pickerError(err.message);
+  } finally {
+    picker.busy = false;
+    if ($("picker").open) renderPicker();
+  }
+}
+
+async function pickNew(nameOrLink) {
+  const project = await whileBusy(GIT_LINK.test(nameOrLink) ? "Copying the code…" : "Creating…", () => appApi("POST", "new", { name: nameOrLink }));
+  if (project) await pickProject(project.path, project.title);
+}
+
+async function pickProject(key, title) {
+  if (picker.invite) return join(key);
+  $("picker").close();
+  await openProject(key, title);
+}
+
+/** A team this person was on before still knows which folder is theirs. */
+async function pickInvite(text) {
+  picker.invite = text;
+  const { roomId } = parseInviteUrl(text);
+  if (state.projects.some((p) => p.team && p.roomId === roomId)) await join("");
+  else openPicker("copy");
+}
+
+async function join(path) {
+  const run = Symbol();
+  picker.joining = run;
+  openPicker("waiting");
+  try {
+    let now = await appApi("POST", "join", { invite: picker.invite, path });
     while (now.state === "waiting") {
-      await pause(1000);
-      if (cancelled) return;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      if (picker.joining !== run) return;
       now = await appApi("GET", "join");
     }
-    if (cancelled) return;
+    if (picker.joining !== run) return;
     if (now.state === "failed") throw new Error(now.error);
-    location.assign(now.url);
+    picker.joining = null;
+    $("picker").close();
+    await enterProject(now.project);
+    void refreshProjects();
   } catch (err) {
-    if (cancelled) return;
-    await showStart();
-    showLobbyError(err.status || joining ? err.message : "Multiplayer isn't running any more. Start it again with npx t3-multiplayer.");
+    if (picker.joining !== run && !state.projectKey) return showBlank("Couldn't open the project", err.message, [["Open another project", "all"]]);
+    picker.joining = null;
+    const { invite } = picker;
+    if (!$("picker").open) return showToast(err.message);
+    picker.invite = "";
+    openPicker("join", invite);
+    pickerError(err.message);
   }
 }
 
-async function browseTo(path) {
-  const folder = await appApi("GET", `folders?${new URLSearchParams({ path })}`);
-  state.folder = folder;
-  $("folder-error").hidden = true;
-  $("folder-path").value = folder.where;
-  const name = folder.path.split(/[\\/]/).filter(Boolean).pop() || folder.path;
-  $("btn-use-folder").textContent = `Use ${name}`;
-  const row = (path, label) =>
-    `<button type="button" data-folder="${escapeHtml(path)}">${icon("folder")}<span class="chooser-row-title">${escapeHtml(label)}</span></button>`;
-  setHtml($("folder-list"), (folder.parent ? row(folder.parent, "..") : "") + folder.folders.map((f) => row(f.path, f.title)).join(""));
-  $("folder-list").scrollTop = 0;
+function stopJoining() {
+  if (picker.joining) void appApi("DELETE", "join").catch(() => {});
+  picker.joining = null;
+  $("picker").close();
 }
-
-const tryBrowseTo = (path) =>
-  browseTo(path).catch((err) => {
-    $("folder-error").textContent = err.message;
-    $("folder-error").hidden = false;
-  });
 
 /* ---------- Chat actions ---------- */
 
@@ -1852,77 +2133,66 @@ function bindEvents() {
   click("tab-create", () => showLobbyTab("create"));
   click("tab-join", () => showLobbyTab("join"));
 
-  on("chooser-list", "click", (e) => {
-    const path = e.target.closest("[data-project]")?.dataset.project;
-    const project = state.app?.projects.find((p) => p.path === path);
-    if (project) void chooseProject(project);
+  // Projects
+  click("btn-add-project", () => openPicker("add"));
+  on("picker-input", "input", () => {
+    pickerError("");
+    void pickerInput();
   });
-  on("chooser-filter", "input", renderChooser);
-  on("chooser-filter", "keydown", (e) => {
-    if (e.key === "Enter" && !e.isComposing) $("chooser-list").querySelector("button")?.click();
+  on("picker-list", "mousemove", (e) => {
+    const at = e.target.closest("[data-pick]")?.dataset.pick;
+    if (at !== undefined && Number(at) !== picker.at) movePick(Number(at));
   });
-  on("chooser-invite", "input", () => showLobbyError(""));
-
-  click("btn-new-project", () => {
-    $("new-project-name").value = "";
-    $("new-project-error").hidden = true;
-    $("new-project-dialog").showModal();
+  on("picker-list", "click", (e) => {
+    const at = e.target.closest("[data-pick]")?.dataset.pick;
+    if (at !== undefined) attempt(async () => picker.rows[at]?.run());
   });
-  on("new-project-form", "submit", async (e) => {
-    e.preventDefault();
-    const button = $("btn-create-project");
-    button.disabled = true;
-    button.textContent = /[/@]/.test($("new-project-name").value) ? "Copying…" : "Creating…";
-    try {
-      const project = await appApi("POST", "new", { name: $("new-project-name").value });
-      $("new-project-dialog").close();
-      // While joining without an invite yet, it's just one more in the list.
-      if (isJoining() && !$("chooser-invite").value.trim()) await showStart();
-      await chooseProject(project);
-    } catch (err) {
-      $("new-project-error").textContent = err.message;
-      $("new-project-error").hidden = false;
-    } finally {
-      button.disabled = false;
-      button.textContent = "Create";
+  const goBack = () => {
+    const to = PICKER[picker.mode].back;
+    if (picker.mode === "copy") picker.invite = "";
+    // Back to the list of projects if that's where it started, or to whose copy it is while joining.
+    openPicker(picker.invite && to === "add" ? "copy" : to);
+  };
+  click("picker-back", goBack);
+  on("picker", "keydown", (e) => {
+    if (e.isComposing) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      movePick(picker.at + (e.key === "ArrowDown" ? 1 : -1));
+    } else if (e.key === "Enter" && e.target.id !== "picker-back") {
+      e.preventDefault();
+      attempt(async () => picker.rows[picker.at]?.run());
+    } else if (e.key === "Backspace" && !$("picker-input").value && PICKER[picker.mode].back) {
+      e.preventDefault();
+      goBack();
     }
   });
-
-  click("btn-other-folder", async () => {
-    await browseTo(state.folder?.path || "~");
-    $("folder-dialog").showModal();
-  });
-  on("folder-list", "click", (e) => {
-    const path = e.target.closest("[data-folder]")?.dataset.folder;
-    if (path) void tryBrowseTo(path);
-  });
-  on("folder-form", "submit", (e) => {
+  on("picker", "cancel", (e) => {
+    if (picker.mode === "waiting") return stopJoining();
+    if (!PICKER[picker.mode].back) return;
     e.preventDefault();
-    void tryBrowseTo($("folder-path").value);
+    goBack();
   });
-  click("btn-use-folder", async () => {
-    // What was typed counts, even without pressing Enter first.
-    if ($("folder-path").value.trim() !== state.folder.where) await tryBrowseTo($("folder-path").value);
-    if (!$("folder-error").hidden) return;
-    $("folder-dialog").close();
-    const { path } = state.folder;
-    await chooseProject(state.app.projects.find((p) => p.path === path) || { path, title: path.split(/[\\/]/).filter(Boolean).pop() || path });
+  on("picker", "click", (e) => {
+    if (e.target === $("picker") && !picker.busy) (picker.mode === "waiting" ? stopJoining : () => $("picker").close())();
   });
-
-  // Back from a project, or from T3 Code where one was just added.
-  window.addEventListener("pageshow", (e) => {
-    if (e.persisted && !state.room && state.app) void showStart();
+  on("blank-actions", "click", (e) => {
+    const action = e.target.closest("[data-blank-action]")?.dataset.blankAction;
+    if (action === "retry") state.retry?.();
+    else if (action) openPicker(action);
   });
-  window.addEventListener("focus", async () => {
-    if (state.room || !state.app || $("chooser").hidden || $("lobby-forms").hidden) return;
-    const app = await appApi("GET", "").catch(() => null);
-    if (!app || !state.app) return;
-    // It only knows the terminal's folder the first time.
-    const here = state.app.projects.find((p) => p.here)?.path;
-    state.app = { ...app, projects: app.projects.map((p) => ({ ...p, here: p.path === here })) };
-    $("chooser-problem").hidden = !app.problem;
-    renderChooser();
-  });
+  on("setting-name", "change", () =>
+    attempt(async () => {
+      const { userName } = await appApi("POST", "name", { userName: $("setting-name").value });
+      state.app.userName = state.userName = userName;
+      $("setting-name").value = userName;
+    })
+  );
+  setInterval(() => {
+    if (state.app && !document.hidden && !state.switching) void refreshProjects();
+  }, 5000);
+  // Projects added in T3 Code meanwhile.
+  window.addEventListener("focus", () => void refreshProjects());
 
   on("create-room-form", "submit", async (e) => {
     e.preventDefault();
@@ -1991,12 +2261,7 @@ function bindEvents() {
   // Sidebar
   click("nav-ai-activity", () => setActiveView("activity"));
   click("btn-new-tab", newChat);
-  click("btn-back-lobby", () => {
-    leaveToLobby();
-    // On a teammate's page, your own projects are back on your own computer.
-    const home = homeUrl();
-    if (home && home !== location.origin) location.assign(home);
-  });
+  click("btn-back-lobby", leaveToLobby);
   on("chat-tabs-list", "click", (e) => {
     const del = e.target.closest("[data-delete-tab]")?.dataset.deleteTab;
     if (del && state.confirmDelete !== del) {
@@ -2010,8 +2275,15 @@ function bindEvents() {
         render();
       });
     } else {
-      const id = e.target.closest("[data-tab-id]")?.dataset.tabId;
-      if (id) setActiveView(id);
+      const { tabId, project, newChat: fresh, showMore, leave } = e.target.closest("button")?.dataset || {};
+      if (tabId) setActiveView(tabId);
+      else if (fresh !== undefined) attempt(newChat);
+      else if (project !== undefined) attempt(() => (project === state.projectKey && state.room ? setActiveView(myTabs()[0]?.id || "activity") : openProject(project)));
+      else if (leave) attempt(async () => { await appApi("POST", "leave", { roomId: leave }); await refreshProjects(); });
+      else if (showMore !== undefined) {
+        state.allProjects = true;
+        renderProjects();
+      }
     }
   });
   click("btn-stop-waiting", () => {
@@ -2033,11 +2305,12 @@ function bindEvents() {
   // Dialogs and buttons that can appear anywhere
   document.addEventListener("click", (e) => {
     const target = e.target.closest(
-      "[data-open-settings], [data-open-invite], [data-close-dialog], [data-copy-code], [data-suggest], [data-jump], [data-copy-oneliner], [data-copy-message], [data-edit-project], [data-expand], [data-focus], [data-retry-agent], [data-ask-again], [data-ask-lead], [data-approve], [data-open-chat], [data-changes], [data-answer], [data-copy-invite]"
+      "[data-open-settings], [data-open-invite], [data-close-dialog], [data-copy-code], [data-suggest], [data-jump], [data-copy-oneliner], [data-copy-message], [data-edit-project], [data-expand], [data-focus], [data-retry-agent], [data-ask-again], [data-ask-lead], [data-approve], [data-open-chat], [data-changes], [data-answer], [data-copy-invite], [data-pick-project]"
     );
     if (!target) return;
     const data = target.dataset;
     if ("openSettings" in data) openSettings();
+    else if ("pickProject" in data) openPicker("all");
     else if ("openChat" in data) attempt(async () => (myTabs()[0] ? setActiveView(myTabs()[0].id) : newChat()));
     else if ("changes" in data) attempt(() => openChanges(data.changes));
     else if ("openInvite" in data) attempt(openInvite);
@@ -2158,7 +2431,7 @@ function bindEvents() {
   });
 
   // Project
-  click("top-project-name", openProjectDialog);
+  click("top-project-name", () => (state.app ? openPicker("all") : openProjectDialog()));
   on("project-form", "submit", (e) => {
     e.preventDefault();
     attempt(async () => {
@@ -2248,14 +2521,6 @@ function bindEvents() {
   });
 }
 
-const homeUrl = () => {
-  try {
-    return sessionStorage.getItem(STORAGE_HOME);
-  } catch {
-    return null;
-  }
-};
-
 async function bootFromUrl() {
   const match = location.pathname.match(/^\/r\/([^/]+)/);
   const hash = new URLSearchParams(location.hash.slice(1));
@@ -2263,16 +2528,14 @@ async function bootFromUrl() {
   state.canCreate = health.open !== false;
 
   if (hash.get("app")) save(STORAGE_APP, hash.get("app"));
-  if (/^http:\/\/127\.0\.0\.1:\d+$/.test(hash.get("home") || "")) {
-    try {
-      sessionStorage.setItem(STORAGE_HOME, hash.get("home"));
-    } catch {}
+  const here = hash.get("here") || "";
+  // Only the page on the app's own computer has the key.
+  if (load(STORAGE_APP, "")) state.app = await appApi("GET", `?${new URLSearchParams(here ? { here } : {})}`).catch(() => null);
+  if (state.app) {
+    if (!match) history.replaceState({}, "", "/");
+    return startApp({ invite: hash.get("invite") || "" });
   }
-
-  if (!match) {
-    if (location.hash) history.replaceState({}, "", "/");
-    return showStart({ here: hash.get("here") || "", invite: hash.get("invite") || "" });
-  }
+  if (!match) return showStart();
   const roomId = decodeURIComponent(match[1]);
   const token = hash.get("token") || savedToken(roomId);
   if (token) return openLink(roomId, token, hash.get("name") || state.userName);

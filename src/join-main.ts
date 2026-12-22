@@ -114,8 +114,9 @@ function whyNot(err: unknown): string {
 
 export interface JoinedProject {
   worker: AgentWorker;
-  /** Opens this person's own page. */
-  url: string;
+  /** This person's own key to the project. */
+  token: string;
+  userName: string;
   roomName: string;
   agentName: string;
   sharesChanges: boolean;
@@ -159,8 +160,7 @@ export async function connectToTeam(
       onGone: hooks.onGone
     });
     await worker.start();
-    const hash = new URLSearchParams({ token: key ?? options.token, name: userName });
-    return { worker, url: `${serverUrl}/r/${encodeURIComponent(options.roomId)}#${hash}`, roomName, agentName, sharesChanges, note };
+    return { worker, token: key ?? options.token, userName, roomName, agentName, sharesChanges, note };
   } catch (err) {
     throw new Error(`Couldn't join: ${whyNot(err)}`);
   }
@@ -170,7 +170,7 @@ export async function connectToTeam(
 export async function runJoin(options: JoinOptions): Promise<void> {
   let quit!: (code: number) => void;
   const done = new Promise<number>((resolve) => (quit = resolve));
-  const { worker, url, agentName, sharesChanges, note } = await connectToTeam(
+  const { worker, token, userName, agentName, sharesChanges, note } = await connectToTeam(
     { ...options, project: process.env.MULTIPLAYER_PROJECT || options.project },
     {
       onWaiting: (name) => console.log(`\n  Asked the host to let you in as ${name}. Waiting…`),
@@ -180,6 +180,8 @@ export async function runJoin(options: JoinOptions): Promise<void> {
       }
     }
   );
+  const hash = new URLSearchParams({ token, name: userName });
+  const url = `${options.serverUrl.replace(/\/+$/, "")}/r/${encodeURIComponent(options.roomId)}#${hash}`;
   process.once("SIGINT", () => quit(0));
   process.once("SIGTERM", () => quit(0));
 

@@ -224,7 +224,7 @@ function printHelp(): void {
 An unofficial companion for T3 Code.
 
 USAGE
-  npx t3-multiplayer                    Opens the app. Choose a project there, or join a team.
+  npx t3-multiplayer                    Opens the app on your latest project. Switch or join a team there.
   npx t3-multiplayer <invite-link>      The same, with the invite already filled in
   npx t3-multiplayer <project-folder>   Goes straight into that project
 
@@ -247,7 +247,7 @@ FOR SCRIPTS AND YOUR OWN SERVER
 `);
 }
 
-/** Opens the app: on a page to choose a project, or straight in the given folder. */
+/** Opens the app in the latest project, or in the given folder. */
 async function cmdApp(parsed: ParsedArgs, invite?: string): Promise<void> {
   const folder = getFlag(parsed, "project") ?? parsed.positionals[0];
   const dataDir = defaultDataDir(parsed);
@@ -262,9 +262,8 @@ async function cmdApp(parsed: ParsedArgs, invite?: string): Promise<void> {
 
   const running = await findRunningApp(dataDir);
   if (running) {
-    const url = folder
-      ? await running.open(path.resolve(folder), { fresh, userName: getFlag(parsed, "as") })
-      : running.startUrl(hints);
+    if (folder) await running.open(path.resolve(folder), { fresh });
+    const url = running.startUrl(folder ? {} : hints);
     out();
     out("Multiplayer is already running in another terminal window. Opening it.");
     out(url);
@@ -309,7 +308,8 @@ async function cmdApp(parsed: ParsedArgs, invite?: string): Promise<void> {
   });
 
   try {
-    const url = folder ? (await app.openProject(folder, { fresh })).url : app.startUrl(hints);
+    if (folder) await app.openFolder(folder, fresh);
+    const url = app.startUrl(folder ? {} : hints);
     out();
     out("Multiplayer is open in your browser. If not, open this link. It's only for you:");
     out(url);

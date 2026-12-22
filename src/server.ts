@@ -87,7 +87,7 @@ interface RoomRuntime {
 export const TURN_BATCH = 60;
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_EVENT_LOG = 500;
-const SERVER_VERSION = "0.1.0"; // same as package.json
+export const SERVER_VERSION = "0.2.0"; // same as package.json
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -219,6 +219,12 @@ function isLoopback(address: string | undefined): boolean {
   return address === "::1" || /^(?:::ffff:)?127\./.test(address ?? "");
 }
 
+/** A page on this computer, rather than one that came in through the Wi-Fi or a tunnel. */
+function isOwnPage(req: IncomingMessage, url: URL): boolean {
+  const local = ["127.0.0.1", "localhost"].includes(url.hostname) && isLoopback(req.socket.remoteAddress);
+  return local && req.headers["x-forwarded-for"] === undefined && req.headers["cf-connecting-ip"] === undefined;
+}
+
 function extractToken(req: IncomingMessage, url: URL): string | undefined {
   const auth = req.headers.authorization;
   if (auth && auth.toLowerCase().startsWith("bearer ")) {
@@ -235,6 +241,8 @@ export class RoomServer {
   shareUrl?: string;
   /** Set when this server is part of the app on someone's computer, rather than running by itself. */
   app?: AppHandler;
+  /** Where a project on a teammate's computer is, so its owner here can use it from their own page. */
+  elsewhere?: (roomId: string) => string | undefined;
   private readonly host: string;
   private readonly requestedPort: number;
   private readonly webDir: string | null;
@@ -1089,9 +1097,7 @@ export class RoomServer {
 
   /** It can open folders on this computer, so only a page on this computer gets an answer, and only with the key. */
   private async handleApp(method: string, path: string, req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
-    const local = ["127.0.0.1", "localhost"].includes(url.hostname) && isLoopback(req.socket.remoteAddress);
-    const forwarded = req.headers["x-forwarded-for"] !== undefined || req.headers["cf-connecting-ip"] !== undefined;
-    if (!this.app || !local || forwarded) throw new StoreError(404, "Route not found.");
+    if (!this.app || !isOwnPage(req, url)) throw new StoreError(404, "Route not found.");
     if (!this.isAdmin(extractToken(req, url))) throw new StoreError(401, "Valid admin token required.");
     const input =
       method === "POST" ? await readJsonBody<Record<string, unknown>>(req) : Object.fromEntries(url.searchParams);
@@ -1099,6 +1105,23 @@ export class RoomServer {
       sendJson(res, 200, (await this.app(method, path, input)) ?? {});
     } catch (err) {
       throw err instanceof StoreError ? err : new StoreError(400, err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Passes a request on to the computer the project is on. */
+  private async forward(base: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const gone = new AbortController();
+    res.on("close", () => gone.abort());
+    const body = req.method === "GET" ? undefined : JSON.stringify(await readJsonBody<unknown>(req));
+    const headers: Record<string, string> = body === undefined ? {} : { "Content-Type": "application/json" };
+    if (req.headers.authorization) headers.Authorization = req.headers.authorization;
+    try {
+      const answer = await fetch(base + req.url, { method: req.method, headers, body, signal: gone.signal, redirect: "error" });
+      // Not the project but something in between, such as a tunnel whose other end is closed.
+      if (!/json/.test(answer.headers.get("content-type") ?? "")) throw new Error("not from the project");
+      sendJson(res, answer.status, await answer.json());
+    } catch {
+      if (!gone.signal.aborted) throw new StoreError(502, "Can't reach your teammate's computer. Is the project still running there?");
     }
   }
 
@@ -1224,6 +1247,9 @@ export class RoomServer {
     const sub = match[2] ? decodeURIComponent(match[2]) : undefined;
     const subId = match[3] ? decodeURIComponent(match[3]) : undefined;
     const subAction = match[4] ? decodeURIComponent(match[4]) : undefined;
+
+    const base = this.elsewhere?.(roomId);
+    if (base && isOwnPage(req, url)) return this.forward(base, req, res);
 
     if (method === "GET" && sub === "events" && !subId) {
       this.handleEvents(roomId, req, res, url);

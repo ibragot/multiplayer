@@ -9,7 +9,7 @@ import { RoomClient } from "./client.js";
 import { connectToTeam } from "./join-main.js";
 import { LocalProject, ProjectError, createProject, expandHome, isFolder, listFolders, listProjects, projectAt } from "./projects.js";
 import { RoomMode, TurnPolicy, defaultRules } from "./protocol.js";
-import { RoomServer, TURN_BATCH } from "./server.js";
+import { RoomServer, SERVER_VERSION, TURN_BATCH } from "./server.js";
 import { StoreError } from "./store.js";
 import { checkT3, t3Problem } from "./t3-driver.js";
 import { detectT3Theme } from "./t3-theme.js";
@@ -38,19 +38,48 @@ export interface AppOptions
 
 /** A project this computer's AI is working in. */
 export interface OpenProject {
+  /** Its folder for your own projects, its id for a teammate's. */
+  key: string;
   title: string;
   folder: string;
   roomId: string;
-  /** This person's own page. */
-  url: string;
-  /** What to send to teammates, if this is the project's host. */
-  invite?: string;
+  /** This person's own key to it. */
+  token: string;
+  userName: string;
+  /** The teammate's computer it's on, if it isn't your own. */
+  serverUrl?: string;
   /** Whether it was picked up where it was left. */
   resumed: boolean;
   worker: AgentWorker;
 }
 
-type JoinState = { state: "waiting" | "failed"; error?: string } | { state: "done"; url: string };
+/** A teammate's project this computer joined before. */
+interface Team {
+  roomId: string;
+  serverUrl: string;
+  token: string;
+  folder: string;
+  title: string;
+}
+
+/** What the app remembers between runs, next to the projects themselves. */
+interface Memory {
+  /** Opens this person's page. The same every time, so a tab left open works again after a restart. */
+  key: string;
+  userName?: string;
+  /** When each project was last opened, by key. */
+  opened: Record<string, string>;
+  teams: Team[];
+  /** Projects someone was invited to: their links have to keep working. */
+  shared: string[];
+}
+
+export type Reach = "anywhere" | "wifi" | "here";
+
+type JoinState = { state: "waiting" | "failed"; error?: string } | { state: "done"; project: OpenedInfo };
+
+/** What the page needs to show a project. */
+type OpenedInfo = Pick<OpenProject, "key" | "roomId" | "token" | "userName">;
 
 /** Accepts a link, or a whole message or command with one in it. */
 export function parseInviteLink(raw: string): { serverUrl: string; roomId: string; token: string } {
@@ -75,12 +104,12 @@ const text = (value: unknown) => (typeof value === "string" ? value.trim() : "")
 export class MultiplayerApp {
   readonly server: RoomServer;
   url = "";
-  readonly userName: string;
+  private readonly memory: Memory;
   private readonly key: string;
   private readonly open: OpenProject[] = [];
   private readonly opening = new Map<string, Promise<OpenProject>>();
   private tunnel: TunnelHandle | null = null;
-  private sharing: Promise<"anywhere" | "wifi" | "here"> | null = null;
+  private sharing: Promise<Reach> | null = null;
   private joining: (JoinState & { abort: AbortController }) | null = null;
   /** Someone else is using the same saved projects, so leave those alone. */
   private readonly alone: boolean;
@@ -89,15 +118,16 @@ export class MultiplayerApp {
     this.server = server;
     this.key = key;
     this.alone = alone;
-    this.userName = options.userName ?? detectUserFirstName();
+    this.memory = readMemory(options.dataDir);
     server.app = (method, route, input) => this.handle(method, route, input);
+    server.elsewhere = (roomId) => this.open.find((p) => p.roomId === roomId)?.serverUrl;
   }
 
   static async start(options: AppOptions = {}): Promise<MultiplayerApp> {
     const port = options.port ?? 4317;
     // The page may be reachable from outside, so only this process may start projects on it.
-    const adminToken = crypto.randomBytes(24).toString("base64url");
     const dataDir = options.dataDir ?? null;
+    const adminToken = readMemory(dataDir).key;
     let app = new MultiplayerApp(new RoomServer({ port, dataDir, adminToken }), adminToken, true, options);
     try {
       app.url = (await app.server.listen()).url;
@@ -108,18 +138,30 @@ export class MultiplayerApp {
     }
     if (dataDir) {
       fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-      fs.writeFileSync(runningFile(dataDir), JSON.stringify({ url: app.url, key: adminToken }), { mode: 0o600 });
+      app.remember((m) => (m.key = adminToken));
+      fs.writeFileSync(runningFile(dataDir), JSON.stringify({ url: app.url, key: adminToken, version: SERVER_VERSION }), { mode: 0o600 });
     }
     return app;
   }
 
-  /** The page to choose a project on. */
+  get userName(): string {
+    return (this.detected ??= this.options.userName ?? this.memory.userName ?? detectUserFirstName());
+  }
+  private detected?: string;
+
+  private remember(change: (memory: Memory) => void): void {
+    change(this.memory);
+    const { dataDir } = this.options;
+    if (dataDir && this.alone) fs.writeFileSync(memoryFile(dataDir), JSON.stringify(this.memory, null, 2), { mode: 0o600 });
+  }
+
+  /** The link to the app itself. */
   startUrl(hints: { here?: string; invite?: string } = {}): string {
     return startUrl(this.url, this.key, hints);
   }
 
   /** Makes the server reachable for teammates: from anywhere if possible, else on this Wi-Fi. */
-  share(): Promise<"anywhere" | "wifi" | "here"> {
+  private share(): Promise<Reach> {
     return (this.sharing ??= (async () => {
       if (!this.options.localOnly) this.tunnel = await startCloudflaredTunnel(this.url);
       if (this.tunnel) {
@@ -133,11 +175,20 @@ export class MultiplayerApp {
     })());
   }
 
+  /** The link to send to teammates. The project can't be reached from outside before someone asks for it. */
+  async invite(roomId: string): Promise<{ url: string; reach: Reach }> {
+    const { inviteToken } = this.server.store.getRoom(roomId);
+    const reach = await this.share();
+    if (!this.memory.shared.includes(roomId)) this.remember((m) => m.shared.push(roomId));
+    return { url: `${this.server.shareUrl}/r/${encodeURIComponent(roomId)}#${new URLSearchParams({ token: inviteToken })}`, reach };
+  }
+
   /** Opens a folder as a project of your own, where it was left if it was open before. */
   async openProject(folder: string, input: { title?: string; userName?: string; fresh?: boolean } = {}): Promise<OpenProject> {
     const project = realFolder(folder);
-    const already = this.open.find((p) => p.invite && p.folder === project);
-    if (already) return already;
+    const already = this.open.find((p) => p.key === project);
+    if (already && !input.fresh) return already;
+    if (already) await this.leave(already);
     let opening = this.opening.get(project);
     if (!opening) {
       opening = this.host(project, input).finally(() => this.opening.delete(project));
@@ -150,15 +201,14 @@ export class MultiplayerApp {
     const { options, server } = this;
     const { fatal, note } = await checkT3(project, options.baseDir);
     if (fatal) throw new ProjectError(fatal);
-    await this.share();
 
     const userName = input.userName || this.userName;
-    const roomName = options.roomName ?? (input.title || path.basename(project) || "Multiplayer");
+    const known = async () => (await listProjects(options.baseDir)).find((p) => realPath(p.path) === project)?.title;
+    const roomName = options.roomName ?? (input.title || (await known()) || path.basename(project) || "Multiplayer");
     const mode = options.mode ?? "code";
-    const names = [roomName, path.basename(project), `${path.basename(project)} Room`];
-    const rooms = this.alone && !input.fresh ? server.store.listRooms().filter((room) => room.status !== "closed") : [];
-    // Projects from before folders were remembered go by their name.
-    const room = rooms.find((r) => r.folder === project) ?? rooms.find((r) => !r.folder && names.includes(r.name) && hasOwnAgent(server, r.id));
+    // Starting clean: the old one stays on disk, but this folder no longer leads to it.
+    if (input.fresh) for (const old of server.store.listRooms()) if (old.folder === project) server.store.setFolder(old.id, "");
+    const room = this.alone && !input.fresh ? this.savedRoom(project, roomName) : undefined;
     if (room) {
       // Built-in rules follow the current version; ones the user wrote stay.
       const builtIn = /^You are (?:collaborating in a shared Multiplayer room|one of several coding agents)/;
@@ -179,7 +229,7 @@ export class MultiplayerApp {
       });
     server.store.setFolder(roomId, project);
 
-    const mine = server.store.getParticipants(roomId).filter((p) => p.kind === "agent" && !p.memberId);
+    const mine = ownAgents(server, roomId);
     const lead = server.store.getRoom(roomId).leadParticipantId;
     const before = mine.find((p) => p.name === (options.agentName ?? `${userName}'s AI`)) ?? mine.find((p) => p.id === lead) ?? mine[0];
     const agentName = options.agentName ?? before?.name ?? `${userName}'s AI`;
@@ -203,22 +253,25 @@ export class MultiplayerApp {
     if (server.store.getRoom(roomId).turnPolicy === "lead" && !lead) await client.setLead(roomId, agent.id);
     ready = true;
 
-    const { name: title, inviteToken } = server.store.getRoom(roomId);
-    const at = `/r/${encodeURIComponent(roomId)}`;
-    const opened: OpenProject = {
-      title,
-      folder: project,
-      roomId,
-      url: `${this.url}${at}#${new URLSearchParams({ token, name: userName })}`,
-      invite: `${server.shareUrl}${at}#${new URLSearchParams({ token: inviteToken })}`,
-      resumed: room !== undefined,
-      worker
-    };
+    const { name: title } = server.store.getRoom(roomId);
+    const opened: OpenProject = { key: project, title, folder: project, roomId, token, userName, resumed: room !== undefined, worker };
     this.open.unshift(opened);
     this.say(`${title} is open${opened.resumed ? ", right where you left it" : ""}. ${agentName} is connected.`);
-    this.say(`Invite teammates with this link: ${opened.invite}`);
     if (note) this.say(note);
+    // Teammates find their way back by themselves.
+    if (this.memory.shared.includes(roomId)) void this.share();
     return opened;
+  }
+
+  /** The room a folder was open in before. Ones from before folders were remembered go by their name. */
+  private savedRoom(project: string, title: string) {
+    const { store } = this.server;
+    const base = path.basename(project);
+    const rooms = store.listRooms().filter((room) => room.status !== "closed");
+    return (
+      rooms.find((room) => room.folder === project) ??
+      rooms.find((room) => room.folder === undefined && [title, base, `${base} Room`].includes(room.name) && ownAgents(this.server, room.id).length > 0)
+    );
   }
 
   /** With a worktree the AI doesn't work in the folder, so its changes aren't there either. */
@@ -231,10 +284,12 @@ export class MultiplayerApp {
     const link = parseInviteLink(invite);
     const project = realFolder(folder);
     const already = this.open.find((p) => p.roomId === link.roomId);
-    if (already) return already;
+    if (already && (!already.serverUrl || already.serverUrl === link.serverUrl)) return already;
     if (link.serverUrl === this.url || link.serverUrl === this.server.shareUrl) {
       throw new ProjectError("This is an invite to your own project. Send it to a teammate, or open the project from your list.");
     }
+    // The host started again on another address.
+    if (already) await this.leave(already);
 
     const joined = await connectToTeam(
       { ...this.options, ...link, name: this.options.agentName, project, userName: userName || this.userName },
@@ -248,19 +303,20 @@ export class MultiplayerApp {
         }
       }
     );
-    const home = new URLSearchParams({ home: this.url });
-    const opened: OpenProject = {
-      title: joined.roomName,
-      folder: project,
-      roomId: link.roomId,
-      url: `${joined.url}&${home}`,
-      resumed: false,
-      worker: joined.worker
-    };
+    const { roomName: title, token, worker } = joined;
+    const opened: OpenProject = { ...link, key: link.roomId, title, folder: project, token, userName: joined.userName, resumed: false, worker };
     this.open.unshift(opened);
-    this.say(`${joined.agentName} joined ${joined.roomName}.`);
+    this.remember((m) => {
+      m.teams = [{ ...link, token, folder: project, title }, ...m.teams.filter((t) => t.roomId !== link.roomId)].slice(0, 30);
+    });
+    this.say(`${joined.agentName} joined ${title}.`);
     if (joined.note) this.say(joined.note);
     return opened;
+  }
+
+  private async leave(project: OpenProject): Promise<void> {
+    this.drop(project.roomId);
+    await project.worker.stop().catch(() => {});
   }
 
   private drop(roomId: string): void {
@@ -272,67 +328,123 @@ export class MultiplayerApp {
     this.options.onStatus?.(line);
   }
 
-  /** What the start page asks for. The server has checked that it's really that page. */
+  /** What the page asks for. The server has checked that it's really that page. */
   private async handle(method: string, route: string, input: Record<string, unknown>): Promise<unknown> {
-    const userName = text(input.userName).slice(0, 40);
     switch (`${method} ${route}`) {
       case "GET ":
         return this.overview(text(input.here));
+      case "GET projects":
+        return { projects: await this.projects() };
       case "GET folders": {
         const listing = listFolders(text(input.path));
         return { ...listing, where: tilde(listing.path) };
       }
       case "POST new":
         return createProject(text(input.name), this.options.baseDir);
-      case "POST open": {
-        const { url } = await this.openProject(text(input.path), { title: text(input.title), userName, fresh: input.fresh === true });
-        return { url };
+      case "POST open":
+        return this.show(await this.openAny(text(input.key), { title: text(input.title), fresh: input.fresh === true }));
+      case "POST invite":
+        return this.invite(text(input.roomId));
+      case "POST name": {
+        const userName = text(input.userName).slice(0, 40);
+        if (!userName) throw new ProjectError("Your teammates need a name to call you.");
+        this.detected = userName;
+        this.remember((m) => (m.userName = userName));
+        return { userName };
       }
       case "POST join":
-        return this.startJoining(text(input.invite), text(input.path), userName);
+        return this.startJoining(text(input.invite), text(input.path));
       case "GET join":
         return this.joinState();
       case "DELETE join":
         this.joining?.abort.abort();
         this.joining = null;
         return {};
+      case "POST leave": {
+        const roomId = text(input.roomId);
+        const team = this.open.find((p) => p.roomId === roomId && p.serverUrl);
+        if (team) await this.leave(team);
+        this.remember((m) => (m.teams = m.teams.filter((t) => t.roomId !== roomId)));
+        return {};
+      }
       default:
         throw new StoreError(404, "Route not found.");
     }
   }
 
-  private async overview(here: string): Promise<unknown> {
-    const [problem, known] = await Promise.all([t3Problem(), listProjects(this.options.baseDir)]);
-    const current = here ? projectAt(here, known) : undefined;
-    const all = new Map<string, LocalProject>();
-    const rest = this.open.map((p) => known.find((k) => k.path === p.folder) ?? { title: p.title, path: p.folder });
-    for (const project of [...(current ? [current] : []), ...rest, ...known]) {
-      if (!all.has(project.path)) all.set(project.path, project);
-    }
-    return {
-      userName: this.userName,
-      theme: detectT3Theme(),
-      problem,
-      projects: [...all.values()].map((project) => {
-        const open = this.open.find((p) => p.folder === project.path);
-        return {
-          ...project,
-          where: tilde(project.path),
-          here: project === current,
-          ...(open ? { url: open.url, team: open.invite ? undefined : open.title } : {})
-        };
-      })
-    };
+  /** Opens one of the projects in the list, whoever's computer it's on. */
+  private async openAny(key: string, input: { title?: string; fresh?: boolean }): Promise<OpenProject> {
+    const open = this.open.find((p) => p.key === key);
+    if (open && !input.fresh) return open;
+    const team = this.memory.teams.find((t) => t.roomId === key);
+    if (!team) return this.openProject(key, input);
+    const link = `${team.serverUrl}/r/${encodeURIComponent(team.roomId)}#${new URLSearchParams({ token: team.token })}`;
+    // Being let in was settled before, so this doesn't wait for anyone.
+    return this.joinTeam(link, team.folder);
   }
 
-  private startJoining(invite: string, folder: string, userName: string): JoinState {
-    parseInviteLink(invite);
+  /** Makes this the project the page opens on. */
+  async openFolder(folder: string, fresh = false): Promise<void> {
+    this.show(await this.openProject(folder, { fresh }));
+  }
+
+  private show({ key, roomId, token, userName }: OpenProject): OpenedInfo {
+    this.remember((m) => (m.opened[key] = new Date().toISOString()));
+    return { key, roomId, token, userName };
+  }
+
+  /** Everything the sidebar lists: what was opened here first, then the rest in T3 Code's order. */
+  private async projects(): Promise<unknown[]> {
+    const { opened, teams } = this.memory;
+    const known = await listProjects(this.options.baseDir);
+    const own = new Map<string, LocalProject>(known.map((p) => [realPath(p.path), p]));
+    for (const p of this.open) if (!p.serverUrl && !own.has(p.key)) own.set(p.key, { title: p.title, path: p.folder });
+    // Folders chosen here that T3 Code doesn't know yet.
+    for (const key of Object.keys(opened)) {
+      if (path.isAbsolute(key) && !own.has(key) && isFolder(key)) own.set(key, { title: path.basename(key), path: key });
+    }
+    // A copy of a teammate's project is only a second entry for the same thing, unless it's also used by itself.
+    for (const { folder } of teams) if (!opened[folder]) own.delete(folder);
+    const rows = [
+      ...teams.map((t) => ({ key: t.roomId, title: t.title, folder: t.folder, team: true, roomId: t.roomId as string | undefined })),
+      ...[...own].map(([key, p]) => {
+        const room = this.savedRoom(key, p.title);
+        return { key, title: room?.name ?? p.title, folder: p.path, team: false, roomId: room?.id };
+      })
+    ];
+    return rows
+      .map((row, at) => ({ row, at, used: opened[row.key] ?? "" }))
+      .sort((a, b) => b.used.localeCompare(a.used) || a.at - b.at)
+      .map(({ row: { folder, ...row } }) => {
+        const open = this.open.find((p) => p.key === row.key);
+        if (!open) return { ...row, where: tilde(folder) };
+        const working = !open.serverUrl && ownAgents(this.server, open.roomId).some((p) => p.status === "thinking");
+        return {
+          ...row,
+          roomId: open.roomId,
+          where: tilde(folder),
+          status: working ? "thinking" : "online",
+          requests: open.serverUrl ? 0 : this.server.store.getRequests(open.roomId).length
+        };
+      });
+  }
+
+  private async overview(here: string): Promise<unknown> {
+    const [problem, projects, known] = await Promise.all([t3Problem(), this.projects(), listProjects(this.options.baseDir)]);
+    const current = here ? projectAt(here, known) : undefined;
+    return { userName: this.userName, theme: detectT3Theme(), problem, projects, here: current && realPath(current.path) };
+  }
+
+  private startJoining(invite: string, folder: string): JoinState {
+    const { roomId } = parseInviteLink(invite);
+    // A new link to a team this person was on already.
+    folder ||= this.memory.teams.find((t) => t.roomId === roomId)?.folder ?? "";
     this.joining?.abort.abort();
     const abort = new AbortController();
     const joining: JoinState & { abort: AbortController } = { state: "waiting", abort };
     this.joining = joining;
-    this.joinTeam(invite, folder, userName, abort.signal).then(
-      ({ url }) => Object.assign(joining, { state: "done", url }),
+    this.joinTeam(invite, folder, undefined, abort.signal).then(
+      (project) => Object.assign(joining, { state: "done", project: this.show(project) }),
       (err: unknown) => Object.assign(joining, { state: "failed", error: err instanceof Error ? err.message : String(err) })
     );
     return this.joinState();
@@ -354,8 +466,17 @@ export class MultiplayerApp {
   }
 }
 
-function hasOwnAgent(server: RoomServer, roomId: string): boolean {
-  return server.store.getParticipants(roomId).some((p) => p.kind === "agent" && !p.memberId);
+/** The AIs of the project's host. */
+function ownAgents(server: RoomServer, roomId: string) {
+  return server.store.getParticipants(roomId).filter((p) => p.kind === "agent" && !p.memberId);
+}
+
+function realPath(folder: string): string {
+  try {
+    return fs.realpathSync(folder);
+  } catch {
+    return folder;
+  }
 }
 
 function realFolder(folder: string): string {
@@ -377,13 +498,25 @@ function startUrl(url: string, key: string, hints: { here?: string; invite?: str
   return `${url}/#${hash}`;
 }
 
+const memoryFile = (dataDir: string) => path.join(dataDir, "app.json");
+
+function readMemory(dataDir?: string | null): Memory {
+  const empty: Memory = { key: crypto.randomBytes(24).toString("base64url"), opened: {}, teams: [], shared: [] };
+  if (!dataDir) return empty;
+  try {
+    return { ...empty, ...(JSON.parse(fs.readFileSync(memoryFile(dataDir), "utf8")) as Partial<Memory>) };
+  } catch {
+    return empty;
+  }
+}
+
 /* ---------- One app per computer ---------- */
 
 const runningFile = (dataDir: string) => path.join(dataDir, "running.json");
 
-function readRunning(dataDir: string): { url: string; key: string } | null {
+function readRunning(dataDir: string): { url: string; key: string; version?: string } | null {
   try {
-    const saved = JSON.parse(fs.readFileSync(runningFile(dataDir), "utf8")) as { url: string; key: string };
+    const saved = JSON.parse(fs.readFileSync(runningFile(dataDir), "utf8")) as { url: string; key: string; version?: string };
     return /^http:\/\/127\.0\.0\.1:\d+$/.test(saved.url) && saved.key ? saved : null;
   } catch {
     return null;
@@ -405,7 +538,7 @@ function isMultiplayer(port: number): Promise<boolean> {
 
 export interface RunningApp {
   startUrl(hints?: { here?: string; invite?: string }): string;
-  open(folder: string, input?: { title?: string; userName?: string; fresh?: boolean }): Promise<string>;
+  open(folder: string, input?: { fresh?: boolean }): Promise<void>;
 }
 
 /** The app already running from this data folder in another terminal window. */
@@ -418,7 +551,7 @@ export async function findRunningApp(dataDir: string | null): Promise<RunningApp
       headers: { Authorization: `Bearer ${saved.key}`, ...(body ? { "Content-Type": "application/json" } : {}) },
       ...(body ? { body: JSON.stringify(body) } : { signal: AbortSignal.timeout(2000) })
     });
-    const answer = (await res.json()) as { error?: string; url?: string };
+    const answer = (await res.json()) as { error?: string };
     if (!res.ok) throw new Error(answer.error);
     return answer;
   };
@@ -427,8 +560,11 @@ export async function findRunningApp(dataDir: string | null): Promise<RunningApp
   } catch {
     return null;
   }
+  if (saved.version !== SERVER_VERSION) {
+    throw new Error("Another version of Multiplayer is still running in a different terminal window. Press Ctrl+C there, then try again.");
+  }
   return {
     startUrl: (hints = {}) => startUrl(saved.url, saved.key, hints),
-    open: async (folder, input = {}) => (await call("POST", "open", { path: folder, ...input })).url!
+    open: async (folder, input = {}) => void (await call("POST", "open", { key: folder, ...input }))
   };
 }
