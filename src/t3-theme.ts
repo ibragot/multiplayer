@@ -8,6 +8,8 @@ export interface ReadT3ThemeDeps {
   path: Pick<typeof path, "join">;
   /** Candidate Electron `Local Storage/leveldb` folders, first readable one wins. */
   dirs: string[];
+  /** What was found in each table before. T3 Code never changes a table once it is written. */
+  seen?: Map<string, Array<[key: Buffer, seq: number, value: Buffer | null]>>;
 }
 
 /** Where the T3 Code desktop app keeps its browser storage on each platform. */
@@ -130,7 +132,7 @@ export function readT3Theme(deps: ReadT3ThemeDeps): T3ThemeInfo | null {
   };
 
   // Sorted table: follow the index to just the blocks that can hold our keys.
-  const readTable = (file: string) => {
+  const readTable = (file: string, writes: Array<[Buffer, number, Buffer | null]>) => {
     const fd = fs.openSync(file, "r");
     try {
       const read = (offset: number, size: number) => {
@@ -167,7 +169,8 @@ export function readT3Theme(deps: ReadT3ThemeDeps): T3ThemeInfo | null {
         for (const e of entries(block(at, varint(handle, next)[0]))) {
           const trailer = e.key.readBigUInt64LE(e.key.length - 8);
           const live = (trailer & 255n) === 1n;
-          record(e.key.subarray(0, -8), Number(trailer >> 8n), live ? e.value : null);
+          const key = e.key.subarray(0, -8);
+          if (wanted.some((w) => w.equals(key))) writes.push([Buffer.from(key), Number(trailer >> 8n), live ? Buffer.from(e.value) : null]);
         }
       }
     } finally {
@@ -239,8 +242,17 @@ export function readT3Theme(deps: ReadT3ThemeDeps): T3ThemeInfo | null {
       if (!isLog && !name.endsWith(".ldb")) continue;
       // T3 Code is running and may compact files away while we read.
       try {
-        if (isLog) readLog(path.join(dir, name));
-        else readTable(path.join(dir, name));
+        const file = path.join(dir, name);
+        if (isLog) readLog(file);
+        else {
+          let writes = deps.seen?.get(file);
+          if (!writes) {
+            writes = [];
+            readTable(file, writes);
+            deps.seen?.set(file, writes);
+          }
+          for (const write of writes) record(...write);
+        }
         opened = true;
       } catch {}
     }
@@ -309,13 +321,16 @@ export function readT3Theme(deps: ReadT3ThemeDeps): T3ThemeInfo | null {
   return { mode, light: pick("light"), dark: pick("dark") };
 }
 
+const seen: NonNullable<ReadT3ThemeDeps["seen"]> = new Map();
+
 /** Theme of the T3 Code app on this machine, or null if it can't be read. */
 export function detectT3Theme(): T3ThemeInfo | null {
   try {
     return readT3Theme({
       fs,
       path,
-      dirs: t3LocalStorageDirs(process.platform, os.homedir(), process.env, path.join)
+      dirs: t3LocalStorageDirs(process.platform, os.homedir(), process.env, path.join),
+      seen
     });
   } catch {
     return null;
