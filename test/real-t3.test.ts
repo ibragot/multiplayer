@@ -53,7 +53,21 @@ describe("With the real T3 Code", { skip: !enabled && "needs MULTIPLAYER_REAL_T3
     const [project] = await listProjects();
     const app = await MultiplayerApp.start({ port: 0, dataDir: null });
     cleanup.push(() => app.close());
-    const { url } = await app.invite((await app.openProject(project!.path)).roomId);
+    app.prepareInvites();
+    const { roomId } = await app.openProject(project!.path);
+    const started = Date.now();
+    const nearby = await app.invite(roomId, true);
+    console.log(`Meanwhile: ${nearby.reach}`);
+    assert.match(await (await fetch(new URL("/", nearby.url))).text(), /<title>/);
+
+    // Cloudflare can take its time.
+    let invite = nearby;
+    while (invite.soon && Date.now() - started < 30 * 60_000) {
+      await new Promise((r) => setTimeout(r, 2000));
+      invite = await app.invite(roomId);
+    }
+    console.log(`From anywhere after ${Math.round((Date.now() - started) / 1000)} s`);
+    const { url } = invite;
     assert.match(url, /^https:\/\/[\w-]+\.trycloudflare\.com\/r\//);
     const res = await fetch(new URL("/", url));
     assert.match(await res.text(), /<title>/);
