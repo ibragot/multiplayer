@@ -137,6 +137,66 @@ describe("Only its owner prompts an AI", () => {
     assert.equal((await tasks())[1]!.status, "todo");
   });
 
+  it("still asks once the goal is reached, and agreeing starts the team again", async () => {
+    const { id, host, maya, leo, turns, asks } = await setup();
+    const status = async () => (await host.getSnapshot(id)).room.status;
+    await host.updateRoom(id, { status: "paused" });
+    await maya.client.postMessage(id, { senderId: maya.ai.id, text: "@Leo's AI is the demo ready?", board: true });
+    await leo.client.postMessage(id, { senderId: leo.ai.id, text: "@Leo's AI note to self", board: true });
+    await pause();
+    assert.deepEqual([turns.length, await status()], [0, "paused"]);
+    const [ask, ...more] = await asks(leo.ai);
+    assert.deepEqual([ask!.text, more.length], ["@Leo's AI is the demo ready?", 0]);
+    await leo.client.answerAsk(id, leo.ai.id, ask!.id, true);
+    await waitFor(() => turns.length === 1);
+    assert.deepEqual([turns[0]!.participantId, await status()], [leo.ai.id, "open"]);
+  });
+
+  it("holds with a team of six, all at once", async () => {
+    const { id, base, host, maya, leo, turns, asks, tasks } = await setup();
+    const { inviteToken } = await host.getAccess(id);
+    const names = ["Ana", "Sam", "Zoe", "Sam"];
+    const keys = await Promise.all(names.map((name) => base.withToken(inviteToken!).requestAccess(id, name)));
+    const { requests } = await host.getAccess(id);
+    assert.equal(requests!.length, 4);
+    await Promise.all(requests!.map((r) => host.answerRequest(id, r.id, true)));
+    const rest = await Promise.all(
+      keys.map(async ({ key }) => {
+        const client = base.withToken(key);
+        const { name } = (await client.getAccess(id)) as { name?: string };
+        const person = (await client.joinRoom(id, { name: name ?? "?", kind: "human" })).participant;
+        const ai = (await client.joinRoom(id, { name: `${person.name}'s AI`, kind: "agent", ownerName: person.name })).participant;
+        return { client, person, ai };
+      })
+    );
+    const five = [leo, ...rest];
+    assert.equal(new Set([maya, ...five].map((p) => p.ai.name)).size, 6, "two Sams get names of their own");
+
+    for (const { ai } of five) await host.createTask(id, { assignedById: maya.ai.id, assigneeId: ai.id, title: `Part of ${ai.name}` });
+    for (const { ai } of five) assert.deepEqual((await asks(ai)).map((a) => a.text), [`Part of ${ai.name}`]);
+    const [first] = await asks(five[1]!.ai);
+    await refuses(403, five[2]!.client.answerAsk(id, five[1]!.ai.id, first!.id, true));
+    await Promise.all(five.map(async ({ client, ai }) => client.answerAsk(id, ai.id, (await asks(ai))[0]!.id, true)));
+    await waitFor(() => turns.length === 5);
+    assert.deepEqual(new Set(turns.map((t) => t.participantId)), new Set(five.map((p) => p.ai.id)));
+
+    await Promise.all(
+      five.map(async ({ client, ai }) => {
+        const mine = (await tasks()).find((t) => t.assigneeId === ai.id)!;
+        await client.updateTask(id, mine.id, { status: "done" });
+        await client.postMessage(id, { senderId: ai.id, text: "Pushed my part." });
+      })
+    );
+    // All that news is one question.
+    await waitFor(async () => (await asks(maya.ai))[0]?.from.split(", ").length === 5);
+    const [news, ...others] = await asks(maya.ai);
+    assert.equal(others.length, 0);
+    await host.answerAsk(id, maya.ai.id, news!.id, true);
+    await waitFor(() => turns.length === 6);
+    assert.deepEqual(await asks(maya.ai), []);
+    assert.ok((await tasks()).every((t) => t.status === "done"));
+  });
+
   it("holds for every way of taking turns", async () => {
     for (const policy of ["free", "round-robin", "mention-or-broadcast"] as const) {
       const { id, maya, leo, turns, asks } = await setup(policy);

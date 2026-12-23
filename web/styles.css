@@ -967,6 +967,11 @@ a.btn {
   margin-top: -10px;
 }
 
+.event > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .event time {
   font-size: 12.5px;
   white-space: nowrap;

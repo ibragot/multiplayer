@@ -42,7 +42,9 @@ import {
   parseMentions,
   sameArea,
   sameOwner,
-  stripJoinToken
+  stripJoinToken,
+  cleanLine,
+  headline
 } from "./protocol.js";
 
 /** Windows refuses while a virus scanner or backup has the old file open, which passes in no time. */
@@ -197,13 +199,16 @@ function generateToken(): string {
   return crypto.randomBytes(24).toString("base64url");
 }
 
-const hashKey = (key: string): string => crypto.createHash("sha256").update(key).digest("base64url");
+export const hashKey = (key: string): string => crypto.createHash("sha256").update(key).digest("base64url");
+export const keyProof = (keyHash: string, text: string): string => crypto.createHmac("sha256", keyHash).update(text).digest("base64url");
 
 function sameText(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
   return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
 }
+
+const text = (value: unknown) => (typeof value === "string" && value.trim().slice(0, 200)) || undefined;
 
 function sanitizeRoomId(raw: string): string {
   const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, "");
@@ -420,7 +425,7 @@ export class RoomStore {
   /** Someone with the invite asks to be let in. The key starts working once the owner agrees. */
   requestAccess(roomId: string, rawName: unknown): { key: string; request: AccessRequest } {
     const record = this.requireRecord(roomId);
-    const name = typeof rawName === "string" ? rawName.replace(/\s+/g, " ").trim().slice(0, 40) : "";
+    const name = typeof rawName === "string" ? cleanLine(rawName).slice(0, 40).trim() : "";
     if (!name) throw new StoreError(400, "Say who you are, so the host knows who to let in.");
     this.dropStaleRequests(roomId);
     if (record.requests.filter((r) => !r.declined).length >= MAX_REQUESTS) {
@@ -430,6 +435,12 @@ export class RoomStore {
     const request = { id: generateId("mb", 5), name, requestedAt: nowIso() };
     record.requests.push({ ...request, keyHash: hashKey(key), seenAt: Date.now() });
     return { key, request };
+  }
+
+  /** Only whoever let this person in can answer this. The key itself isn't in it. */
+  proveKey(roomId: string, who: string, text: string): string | null {
+    const member = this.requireRecord(roomId).members.find((m) => sameText(hashKey(m.keyHash), who));
+    return member ? keyProof(member.keyHash, text) : null;
   }
 
   dropStaleRequests(roomId: string): boolean {
@@ -644,7 +655,7 @@ export class RoomStore {
         t3Theme: sanitizeT3Theme(input.t3Theme) ?? existing.t3Theme,
         machine: input.machine ?? existing.machine,
         provider: input.provider ?? existing.provider,
-        model: input.model ?? existing.model,
+        model: text(input.model) ?? existing.model,
         threadId: input.threadId ?? existing.threadId,
         worktree: input.worktree ?? existing.worktree,
         branch: input.branch ?? existing.branch,
@@ -668,7 +679,7 @@ export class RoomStore {
       t3Theme: sanitizeT3Theme(input.t3Theme),
       machine: input.machine?.trim() || "unknown",
       provider: input.provider?.trim() || undefined,
-      model: input.model?.trim() || undefined,
+      model: text(input.model),
       threadId: input.threadId?.trim() || undefined,
       worktree: input.worktree?.trim() || undefined,
       branch: input.branch?.trim() || undefined,
@@ -692,6 +703,9 @@ export class RoomStore {
     const participant = record.participants.find((p) => p.id === participantId);
     if (!participant) {
       throw new StoreError(404, `Participant not found: ${participantId}`);
+    }
+    if (patch.status !== undefined && !["online", "thinking", "done", "offline"].includes(patch.status)) {
+      throw new StoreError(400, `Invalid status: ${patch.status}`);
     }
     if (patch.status !== undefined) {
       if (patch.status !== "thinking") {
@@ -808,7 +822,7 @@ export class RoomStore {
     }
   ): Message {
     const record = this.requireRecord(roomId);
-    const text = input.text.trim();
+    const text = (input.text ?? "").trim();
     if (!text) {
       throw new StoreError(400, "Message text cannot be empty.");
     }
@@ -856,7 +870,7 @@ export class RoomStore {
     if (!owner) {
       throw new StoreError(404, `Participant not found: ${input.participantId}`);
     }
-    const target = input.target.trim();
+    const target = (input.target ?? "").trim();
     if (!target) {
       throw new StoreError(400, "Claim target is required.");
     }
@@ -911,7 +925,7 @@ export class RoomStore {
     if (!assigner) {
       throw new StoreError(404, `Participant not found: ${input.assignedById}`);
     }
-    const title = input.title.trim();
+    const title = (input.title ?? "").trim();
     if (!title) {
       throw new StoreError(400, "Task title is required.");
     }
@@ -960,8 +974,16 @@ export class RoomStore {
     const key = taskIdOrTitle.trim().toLowerCase();
     const task =
       record.tasks.find((t) => t.id === taskIdOrTitle) ??
-      record.tasks.find((t) => t.title.toLowerCase() === key) ??
-      record.tasks.find((t) => t.title.toLowerCase().includes(key));
+      // AIs often name a task by its title only, or by part of it. One that's still open is meant first.
+      [...record.tasks]
+        .sort((a, b) => Number(a.status === "done") - Number(b.status === "done"))
+        .map((t) => ({ t, title: t.title.toLowerCase() }))
+        .flatMap(({ t, title }) => [
+          ...(title === key ? [{ t, rank: 0 }] : []),
+          ...(headline(t.title).toLowerCase() === key ? [{ t, rank: 1 }] : []),
+          ...(key.length > 2 && title.includes(key) ? [{ t, rank: 2 }] : [])
+        ])
+        .sort((a, b) => a.rank - b.rank)[0]?.t;
 
     if (!task) {
       throw new StoreError(404, `Task not found: ${taskIdOrTitle}`);
@@ -1150,7 +1172,7 @@ export class RoomStore {
     const record = this.requireRecord(roomId);
     const tab = record.tabs.find((t) => t.id === tabId);
     if (!tab) throw new StoreError(404, `Tab not found: ${tabId}`);
-    const text = input.text.trim();
+    const text = (input.text ?? "").trim();
     if (!text) throw new StoreError(400, "Message text cannot be empty.");
 
     const now = nowIso();

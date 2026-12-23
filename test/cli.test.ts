@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import fs from "node:fs";
 import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -18,7 +19,8 @@ afterEach(async () => {
 
 async function runCliBin(args: string[]): Promise<{ stdout: string; stderr: string }> {
   return execFileAsync(process.execPath, [cliPath, ...args], {
-    timeout: 10_000
+    timeout: 10_000,
+    env: { ...process.env, MULTIPLAYER_NO_OPEN: "1" }
   });
 }
 
@@ -89,5 +91,18 @@ describe("CLI end-to-end commands", () => {
       created.joinToken
     ]);
     assert.match(closeOut.stdout, /status is now: closed/);
+  });
+
+  it("says what's wrong with a command instead of starting anyway", async () => {
+    const { version } = JSON.parse(fs.readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string };
+    assert.equal((await runCliBin(["--version"])).stdout.trim(), version);
+    const wrong: Array<[string[], RegExp]> = [
+      [["--prot", "4000"], /no option called --prot/],
+      [["--loca=1"], /no option called --loca/],
+      [["--data-dir", "none", "--port", "abc"], /--port needs a number/],
+      [["jion"], /Unknown command: jion/],
+      [["./no/such/folder"], /no folder at \.\/no\/such\/folder/]
+    ];
+    for (const [args, why] of wrong) await assert.rejects(runCliBin(args), (err: any) => why.test(err.stderr) && err.code === 1);
   });
 });

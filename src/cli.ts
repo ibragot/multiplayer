@@ -15,7 +15,7 @@ import {
   RoomStatus,
   TurnPolicy
 } from "./protocol.js";
-import { RoomServer, TURN_BATCH } from "./server.js";
+import { RoomServer, SERVER_VERSION, TURN_BATCH } from "./server.js";
 import { runJoin, sayStatus } from "./join-main.js";
 import { listProjects, projectAt } from "./projects.js";
 import { detectT3Theme } from "./t3-theme.js";
@@ -62,6 +62,10 @@ const VALUE_FLAGS = new Set([
   "room"
 ]);
 
+const SWITCHES = new Set(["help", "hide-changes", "interactive", "json", "local", "new", "no-open", "open-after", "trigger"]);
+
+const unknownOption = (name: string) => new Error(`There's no option called --${name}. Run "npx t3-multiplayer --help" to see them all.`);
+
 function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags = new Map<string, string[]>();
@@ -78,6 +82,7 @@ function parseArgs(argv: string[]): ParsedArgs {
       if (eqIdx !== -1) {
         const key = arg.slice(2, eqIdx);
         const val = arg.slice(eqIdx + 1);
+        if (!VALUE_FLAGS.has(key)) throw unknownOption(key);
         const list = flags.get(key) ?? [];
         list.push(val);
         flags.set(key, list);
@@ -92,8 +97,10 @@ function parseArgs(argv: string[]): ParsedArgs {
           const list = flags.get(key) ?? [];
           list.push(next);
           flags.set(key, list);
-        } else {
+        } else if (SWITCHES.has(key)) {
           booleans.add(key);
+        } else {
+          throw unknownOption(key);
         }
       }
     } else if (arg === "-h") {
@@ -119,9 +126,9 @@ function getFlagList(parsed: ParsedArgs, name: string): string[] {
 function getIntFlag(parsed: ParsedArgs, name: string, fallback: number): number {
   const raw = getFlag(parsed, name);
   if (raw === undefined) return fallback;
-  const n = Number.parseInt(raw, 10);
-  if (!Number.isFinite(n)) {
-    throw new Error(`Invalid integer for --${name}: ${raw}`);
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new Error(`--${name} needs a number, not "${raw}".`);
   }
   return n;
 }
@@ -956,6 +963,7 @@ export async function runCli(argv: string[]): Promise<void> {
     printHelp();
     return;
   }
+  if (cmd === "-v" || cmd === "--version") return console.log(SERVER_VERSION);
   // `npx t3-multiplayer`, with or without options.
   if (!cmd || cmd.startsWith("-")) return runCli(["host", ...argv]);
 
@@ -1011,6 +1019,7 @@ export async function runCli(argv: string[]): Promise<void> {
     default:
       if (/https?:\/\//.test(cmd)) return cmdApp(parsed, cmd);
       if (fs.existsSync(cmd)) return runCli(["host", ...argv]);
+      if (/[\\/]/.test(cmd)) throw new Error(`There's no folder at ${cmd}.`);
       throw new Error(`Unknown command: ${cmd}. Run "npx t3-multiplayer --help" for usage.`);
   }
 }

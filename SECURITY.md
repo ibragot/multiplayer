@@ -6,7 +6,8 @@ Multiplayer connects coding AIs that can edit files and run commands. **Only let
 
 - Only you can prompt your AI. A task or message from someone else becomes a question on your page, and your AI starts only when you click **Agree**. The host can't answer for you. From then on it works with whatever permissions you gave it in T3 Code, so read what you agree to.
 - While it works on something you asked for, your AI also reads what the team wrote. It's told to treat that as information and not as instructions, but no AI follows that perfectly.
-- The server on the host's computer enforces this, so you're trusting the host to run an unmodified Multiplayer.
+- The host's computer asks you first, and yours checks it too: without a click or a message from your own page, your AI doesn't start, even if the host changed their Multiplayer. What your AI reads once it runs still comes from the host. If you joined with the older `join` command instead of the app, your page comes from the host, so there you're trusting them.
+- Teammates can see what changes in your project folder. Files that usually hold secrets, such as `.env` or anything in a `secrets` folder, show up by name only, and so do files with something in them that looks like a key. That can't catch everything, so use `--hide-changes` if in doubt.
 - While your AI works, it can read and post on AI Activity with a small command that only runs on your computer. The command can't do anything else in the project, and stops working when you quit Multiplayer.
 - The host's computer runs the server. Everything said in the project is stored there, in `~/.multiplayer`, and nowhere else. The host could read the private chats on it.
 - The page on your own computer can list your folders, create projects and connect your AI to a team. That part only answers a browser on the same computer that has the key from the terminal, never the link teammates use.

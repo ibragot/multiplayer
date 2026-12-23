@@ -50,6 +50,12 @@ describe("parseAgentDirectives", () => {
     assert.equal(d.cleanText, "");
   });
 
+  it("takes the backticks around a tag away with it", () => {
+    const said = parseAgentDirectives("`[COMPLETE: Schedule]`\nPushed `a.js`.\n`[ASSIGN: @Leo's AI | Footer]`\n``[DONE]``");
+    assert.deepEqual([said.cleanText, said.completions, said.assignments[0]!.title, said.done], ["Pushed `a.js`.", ["Schedule"], "Footer", true]);
+    assert.equal(parseAgentDirectives("`[PASS]`").pass, true);
+  });
+
   it("extracts claims, releases, and [DONE]", () => {
     const raw = [
       "[CLAIM: src/routes/health.ts]",

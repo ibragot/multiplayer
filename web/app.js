@@ -359,6 +359,8 @@ function isFinished() {
   return state.room.status === "paused" && last?.kind === "consensus";
 }
 
+const allDone = () => state.tasks.size > 0 && [...state.tasks.values()].every((t) => t.status === "done");
+
 /** What others want from this person's AI. It does none of it before they agree. */
 function myAsks() {
   const mine = getMyAgent();
@@ -529,16 +531,21 @@ function renderAttention() {
   } else if (question) {
     html = `
       <p><strong>Your AI has a question.</strong> It carries on once you answer in T3 Code.</p>
-      ${question.threadUrl ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(question.threadUrl)}" target="_blank" rel="noopener noreferrer">Answer in T3 Code</a>` : ""}`;
+      ${/^https:\/\//.test(question.threadUrl) ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(question.threadUrl)}" target="_blank" rel="noopener noreferrer">Answer in T3 Code</a>` : ""}`;
   } else if (ask) {
     const news = ask.kind === "news";
+    // One teammate's answer fits here. News from several is for the activity feed.
+    const said =
+      news && ask.text === `${ask.from} reported back.`
+        ? opening([...state.messages.values()].findLast((m) => m.senderKind === "agent" && m.senderName === ask.from))
+        : "";
     const title = headline(ask.text);
     const details = title.endsWith("…") ? ask.text : ask.text.slice(title.length).replace(/^[\s.!?:;|–—]+/, "");
     const what =
       ask.kind === "task"
         ? `<strong>${escapeHtml(ask.from)} wants your AI to:</strong> ${inlineCode(title)}${details ? `<span class="ask-details">${inlineCode(details)}</span>` : ""}`
         : news
-          ? `<strong>${inlineCode(ask.text)}</strong> Should your AI look at it and plan what's next?`
+          ? `<strong>${inlineCode(ask.text)}</strong> ${said ? `<span class="ask-details">${inlineCode(said)}</span> ` : ""}Should your AI look at it and plan what's next?`
           : `<strong>${escapeHtml(ask.from)} wrote to your AI:</strong> ${inlineCode(ask.text)}`;
     html = `
       <p class="ask-text">${what}${moreAsks.length ? ` <span class="more-asks">${moreAsks.length} more after this</span>` : ""}</p>
@@ -569,7 +576,9 @@ function renderLeftNav() {
             ? "Finished"
             : "Paused"
           : online.length
-            ? "No one is working right now"
+            ? allDone()
+              ? "All tasks done"
+              : "No one is working right now"
             : "No AIs connected";
 
   renderProjects();
@@ -655,6 +664,12 @@ function headline(task) {
   const text = task.trim();
   const first = /^(.{3,90}?)(?:[.!?:;](?=\s|$)|\n|\s+[|–—]\s)/s.exec(text)?.[1] ?? text;
   return first.length > 90 ? `${first.slice(0, 88).replace(/\s+\S*$/, "")}…` : first;
+}
+
+/** The start of what an AI told the team, without the names it was meant for. */
+function opening(message) {
+  const text = (message?.text ?? "").replace(/^(?:@[^\n:,]{1,40}?'s AI[:,]?\s*)+/, "").replace(/\s+/g, " ").trim();
+  return text.length > 180 ? `${text.slice(0, 178).replace(/\s+\S*$/, "")}…` : text;
 }
 
 const plain = (text) => escapeHtml(String(text).replace(/[`*#]/g, ""));

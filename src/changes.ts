@@ -15,8 +15,27 @@ const MAX_FILES = 300;
 const MAX_PATCH = 30_000;
 const MAX_TOTAL = 400_000;
 /** Listed by name only: their contents never leave the machine. */
-const PRIVATE_FILE =
-  /(^|\/)(\.env[^/]*|\.npmrc|\.netrc|id_[a-z0-9]+|[^/]*(?:secret|credential|password|token)[^/]*|[^/]+\.(?:pem|key|p12|pfx|keystore|jks))$/i;
+const PRIVATE_FILE = new RegExp(
+  [
+    String.raw`(?:^|/)[^/]*(?:secret|credential|password)[^/]*(?:/|$)`, // a folder too
+    String.raw`(?:^|/)(?:\.env[^/]*|\.npmrc|\.pypirc|\.netrc|\.htpasswd|\.pgpass|id_[a-z0-9]+|kubeconfig|[^/]*token[^/]*)$`,
+    String.raw`(?:^|/)[^/]*(?:service[-_]?account|adminsdk)[^/]*\.json$`,
+    String.raw`\.(?:pem|key|p8|p12|pfx|keystore|jks|tfvars|tfstate|ovpn)$`
+  ].join("|"),
+  "i"
+);
+/** A key someone pasted into an ordinary file. */
+const HAS_KEY = new RegExp(
+  [
+    "-----BEGIN [A-Z ]*PRIVATE KEY",
+    String.raw`\b(?:sk|rk|pk)[-_](?:live|test|ant|proj|or)[-_][\w-]{16,}`,
+    String.raw`\bsk-[A-Za-z0-9]{32,}`,
+    String.raw`\b(?:gh[pousr]_|github_pat_|glpat-|npm_|hf_|xox[abprs]-)[\w-]{20,}`,
+    String.raw`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`,
+    String.raw`\bAIza[\w-]{35}`,
+    String.raw`\b[a-z]+(?:\+[a-z]+)?://[^\s:/@]+:[^\s:/@]{6,}@` // a password in an address
+  ].join("|")
+);
 
 function git(cwd: string, args: string[]): Promise<string | null> {
   return new Promise((resolve) => {
@@ -53,7 +72,7 @@ export async function readChanges(project: string): Promise<LocalChanges | null>
   const patches: Record<string, string> = {};
   let total = 0;
   const keep = (file: string, patch: string | undefined) => {
-    if (!patch || patch.length > MAX_PATCH || total + patch.length > MAX_TOTAL) return;
+    if (!patch || HAS_KEY.test(patch) || patch.length > MAX_PATCH || total + patch.length > MAX_TOTAL) return;
     total += patch.length;
     patches[file] = patch;
   };

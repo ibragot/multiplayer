@@ -21,6 +21,7 @@ import {
   TabTurnAssignment,
   TaskItem,
   TurnAssignment,
+  cleanText,
   hasGoal,
   headline,
   parseAgentDirectives,
@@ -57,12 +58,50 @@ export interface AgentWorkerOptions {
   driver?: AgentDriver;
   heartbeatMs?: number;
   turnTimeoutMs?: number;
+  /**
+   * What the owner did on their own page in a teammate's project. The server on the host's computer asks owners
+   * first, but it is the host's, so this computer also checks for itself that someone here meant it.
+   */
+  consent?: OwnerConsent;
   /** Technical details. */
   onLog?: (line: string) => void;
   /** What is going on, in words for the owner. */
   onStatus?: (line: string) => void;
   /** The project no longer exists or the invite stopped working. */
   onGone?: () => void;
+}
+
+/** Keeps count of what the owner started from their own page. */
+export class OwnerConsent {
+  private starts = 0;
+  private readonly chats: string[] = [];
+
+  /** Something the page is about to send. `path` is what comes after the project's own address. */
+  saw(method: string, path: string, body: unknown): void {
+    const { agree, text } = (body ?? {}) as { agree?: unknown; text?: unknown };
+    // A task the owner gives their own AI starts with its next turn.
+    if (/^tasks(?:\/|$)/.test(path)) this.starts++;
+    if (method !== "POST") return;
+    if (/^tabs\/[^/]+\/messages$/.test(path) && typeof text === "string") this.chats.push(cleanText(text));
+    else if (path === "trigger" || path === "messages" || (/^participants\/[^/]+\/asks\/[^/]+$/.test(path) && agree === true)) this.starts++;
+  }
+
+  /** The AI gave itself something to do while it worked for its owner. */
+  sawOwnTask(): void {
+    this.starts++;
+  }
+
+  /** Each thing the owner did starts one turn. */
+  mayStart(): boolean {
+    return this.starts > 0 && this.starts-- > 0;
+  }
+
+  /** A chat message has to be the very one that was typed here. */
+  mayAnswer(text: string): boolean {
+    const at = this.chats.indexOf(cleanText(text));
+    if (at >= 0) this.chats.splice(at, 1);
+    return at >= 0;
+  }
 }
 
 /** One T3 Code thread. Team work has one, and so does every chat; they run side by side. */
@@ -86,6 +125,8 @@ interface Ask {
   choice?: ModelChoice;
   tell: (activity: ActivityUpdate, threadUrl?: string) => Promise<unknown>;
 }
+
+const NOT_ASKED = "Something tried to start your AI without you, so nothing was started.";
 
 const newWork = (threadId?: string, introduced = false): Work => ({
   threadId,
@@ -537,6 +578,7 @@ export class AgentWorker {
       if (task) finished.push(task);
     }
     for (const task of [...assigned, ...finished]) this.tasks.set(task.id, task);
+    if (assigned.some((t) => t.assigneeId === participantId)) this.opts.consent?.sawOwnTask();
     return { assigned, finished, conflicts };
   }
 
@@ -752,6 +794,13 @@ export class AgentWorker {
   private enqueueTabTurn(tabTurn: TabTurnAssignment): void {
     if (this.handledTurnIds.has(tabTurn.id)) return;
     this.handledTurnIds.add(tabTurn.id);
+    const { client, roomId, consent } = this.opts;
+    if (consent && !consent.mayAnswer(tabTurn.text)) {
+      this.say(NOT_ASKED);
+      const refusal = { senderId: this.participant!.id, text: "This wasn't sent from your own page, so I left it.", error: true };
+      void client.postTabMessage(roomId, tabTurn.tabId, refusal).catch(() => {});
+      return;
+    }
 
     let work = this.chats.get(tabTurn.tabId);
     if (!work) {
@@ -914,6 +963,12 @@ export class AgentWorker {
   private enqueueTurn(turn: TurnAssignment): void {
     if (this.handledTurnIds.has(turn.id)) return;
     this.handledTurnIds.add(turn.id);
+    const { client, roomId, consent } = this.opts;
+    if (consent && !consent.mayStart()) {
+      this.say(NOT_ASKED);
+      void client.passTurn(roomId, this.participant!.id, turn.triggeredBySeq, ALREADY_ANSWERED).catch(() => {});
+      return;
+    }
     this.team.queue = this.team.queue
       .then(() => this.executeTurn(turn))
       .then(() => this.releaseIfIdle())
@@ -986,7 +1041,7 @@ export class AgentWorker {
     const lead = this.getLead();
     if (!lead) return null;
     if (this.isLead()) {
-      return "Leadership: YOU ARE THE LEAD AI COORDINATOR. Break the goal into tasks and assign them with one `[ASSIGN: @Name | task]` line each; you can assign yourself too. Teammates work side by side and start once their owners agree, which they may not. Say in each task which files or folders are theirs and never give two AIs the same one. Start each task with a short title as its own sentence, such as `Login page.`, and put the details after it. When someone reports back, give them their next task, or reply `[PASS]` if there is nothing to do until the others finish. Include `[DONE]` only when the full goal is achieved.";
+      return "Leadership: YOU ARE THE LEAD AI COORDINATOR. Break the goal into tasks and assign them with one `[ASSIGN: @Name | task]` line each; you can assign yourself too. Teammates work side by side and start once their owners agree, which they may not. Say in each task which files or folders are theirs and never give two AIs the same one. Start each task with a short title as its own sentence, such as `Login page.`, and put the details after it. When someone reports back, give them their next task, or reply `[PASS]` if there is nothing to do until the others finish. If a task got done some other way, such as by you, mark it with `[COMPLETE: task title]`. Include `[DONE]` only when the full goal is achieved.";
     }
     return `Leadership: Current Lead AI is ${lead.name}. Focus on tasks assigned to you, mark finished ones with \`[COMPLETE: task title]\`, and report back clearly to ${lead.name}.`;
   }

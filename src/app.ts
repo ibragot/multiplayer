@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { AgentWorker, AgentWorkerOptions } from "./agent-worker.js";
+import { AgentWorker, AgentWorkerOptions, OwnerConsent } from "./agent-worker.js";
 import { boardDir } from "./board.js";
 import { readChanges } from "./changes.js";
 import { RoomClient } from "./client.js";
@@ -52,6 +52,8 @@ export interface OpenProject {
   /** Whether it was picked up where it was left. */
   resumed: boolean;
   worker: AgentWorker;
+  /** What this person did in a teammate's project. */
+  consent?: OwnerConsent;
 }
 
 /** A teammate's project this computer joined before. */
@@ -121,6 +123,7 @@ export class MultiplayerApp {
     this.alone = alone;
     this.memory = readMemory(options.dataDir);
     server.app = (method, route, input) => this.handle(method, route, input);
+    server.onOwnAction = (roomId, method, route, body) => this.open.find((p) => p.roomId === roomId)?.consent?.saw(method, route, body);
     server.elsewhere = (roomId) => this.open.find((p) => p.roomId === roomId)?.serverUrl;
   }
 
@@ -287,14 +290,16 @@ export class MultiplayerApp {
     const project = realFolder(folder);
     const already = this.open.find((p) => p.roomId === link.roomId);
     if (already && (!already.serverUrl || already.serverUrl === link.serverUrl)) return already;
-    if (link.serverUrl === this.url || link.serverUrl === this.server.shareUrl) {
+    // Someone else's link with the id of a project here would get what this page says about that project.
+    if (link.serverUrl === this.url || link.serverUrl === this.server.shareUrl || this.server.store.listRooms().some((r) => r.id === link.roomId)) {
       throw new ProjectError("This is an invite to your own project. Send it to a teammate, or open the project from your list.");
     }
     // The host started again on another address.
     if (already) await this.leave(already);
 
+    const consent = new OwnerConsent();
     const joined = await connectToTeam(
-      { ...this.options, ...link, boardDir: boardDir(this.options.dataDir), name: this.options.agentName, project, userName: userName || this.userName },
+      { ...this.options, ...link, consent, boardDir: boardDir(this.options.dataDir), name: this.options.agentName, project, userName: userName || this.userName },
       {
         signal,
         onWaiting: (name) => this.say(`Asked the host to let you in as ${name}.`),
@@ -306,7 +311,7 @@ export class MultiplayerApp {
       }
     );
     const { roomName: title, token, worker } = joined;
-    const opened: OpenProject = { ...link, key: link.roomId, title, folder: project, token, userName: joined.userName, resumed: false, worker };
+    const opened: OpenProject = { ...link, key: link.roomId, title, folder: project, token, userName: joined.userName, resumed: false, worker, consent };
     this.open.unshift(opened);
     this.remember((m) => {
       m.teams = [{ ...link, token, folder: project, title }, ...m.teams.filter((t) => t.roomId !== link.roomId)].slice(0, 30);
@@ -434,7 +439,14 @@ export class MultiplayerApp {
   private async overview(here: string): Promise<unknown> {
     const [problem, projects, known] = await Promise.all([t3Problem(), this.projects(), listProjects(this.options.baseDir)]);
     const current = here ? projectAt(here, known) : undefined;
-    return { userName: this.userName, theme: detectT3Theme(), problem, projects, here: current && realPath(current.path) };
+    return { userName: this.userName, theme: detectT3Theme(), problem, projects, here: current && this.usedLast(realPath(current.path)) };
+  }
+
+  /** A folder can be a project of its own and the copy for a teammate's. Whichever was open last is meant. */
+  private usedLast(folder: string): string {
+    const { opened, teams } = this.memory;
+    const keys = [...teams.filter((t) => t.folder === folder).map((t) => t.roomId), folder];
+    return keys.reduce((a, b) => ((opened[b] ?? "") > (opened[a] ?? "") ? b : a));
   }
 
   private startJoining(invite: string, folder: string): JoinState {

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,6 +6,7 @@ import { AgentWorker, AgentWorkerOptions } from "./agent-worker.js";
 import { boardDir } from "./board.js";
 import { readChanges } from "./changes.js";
 import { ClientError, RoomClient } from "./client.js";
+import { cleanLine } from "./protocol.js";
 import { checkT3 } from "./t3-driver.js";
 import { detectT3Theme } from "./t3-theme.js";
 import { detectUserFirstName, keepAwake, openBrowser } from "./tunnel.js";
@@ -27,33 +29,52 @@ export type JoinOptions = JoinScriptConfig & {
   userName?: string;
   /** Don't show teammates what changed in this folder. */
   hideChanges?: boolean;
-} & Pick<AgentWorkerOptions, "modelOptions" | "existingThreadId" | "baseDir" | "turnTimeoutMs" | "boardDir">;
+} & Pick<AgentWorkerOptions, "modelOptions" | "existingThreadId" | "baseDir" | "turnTimeoutMs" | "boardDir" | "consent">;
 
 /** One line of progress for the terminal window that keeps the AI connected. */
 export function sayStatus(line: string): void {
   const clock = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  console.log(`  ${clock}  ${line}`);
+  console.log(`  ${clock}  ${cleanLine(line)}`);
 }
 
 const KEYS_FILE = () => process.env.MULTIPLAYER_KEYS_FILE || path.join(os.homedir(), ".multiplayer", "keys.json");
 
-function savedKeys(): Record<string, string> {
+interface SavedKey {
+  key: string;
+  /** Where it was used last. */
+  from?: string;
+}
+
+function savedKeys(): Record<string, SavedKey | string> {
   try {
-    return JSON.parse(fs.readFileSync(KEYS_FILE(), "utf8")) as Record<string, string>;
+    return JSON.parse(fs.readFileSync(KEYS_FILE(), "utf8")) as Record<string, SavedKey | string>;
   } catch {
     return {};
   }
 }
 
 /** Remembered on this computer, so the host only has to let you in once. */
-function saveKey(roomId: string, key: string): void {
+function saveKey(roomId: string, saved: SavedKey): void {
   try {
     const file = KEYS_FILE();
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(file, JSON.stringify({ ...savedKeys(), [roomId]: key }, null, 2), { mode: 0o600 });
+    fs.writeFileSync(file, JSON.stringify({ ...savedKeys(), [roomId]: saved }, null, 2), { mode: 0o600 });
   } catch {
     // They'd have to ask again next time.
   }
+}
+
+const sha256 = (text: string) => crypto.createHash("sha256").update(text).digest("base64url");
+
+/**
+ * A project gets a new address when its host starts again, but anyone can put its id in a link of their
+ * own. So before a saved key goes to a new address, whoever is there has to show that they know it.
+ */
+async function isSameHost(client: RoomClient, roomId: string, key: string): Promise<boolean> {
+  const nonce = crypto.randomBytes(24).toString("base64url");
+  const known = sha256(key); // what a host keeps of a key
+  const expected = crypto.createHmac("sha256", known).update(`${nonce}\n${client.serverUrl}`).digest("base64url");
+  return (await client.proveKey(roomId, sha256(known), nonce).catch(() => "")) === expected;
 }
 
 export interface WaitOptions {
@@ -74,11 +95,15 @@ export async function getIn(
   if (role === "watcher") throw new Error("this link is only for watching. Ask your teammate for the invite.");
   if (role !== "invited") return { client, name: name ?? userName, roomName };
 
-  const saved = savedKeys()[roomId];
-  if (saved) {
-    const mine = client.withToken(saved);
+  const found = Object.hasOwn(savedKeys(), roomId) ? savedKeys()[roomId]! : undefined;
+  const saved = typeof found === "string" ? { key: found } : found;
+  if (saved && (saved.from === client.serverUrl || (await isSameHost(client, roomId, saved.key)))) {
+    const mine = client.withToken(saved.key);
     const access = await mine.getAccess(roomId).catch(() => null);
-    if (access?.role === "member") return { client: mine, key: saved, name: access.name ?? userName, roomName };
+    if (access?.role === "member") {
+      saveKey(roomId, { key: saved.key, from: client.serverUrl });
+      return { client: mine, key: saved.key, name: access.name ?? userName, roomName };
+    }
   }
 
   let { key } = await client.requestAccess(roomId, userName);
@@ -99,7 +124,7 @@ export async function getIn(
     if (access.role === "declined") throw new Error("the host didn't let you in.");
     if (access.role !== "member") continue;
     signal?.throwIfAborted();
-    saveKey(roomId, key);
+    saveKey(roomId, { key, from: client.serverUrl });
     return { client: mine, key, name: access.name ?? userName, roomName };
   }
 }

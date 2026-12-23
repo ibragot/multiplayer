@@ -145,6 +145,11 @@ export class RoomClient {
     return this.request("POST", `/rooms/${encodeURIComponent(roomId)}/access`, { name });
   }
 
+  /** Has the server show that it knows a key, so the key itself only goes where it came from. */
+  async proveKey(roomId: string, who: string, nonce: string): Promise<string> {
+    return (await this.request<{ proof: string }>("POST", `/rooms/${encodeURIComponent(roomId)}/access/proof`, { who, nonce })).proof;
+  }
+
   async answerRequest(roomId: string, requestId: string, allow: boolean): Promise<void> {
     await this.request("POST", `/rooms/${encodeURIComponent(roomId)}/access/${encodeURIComponent(requestId)}`, { allow });
   }

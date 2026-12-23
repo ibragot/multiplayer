@@ -252,7 +252,7 @@ describe("Choosing a project in the app", () => {
     const project = await host.app.openProject(folderIn(dir, "host"));
     const dataDir = path.join(dir, "leo");
     const { app, key } = await startApp({ userName: "Leo", dataDir });
-    const copy = folderIn(dir, "copy");
+    const copy = path.dirname(folderIn(dir, "copy/.git"));
 
     const link = (await host.app.invite(project.roomId)).url;
     const invite = `Join us!\n\nnpx t3-multiplayer\n\n${link}`;
@@ -291,10 +291,15 @@ describe("Choosing a project in the app", () => {
     // Next time it's in the list and opens without asking again.
     await app.close();
     const again = await startApp({ userName: "Leo", dataDir });
+    // Started from that folder, it's the team that opens, not the folder by itself.
+    const at = async () => (await ask(again.app, again.key, "GET", `?here=${encodeURIComponent(copy)}`)).body.here;
+    assert.equal(await at(), project.roomId);
     const row = (await ask(again.app, again.key, "GET", "projects")).body.projects[0];
     assert.deepEqual([row.title, row.team, row.roomId], ["host", true, project.roomId]);
     const reopened = await ask(again.app, again.key, "POST", "open", { key: row.key });
     assert.equal(reopened.body.token, joined.token, reopened.body.error);
+    await ask(again.app, again.key, "POST", "open", { key: copy });
+    assert.equal(await at(), fs.realpathSync(copy), "unless it was used by itself since");
     await ask(again.app, again.key, "POST", "leave", { roomId: project.roomId });
     assert.equal((await ask(again.app, again.key, "GET", "projects")).body.projects.some((p: any) => p.team), false);
   });

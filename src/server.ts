@@ -34,6 +34,8 @@ import {
   UpdateTabRequest,
   UpdateTaskRequest,
   ALREADY_ANSWERED,
+  cleanLine,
+  cleanText,
   hasGoal,
   headline,
   sameOwner,
@@ -94,7 +96,7 @@ const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_EVENT_LOG = 500;
 /** Tools rewrite these, so two people changing them is normal. */
 const GENERATED_FILE = /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|[^/]+\.lockb?|pnpm-lock\.yaml|go\.sum|\.DS_Store)$/;
-export const SERVER_VERSION = "0.4.0"; // same as package.json
+export const SERVER_VERSION = "0.4.1"; // same as package.json
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -219,11 +221,56 @@ async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
   }
   try {
     const body: unknown = JSON.parse(raw);
-    if (!body || typeof body !== "object") throw new Error("not an object");
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("not an object");
     return body as T;
   } catch {
     throw new StoreError(400, "Invalid JSON request body.");
   }
+}
+
+/** The longest each piece of text can be. Whatever else a teammate's computer sends never reaches the others. */
+const TEXT_LIMITS: Record<string, number> = {
+  text: 100_000,
+  rules: 20_000,
+  task: 8_000,
+  title: 8_000,
+  reason: 4_000,
+  threadUrl: 500,
+  ...Object.fromEntries(["target", "note", "threadId", "worktree", "branch"].map((k) => [k, 300])),
+  ...Object.fromEntries(
+    ["name", "role", "ownerName", "machine", "provider", "kind", "mode", "turnPolicy", "status", "assigneeName", "participantName"].map((k) => [k, 200])
+  ),
+  ...Object.fromEntries(
+    ["participantId", "senderId", "assigneeId", "assignedById", "requestedById", "ownerId", "agentId", "leadParticipantId"].map((k) => [k, 100])
+  )
+};
+const ONE_LINE = new Set(["name", "ownerName", "machine", "role", "assigneeName", "participantName", "target"]);
+const YES_OR_NO = ["agree", "allow", "done", "resume", "board", "outOfTurn", "error"];
+const CAN_BE_NOBODY = new Set(["assigneeId", "assigneeName", "leadParticipantId"]);
+
+/** Reads what someone sent about a project, and refuses anything that isn't what it says it is. */
+async function readInput<T>(req: IncomingMessage): Promise<T> {
+  const input = await readJsonBody<Record<string, unknown>>(req);
+  const refuse = (field: string) => new StoreError(400, `That isn't a valid ${field}.`);
+  for (const [field, max] of Object.entries(TEXT_LIMITS)) {
+    const value = input[field];
+    if (value === null && !CAN_BE_NOBODY.has(field)) delete input[field];
+    if (value === undefined || value === null) continue;
+    if (typeof value !== "string") throw refuse(field);
+    const clean = ONE_LINE.has(field) ? cleanLine(value) : cleanText(value);
+    input[field] = clean.length > max ? `${clean.slice(0, max)}…` : clean;
+  }
+  for (const field of YES_OR_NO) if (input[field] !== undefined) input[field] = input[field] === true;
+  for (const field of ["seq", "latencyMs", "maxTurns"]) {
+    if (input[field] === null) delete input[field];
+    else if (input[field] !== undefined && !Number.isSafeInteger(input[field])) throw refuse(field);
+  }
+  const { taskIds, patches } = input;
+  if (taskIds !== undefined && !(Array.isArray(taskIds) && taskIds.every((id) => typeof id === "string"))) throw refuse("list of tasks");
+  if (patches && typeof patches === "object") {
+    input.patches = Object.fromEntries(Object.entries(patches).filter(([, patch]) => typeof patch === "string"));
+  } else delete input.patches;
+  return input as T;
 }
 
 function isLoopback(address: string | undefined): boolean {
@@ -254,6 +301,8 @@ export class RoomServer {
   app?: AppHandler;
   /** Where a project on a teammate's computer is, so its owner here can use it from their own page. */
   elsewhere?: (roomId: string) => string | undefined;
+  /** Hears what this person does on their own page in a teammate's project, before it goes there. */
+  onOwnAction?: (roomId: string, method: string, path: string, body: unknown) => void;
   private readonly host: string;
   private readonly requestedPort: number;
   private readonly webDir: string | null;
@@ -792,11 +841,14 @@ export class RoomServer {
   /** An AI said something while working: only the AIs it names need to react, and nobody's turn ends. */
   private scheduleBoardTurns(roomId: string, message: Message, sender: Participant): TurnAssignment[] {
     const room = this.store.getRoom(roomId);
-    if (room.status !== "open" || room.turnPolicy !== "lead") return [];
+    if (room.status === "closed" || room.turnPolicy !== "lead") return [];
     if (room.maxTurns > 0 && room.turnCount >= room.maxTurns) return [];
+    // While paused or finished nothing starts by itself, but an owner can still be asked. Agreeing goes on with it.
+    const paused = room.status !== "open";
     const participants = this.store.getParticipants(roomId);
     return participants
       .filter((p) => p.kind === "agent" && p.status !== "offline" && p.id !== sender.id && message.mentions.includes(p.name))
+      .filter((p) => !paused || !sameOwner(sender, p))
       .flatMap((p) =>
         this.prompt(roomId, p, sender, message, () => this.assignParallel(roomId, p, message.seq, `${sender.name} wrote to you while working`))
       );
@@ -1278,10 +1330,12 @@ export class RoomServer {
   }
 
   /** Passes a request on to the computer the project is on. */
-  private async forward(base: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async forward(base: string, req: IncomingMessage, res: ServerResponse, onAction: (body: unknown) => void): Promise<void> {
     const gone = new AbortController();
     res.on("close", () => gone.abort());
-    const body = req.method === "GET" ? undefined : JSON.stringify(await readJsonBody<unknown>(req));
+    const input = req.method === "GET" ? undefined : await readJsonBody<unknown>(req);
+    const body = input === undefined ? undefined : JSON.stringify(input);
+    if (input) onAction(input);
     const headers: Record<string, string> = body === undefined ? {} : { "Content-Type": "application/json" };
     if (req.headers.authorization) headers.Authorization = req.headers.authorization;
     try {
@@ -1383,7 +1437,7 @@ export class RoomServer {
     // Create room
     if (method === "POST" && pathname === "/rooms") {
       this.requireAdminIfConfigured(req, url);
-      const body = await readJsonBody<CreateRoomRequest>(req);
+      const body = await readInput<CreateRoomRequest>(req);
       const room = this.store.createRoom(body);
       sendJson(res, 201, {
         room: stripJoinToken(room),
@@ -1418,7 +1472,7 @@ export class RoomServer {
     const subAction = match[4] ? decodeURIComponent(match[4]) : undefined;
 
     const base = this.elsewhere?.(roomId);
-    if (base && isOwnPage(req, url)) return this.forward(base, req, res);
+    if (base && isOwnPage(req, url)) return this.forward(base, req, res, (body) => this.onOwnAction?.(roomId, method, pathname.replace(/^\/rooms\/[^/]+\/?/, ""), body));
 
     if (method === "GET" && sub === "events" && !subId) {
       this.handleEvents(roomId, req, res, url);
@@ -1436,15 +1490,23 @@ export class RoomServer {
       // POST /rooms/:id/access -> ask to be let in
       if (method === "POST" && !subId) {
         if (access.role !== "invited") throw new StoreError(409, "You already asked, or you're already in.");
-        const { key, request } = this.store.requestAccess(roomId, (await readJsonBody<{ name?: string }>(req)).name);
+        const { key, request } = this.store.requestAccess(roomId, (await readInput<{ name?: string }>(req)).name);
         this.emitAccess(roomId);
         sendJson(res, 201, { key, name: request.name });
+        return;
+      }
+      // POST /rooms/:id/access/proof -> show a member that this is where their key is from, before they send it
+      if (method === "POST" && subId === "proof") {
+        const { who, nonce } = await readJsonBody<{ who?: unknown; nonce?: unknown }>(req);
+        const proof = this.shareUrl && this.store.proveKey(roomId, String(who), `${String(nonce)}\n${this.shareUrl}`);
+        if (!proof) throw new StoreError(404, "Nobody here has that key.");
+        sendJson(res, 200, { proof });
         return;
       }
       ownerOnly(access);
       // POST /rooms/:id/access/:id { allow } -> let someone in, or don't
       if (method === "POST" && subId) {
-        const member = this.store.answerRequest(roomId, subId, (await readJsonBody<{ allow?: boolean }>(req)).allow === true);
+        const member = this.store.answerRequest(roomId, subId, (await readInput<{ allow?: boolean }>(req)).allow === true);
         this.emitAccess(roomId);
         sendJson(res, 200, { member });
         return;
@@ -1487,7 +1549,7 @@ export class RoomServer {
     // PATCH /rooms/:id -> update room settings / status / lead
     if (method === "PATCH" && !sub) {
       const prevLeadId = this.store.getRoom(roomId).leadParticipantId;
-      const body = await readJsonBody<UpdateRoomRequest>(req);
+      const body = await readInput<UpdateRoomRequest>(req);
       const shared = Object.keys(body).every((k) => ["name", "task", "status"].includes(k)) && body.status !== "closed";
       if (!shared) ownerOnly(access);
       const goalBefore = this.store.getRoom(roomId).task;
@@ -1498,6 +1560,8 @@ export class RoomServer {
       const pub = stripJoinToken(updated);
       this.emit(roomId, "room.updated", pub);
       if (body.leadParticipantId !== undefined && updated.leadParticipantId !== prevLeadId) {
+        // News is for whoever leads now.
+        this.dropAsks(roomId, (ask, agent) => ask.kind === "news" && agent.id === prevLeadId);
         if (updated.leadParticipantId) {
           const lead = this.store.getParticipant(roomId, updated.leadParticipantId);
           // Naming the first lead is setup, not news.
@@ -1515,7 +1579,7 @@ export class RoomServer {
 
     // POST /rooms/:id/join
     if (method === "POST" && sub === "join" && !subId) {
-      const body = await readJsonBody<JoinRoomRequest>(req);
+      const body = await readInput<JoinRoomRequest>(req);
       const { participant, rejoined } = this.store.joinParticipant(
         roomId,
         body,
@@ -1537,7 +1601,7 @@ export class RoomServer {
     // PATCH /rooms/:id/participants/:pid
     if (method === "PATCH" && sub === "participants" && subId && !subAction) {
       this.mustOwn(roomId, access, subId);
-      const body = await readJsonBody<UpdateParticipantRequest>(req);
+      const body = await readInput<UpdateParticipantRequest>(req);
       if (access.role === "member") delete body.ownerName;
       const participant = this.store.updateParticipant(roomId, subId, body);
       this.emit(roomId, "participant.updated", participant);
@@ -1552,7 +1616,7 @@ export class RoomServer {
       if (!agent || agent.memberId !== scopeOf(access) || access.role === "watcher") {
         throw new StoreError(403, `Only ${agent?.ownerName || "its owner"} can answer that.`);
       }
-      const { agree } = await readJsonBody<AnswerAskRequest>(req);
+      const { agree } = await readInput<AnswerAskRequest>(req);
       const turn = this.answerAsk(roomId, subId, subAction.slice("asks/".length), agree === true);
       sendJson(res, 200, { turn });
       return;
@@ -1568,7 +1632,7 @@ export class RoomServer {
       }
       if (method === "PUT") {
         this.mustOwn(roomId, access, subId);
-        const body = await readJsonBody<PutChangesRequest>(req);
+        const body = await readInput<PutChangesRequest>(req);
         const participant = this.store.setChanges(roomId, subId, body.changes);
         patches.set(subId, body.patches ?? {});
         this.emit(roomId, "participant.updated", participant);
@@ -1580,7 +1644,7 @@ export class RoomServer {
 
     // POST /rooms/:id/leave
     if (method === "POST" && sub === "leave" && !subId) {
-      const body = await readJsonBody<{ participantId: string }>(req);
+      const body = await readInput<{ participantId: string }>(req);
       if (!body.participantId) {
         throw new StoreError(400, "participantId is required.");
       }
@@ -1592,7 +1656,7 @@ export class RoomServer {
 
     // POST /rooms/:id/heartbeat
     if (method === "POST" && sub === "heartbeat" && !subId) {
-      const body = await readJsonBody<HeartbeatRequest>(req);
+      const body = await readInput<HeartbeatRequest>(req);
       if (!body.participantId) {
         throw new StoreError(400, "participantId is required.");
       }
@@ -1628,7 +1692,7 @@ export class RoomServer {
       if (room.status === "closed") {
         throw new StoreError(409, "Room is closed.");
       }
-      const body = await readJsonBody<PostMessageRequest>(req);
+      const body = await readInput<PostMessageRequest>(req);
       if (!body.senderId) {
         throw new StoreError(400, "senderId is required.");
       }
@@ -1679,7 +1743,7 @@ export class RoomServer {
 
     // POST /rooms/:id/pass
     if (method === "POST" && sub === "pass" && !subId) {
-      const body = await readJsonBody<{ participantId: string; seq?: number; reason?: string }>(req);
+      const body = await readInput<{ participantId: string; seq?: number; reason?: string }>(req);
       if (!body.participantId) {
         throw new StoreError(400, "participantId is required.");
       }
@@ -1696,7 +1760,7 @@ export class RoomServer {
 
     // POST /rooms/:id/trigger
     if (method === "POST" && sub === "trigger" && !subId) {
-      const body = await readJsonBody<TriggerTurnRequest>(req);
+      const body = await readInput<TriggerTurnRequest>(req);
       if (body.requestedById) this.mustOwn(roomId, access, body.requestedById);
       const turn = this.handleTrigger(roomId, body, access);
       sendJson(res, 200, { turn });
@@ -1705,7 +1769,7 @@ export class RoomServer {
 
     // POST /rooms/:id/claims
     if (method === "POST" && sub === "claims" && !subId) {
-      const body = await readJsonBody<CreateClaimRequest>(req);
+      const body = await readInput<CreateClaimRequest>(req);
       this.mustOwn(roomId, access, body.participantId);
       const claim = this.store.addClaim(roomId, body);
       this.emit(roomId, "claim.created", claim);
@@ -1725,7 +1789,7 @@ export class RoomServer {
 
     // POST /rooms/:id/tasks
     if (method === "POST" && sub === "tasks" && !subId) {
-      const body = await readJsonBody<CreateTaskRequest>(req);
+      const body = await readInput<CreateTaskRequest>(req);
       this.mustOwn(roomId, access, body.assignedById);
       const task = this.store.addTask(roomId, body);
       this.emit(roomId, "task.created", task);
@@ -1738,7 +1802,7 @@ export class RoomServer {
 
     // PATCH /rooms/:id/tasks/:taskIdOrTitle
     if (method === "PATCH" && sub === "tasks" && subId && !subAction) {
-      const body = await readJsonBody<UpdateTaskRequest>(req);
+      const body = await readInput<UpdateTaskRequest>(req);
       const before = { ...this.store.updateTask(roomId, subId, {}) };
       let task = this.store.updateTask(roomId, before.id, body);
       const isNew = task.title !== before.title || task.assigneeId !== before.assigneeId;
@@ -1768,7 +1832,7 @@ export class RoomServer {
 
     // POST /rooms/:id/tabs -> create a personal chat tab
     if (method === "POST" && sub === "tabs" && !subId) {
-      const body = await readJsonBody<CreateTabRequest>(req);
+      const body = await readInput<CreateTabRequest>(req);
       this.mustOwn(roomId, access, body.ownerId);
       const tab = this.store.createTab(roomId, body);
       this.emit(roomId, "tab.created", tab, this.store.tabAudience(roomId, tab));
@@ -1781,7 +1845,7 @@ export class RoomServer {
       const { ownerId, agentId } = this.store.getTab(roomId, subId);
       const own = this.store.getParticipant(roomId, ownerId)?.memberId === scopeOf(access);
       this.mustOwn(roomId, access, own ? ownerId : agentId);
-      const tab = this.store.updateTab(roomId, subId, await readJsonBody<UpdateTabRequest>(req));
+      const tab = this.store.updateTab(roomId, subId, await readInput<UpdateTabRequest>(req));
       this.emitTab(roomId, tab);
       sendJson(res, 200, { tab });
       return;
@@ -1799,7 +1863,7 @@ export class RoomServer {
 
     // POST /rooms/:id/tabs/:tabId/messages -> post message in a personal chat tab
     if (method === "POST" && sub === "tabs" && subId && subAction === "messages") {
-      const body = await readJsonBody<PostTabMessageRequest>(req);
+      const body = await readInput<PostTabMessageRequest>(req);
       if (!body.senderId) {
         throw new StoreError(400, "senderId is required.");
       }
@@ -1915,6 +1979,8 @@ export class RoomServer {
         }
         if (err instanceof StoreError) {
           sendJson(res, err.statusCode, { error: err.message });
+        } else if (err instanceof URIError || (err as NodeJS.ErrnoException)?.code === "ERR_INVALID_URL") {
+          sendJson(res, 400, { error: "That isn't a valid address." });
         } else {
           const message = err instanceof Error ? err.message : "Internal server error";
           sendJson(res, 500, { error: message });

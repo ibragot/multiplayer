@@ -501,6 +501,13 @@ export function stripJoinToken(room: Room): PublicRoom {
   return pub;
 }
 
+/** Control characters can rewrite a terminal line, and direction marks can make a name read as another. */
+export const cleanText = (text: string): string =>
+  text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "").trim();
+
+/** The same for a name, which is one line. */
+export const cleanLine = (text: string): string => cleanText(text.replace(/\s+/g, " "));
+
 /** AIs write a task as a title followed by details. This is the title. */
 export function headline(task: string): string {
   const text = task.trim();
@@ -633,9 +640,10 @@ export function parseAgentDirectives(rawText: string): AgentDirectives {
   let done = false;
   let goal: string | undefined;
 
+  // AIs like to write tags as code, so the backticks around one go with it.
   let text = rawText.trim();
 
-  if (/^\[PASS\]$/i.test(text)) {
+  if (/^(`*)\[PASS\]\1$/i.test(text)) {
     return {
       pass: true,
       done: false,
@@ -647,19 +655,19 @@ export function parseAgentDirectives(rawText: string): AgentDirectives {
     };
   }
 
-  text = text.replace(/\[CLAIM:\s*([^\]]+)\]/gi, (_full, target: string) => {
+  text = text.replace(/(`*)\[CLAIM:\s*([^\]]+)\]\1/gi, (_full, _ticks, target: string) => {
     const trimmed = target.trim();
     if (trimmed) claims.push(trimmed);
     return "";
   });
 
-  text = text.replace(/\[RELEASE:\s*([^\]]+)\]/gi, (_full, target: string) => {
+  text = text.replace(/(`*)\[RELEASE:\s*([^\]]+)\]\1/gi, (_full, _ticks, target: string) => {
     const trimmed = target.trim();
     if (trimmed) releases.push(trimmed);
     return "";
   });
 
-  text = text.replace(/\[ASSIGN:\s*@?([^|\]]+)\|\s*([^\]]+)\]/gi, (_full, who: string, taskTitle: string) => {
+  text = text.replace(/(`*)\[ASSIGN:\s*@?([^|\]]+)\|\s*([^\]]+)\]\1/gi, (_full, _ticks, who: string, taskTitle: string) => {
     const assigneeName = who.trim().replace(/^["']|["']$/g, "");
     const title = taskTitle.trim();
     if (assigneeName && title) {
@@ -668,20 +676,20 @@ export function parseAgentDirectives(rawText: string): AgentDirectives {
     return "";
   });
 
-  text = text.replace(/\[COMPLETE:\s*([^\]]+)\]/gi, (_full, target: string) => {
+  text = text.replace(/(`*)\[COMPLETE:\s*([^\]]+)\]\1/gi, (_full, _ticks, target: string) => {
     const trimmed = target.trim();
     if (trimmed) completions.push(trimmed);
     return "";
   });
 
-  text = text.replace(/\[GOAL:\s*([^\]]+)\]/gi, (_full, target: string) => {
+  text = text.replace(/(`*)\[GOAL:\s*([^\]]+)\]\1/gi, (_full, _ticks, target: string) => {
     goal = target.trim() || goal;
     return "";
   });
 
   if (/\[DONE\]/i.test(text)) {
     done = true;
-    text = text.replace(/\[DONE\]/gi, "");
+    text = text.replace(/(`*)\[DONE\]\1/gi, "");
   }
 
   // Collapse excessive blank lines left by stripped directive tags
