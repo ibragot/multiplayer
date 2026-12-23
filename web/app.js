@@ -1352,10 +1352,12 @@ function renderInvite() {
 
 function parseInviteUrl(raw) {
   // Accepts a link, or a whole message or command with one in it.
-  const found = String(raw).match(/https?:\/\/[^\s"'<>]+/);
+  const found = String(raw).match(/(?:https?:\/\/)?[\w.-]+(?::\d+)?\/(?:r|join)\/[^\s"'<>]+/i);
   if (!found) return null;
   try {
-    const u = new URL(found[0]);
+    // Some apps leave out the start of a link.
+    const link = /^https?:/i.test(found[0]) ? found[0] : `${/trycloudflare\.com/i.test(found[0]) ? "https" : "http"}://${found[0]}`;
+    const u = new URL(link);
     const roomId = u.pathname.match(/^\/(?:r|join)\/([^/]+)/)?.[1];
     const token = new URLSearchParams(u.hash.slice(1)).get("token") || u.searchParams.get("token");
     return roomId && token ? { origin: u.origin, roomId: decodeURIComponent(roomId), token } : null;
@@ -1811,7 +1813,8 @@ function leaveRoom() {
   if (state.roomId && state.me) {
     void api("POST", roomPath("/leave"), { participantId: state.me.id }).catch(() => {});
   }
-  for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
+  // Someone may be pasting an invite while their last project is still opening.
+  for (const dialog of document.querySelectorAll("dialog[open]:not(#picker)")) dialog.close();
   Object.assign(state, { roomId: null, token: null, role: null, access: {}, me: null, room: null, pendingInvite: null, projectKey: null });
   document.title = "Multiplayer — Companion for T3 Code";
 }
@@ -1965,6 +1968,17 @@ function pickerError(message) {
 const act = (icon, title, sub, run) => ({ icon, title, sub, run });
 const baseName = (path) => path.split(/[\\/]/).filter(Boolean).pop() || path;
 
+const HOW_TO_INVITE = "Ask your teammate to click Invite, then Copy invite, and send you all of that.";
+
+/** Why this isn't an invite, for text that looks like it was meant to be one. */
+function inviteProblem(text, mode) {
+  if (!text || parseInviteUrl(text)) return "";
+  const ofProject = /\/r\/rm_/i.test(text);
+  if (ofProject && /(?:127\.0\.0\.1|localhost)[:/]/i.test(text)) return `This is the address of your teammate's own page, which only opens on their computer. ${HOW_TO_INVITE}`;
+  if (ofProject || /\.trycloudflare\.com/i.test(text)) return `Part of this invite is missing. ${HOW_TO_INVITE}`;
+  return mode === "join" ? `This isn't an invite. ${HOW_TO_INVITE}` : "";
+}
+
 /** What the text typed so far can mean. */
 function pickerRows(text) {
   const { mode, invite } = picker;
@@ -1980,18 +1994,19 @@ function pickerRows(text) {
   ];
 
   if (mode === "waiting") return [act("close", "Cancel", "", stopJoining)];
+  // An invite is one wherever it's pasted, also where a project's name or another link was asked for.
+  if (link) return [act("invite", "Join this team", new URL(link.origin).host, () => pickInvite(text))];
+  if (inviteProblem(text, mode)) return [];
   if (mode === "new") return text ? [create(text)] : [];
   if (mode === "clone") return GIT_LINK.test(text) ? [clone(text)] : [];
   if (mode === "folder") return folderRows(text);
-  if (mode === "join") return link ? [act("invite", "Join this team", new URL(link.origin).host, () => pickInvite(text))] : [];
+  if (mode === "join") return [];
 
-  const smart = link && !invite
-    ? [act("invite", "Join this team", new URL(link.origin).host, () => pickInvite(text))]
-    : GIT_LINK.test(text)
-      ? [clone(text)]
-      : /^(?:[~/]|[a-z]:[\\/])/i.test(text)
-        ? [act("folder", "Browse this folder", text, () => openPicker("folder", text))]
-        : null;
+  const smart = GIT_LINK.test(text)
+    ? [clone(text)]
+    : /^(?:[~/]|[a-z]:[\\/])/i.test(text)
+      ? [act("folder", "Browse this folder", text, () => openPicker("folder", text))]
+      : null;
   if (smart) return smart;
 
   const mine = mode === "add" ? [] : state.projects.filter((p) => !(invite && p.team));
@@ -2024,7 +2039,9 @@ async function pickerInput() {
   const { mode } = picker;
   const text = $("picker-input").value.trim();
   const run = ++picker.run;
-  if (mode === "folder") {
+  const problem = inviteProblem(text, mode);
+  const invite = Boolean(problem || parseInviteUrl(text));
+  if (mode === "folder" && !invite) {
     const at = text.replace(/[^\\/]*$/, "") || "~/";
     if (picker.folderAt !== at || !picker.folder) {
       const folder = await appApi("GET", `folders?${new URLSearchParams({ path: at })}`).catch((err) => ({ error: err.message }));
@@ -2034,6 +2051,7 @@ async function pickerInput() {
     }
   }
   picker.at = 0;
+  if (mode !== "folder" || invite) pickerError(problem);
   renderPicker();
 }
 
@@ -2050,7 +2068,7 @@ function renderPicker() {
       : mode === "join"
         ? `You join as ${state.app.userName}. You can change that in Settings.`
         : mode === "copy"
-          ? "Your AI works in its own copy of the code. Which project is it?"
+          ? "Got the invite. Now pick your own copy of the project, or make a new one for it."
           : "";
   $("picker-note").hidden = !note;
   $("picker-note").textContent = note;
@@ -2109,8 +2127,8 @@ async function pickProject(key, title) {
 
 /** A team this person was on before still knows which folder is theirs. */
 async function pickInvite(text) {
-  picker.invite = text;
-  const { roomId } = parseInviteUrl(text);
+  const { origin, roomId, token } = parseInviteUrl(text);
+  picker.invite = `${origin}/r/${encodeURIComponent(roomId)}#${new URLSearchParams({ token })}`;
   if (state.projects.some((p) => p.team && p.roomId === roomId)) await join("");
   else openPicker("copy");
 }
@@ -2259,7 +2277,11 @@ function bindEvents() {
 
   // Projects
   click("btn-add-project", () => openPicker("add"));
-  on("picker-input", "input", () => {
+  on("picker-input", "input", (e) => {
+    // Pasting one is clear enough; typing goes on until a row is picked.
+    if (e.inputType === "insertFromPaste" && !picker.busy && picker.mode !== "waiting" && parseInviteUrl($("picker-input").value)) {
+      return void attempt(() => pickInvite($("picker-input").value));
+    }
     pickerError("");
     void pickerInput();
   });
