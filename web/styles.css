@@ -2140,6 +2140,29 @@ div > .file-head:not(summary) .file-name {
   color: var(--text-muted);
 }
 
+.lobby-stuck {
+  margin-bottom: 28px;
+  animation: lobby-stuck 6s step-end both !important; /* also for people who turned motion off */
+}
+
+.lobby-stuck[data-now] {
+  animation: none !important;
+}
+
+.lobby-wait:not([hidden]) ~ .lobby-stuck,
+.lobby-forms:not([hidden]) ~ .lobby-stuck {
+  display: none;
+}
+
+@keyframes lobby-stuck {
+  from {
+    visibility: hidden;
+  }
+  to {
+    visibility: visible;
+  }
+}
+
 .member-remove {
   position: static;
   flex: none;

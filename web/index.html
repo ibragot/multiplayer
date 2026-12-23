@@ -91,6 +91,13 @@
           <div id="recent-rooms-list"></div>
         </section>
 
+        <!-- Shows by itself if nothing else does, so it also works when a script was blocked. -->
+        <section id="lobby-stuck" class="lobby-wait lobby-stuck" role="alert">
+          <h2 id="stuck-title">This page isn't starting</h2>
+          <p id="stuck-text">Reload it, and close other Multiplayer tabs you don't need. If that doesn't help, an ad blocker or this browser may be stopping it. Copy the link you used and open it in another browser.</p>
+          <button id="btn-start-again" class="btn btn-primary" type="button" hidden>Try again</button>
+        </section>
+
         <footer class="lobby-foot">
           <button class="link-btn" type="button" data-open-settings>Change colours</button>
           <p>An unofficial companion for T3 Code. Not affiliated with, endorsed by, or maintained by T3 Tools, Inc.</p>

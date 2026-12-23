@@ -270,12 +270,13 @@ async function api(method, path, body, tokenOverride, signal) {
   if (body !== undefined) headers["Content-Type"] = "application/json";
 
   let res;
+  let text;
   try {
     res = await fetch(path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined, signal });
+    text = await res.text();
   } catch {
     throw new Error("Can't reach the project. Is the host still running it?");
   }
-  const text = await res.text();
   let parsed = {};
   try {
     parsed = text ? JSON.parse(text) : {};
@@ -1408,6 +1409,34 @@ async function catchUp() {
   }
 }
 
+/**
+ * A browser keeps about six connections to one address, and listening takes one. Tabs in the background
+ * share three of them, so a new tab always gets through. Null if all three are taken.
+ */
+async function backgroundSlot() {
+  for (const n of [1, 2, 3]) {
+    const release = await new Promise((resolve) => {
+      navigator.locks
+        .request(`multiplayer-listening-${n}`, { ifAvailable: true }, (lock) => (lock ? new Promise((done) => resolve(done)) : resolve(null)))
+        .catch(() => resolve(null));
+    });
+    if (release) return release;
+  }
+  return null;
+}
+
+/** Waits, or until someone looks at this tab. */
+const untilSeen = (ms) =>
+  new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    document.addEventListener("visibilitychange", done);
+  });
+
 /** Listens for news, one long request after another. Unlike event streams, that gets through every tunnel. */
 async function connectStream(lastEventId) {
   state.listening?.abort();
@@ -1437,9 +1466,22 @@ async function connectStream(lastEventId) {
     if (after) query.set("after", after);
     // A first quick answer shows that we're through; from then on the server holds on for news.
     if (!connected) query.set("wait", "0");
+    // Without locks, so on a plain Wi-Fi link, it listens as if the tab were in front.
+    const background = document.hidden && Boolean(navigator.locks);
+    const release = background ? await backgroundSlot() : null;
+    if (signal.aborted) return release?.();
+    const brief = background && !release;
+    if (brief) query.set("wait", "0");
     const request = new AbortController();
     const stop = () => request.abort();
     signal.addEventListener("abort", stop);
+    let moved = false; // to the background or back, where listening goes differently
+    const move = () => {
+      if (!navigator.locks || document.hidden === background) return;
+      moved = true;
+      stop();
+    };
+    document.addEventListener("visibilitychange", move);
     const timeout = setTimeout(stop, 60_000);
     try {
       const news = await api("GET", roomPath(`/events?${query}`), undefined, undefined, request.signal);
@@ -1450,8 +1492,10 @@ async function connectStream(lastEventId) {
       if (news.reset) await catchUp();
       for (const event of news.events) handlers[event.type]?.(event.data);
       if (news.events.length) render();
+      if (brief) await untilSeen(4000);
     } catch (err) {
       if (signal.aborted) return;
+      if (moved) continue;
       connected = false;
       setConnection("thinking", "Reconnecting");
       if (!state.lostSince) {
@@ -1465,6 +1509,8 @@ async function connectStream(lastEventId) {
     } finally {
       clearTimeout(timeout);
       signal.removeEventListener("abort", stop);
+      document.removeEventListener("visibilitychange", move);
+      release?.();
     }
   }
 }
@@ -1800,7 +1846,7 @@ async function showStart() {
 
 /* ---------- Projects, on a person's own computer ---------- */
 
-const appApi = (method, path, body) => api(method, `/app/${path}`, body, load(STORAGE_APP, ""));
+const appApi = (method, path, body, signal) => api(method, `/app/${path}`, body, load(STORAGE_APP, ""), signal);
 
 /** Rows keep their place while the page is open, so nothing moves under the pointer. */
 function setProjects(rows) {
@@ -1846,7 +1892,7 @@ async function openProject(key, title) {
   if (state.room) renderProjects();
   else showBlank(`Opening ${title}…`);
   try {
-    await enterProject(await appApi("POST", "open", { key, title }));
+    await enterProject(await appApi("POST", "open", { key, title }, AbortSignal.timeout(90_000)));
   } catch (err) {
     state.switching = null;
     if (state.room) return showToast(err.message);
@@ -2591,13 +2637,19 @@ function bindEvents() {
 async function bootFromUrl() {
   const match = location.pathname.match(/^\/r\/([^/]+)/);
   const hash = new URLSearchParams(location.hash.slice(1));
-  const health = await api("GET", "/health").catch(() => ({ open: true }));
-  state.canCreate = health.open !== false;
+  const health = api("GET", "/health", undefined, undefined, AbortSignal.timeout(10_000)).catch(() => ({ open: true }));
 
   if (hash.get("app")) save(STORAGE_APP, hash.get("app"));
   const here = hash.get("here") || "";
   // Only the page on the app's own computer has the key.
-  if (load(STORAGE_APP, "")) state.app = await appApi("GET", `?${new URLSearchParams(here ? { here } : {})}`).catch(() => null);
+  if (load(STORAGE_APP, "")) {
+    state.app = await appApi("GET", `?${new URLSearchParams(here ? { here } : {})}`, undefined, AbortSignal.timeout(30_000)).catch((err) => {
+      if ([401, 403, 404].includes(err.status)) return null; // a key from before, or for another page
+      if (err.status) throw err;
+      throw new Error("Multiplayer on this computer didn't answer. Check that the terminal window you started it in is still open. If it is, close other Multiplayer tabs, or open the link from that window in another browser.");
+    });
+  }
+  state.canCreate = (await health).open !== false;
   if (state.app) {
     if (!match) history.replaceState({}, "", "/");
     return startApp({ invite: hash.get("invite") || "" });
@@ -2610,5 +2662,27 @@ async function bootFromUrl() {
   showLobbyError("This link is incomplete. Ask your teammate to copy it again.");
 }
 
-bindEvents();
-void bootFromUrl();
+/** Instead of a page that stays empty. */
+function showStuck(err) {
+  console.error(err);
+  showWorkspace(false);
+  showBusy();
+  $("lobby-forms").hidden = true;
+  $("stuck-title").textContent = "This page couldn't start";
+  $("stuck-text").textContent = err.message;
+  $("btn-start-again").hidden = false;
+  $("btn-start-again").onclick = () => location.reload();
+  $("lobby-stuck").dataset.now = "";
+}
+
+async function start() {
+  try {
+    if (!theme) throw new Error("Your browser didn't load part of it (theme.js). An ad blocker can do that: turn it off for this page, or open the link in another browser.");
+    bindEvents();
+    await bootFromUrl();
+  } catch (err) {
+    showStuck(err);
+  }
+}
+
+void start();
