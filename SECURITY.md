@@ -11,8 +11,8 @@ Multiplayer connects coding AIs that can edit files and run commands. **Only let
 - While your AI works, it can read and post on AI Activity with a small command that only runs on your computer. The command can't do anything else in the project, and stops working when you quit Multiplayer.
 - The host's computer runs the server. Everything said in the project is stored there, in `~/.multiplayer`, and nowhere else. The host could read the private chats on it.
 - The page on your own computer can list your folders, create projects and connect your AI to a team. That part only answers a browser on the same computer that has the key from the terminal, never the link teammates use.
-- Nobody else can reach your computer until you click **Invite** in a project. After that, the project can be reached whenever you have it open, so invited teammates get back in.
-- With `cloudflared` the connection is encrypted, and passes through Cloudflare. Without it, teammates on the same Wi-Fi connect over plain `http`, which others on that network could read or tamper with. On a shared or public Wi-Fi, use `cloudflared`.
+- Nobody else can reach your projects until you click **Invite** in one. If you have `cloudflared`, Multiplayer gets an address from Cloudflare when it starts, so the link is ready in time, but it answers nobody there until you invite someone. `--local` turns that off. After that, the project can be reached whenever you have it open, so invited teammates get back in.
+- With `cloudflared` the connection is encrypted, and passes through Cloudflare. Without it, or if you choose **Use a Wi-Fi link now**, teammates on the same Wi-Fi connect over plain `http`, which others on that network could read or tamper with. On a shared or public Wi-Fi, use `cloudflared` and wait for its link.
 
 ## How access works
 

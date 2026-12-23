@@ -44,6 +44,8 @@ const state = {
   switching: null, // the one being opened
   allProjects: false, // whether the sidebar shows more than the latest
   reach: null, // who can open an invite: "anywhere" | "wifi" | "here"
+  inviteSoon: false, // a link that works from anywhere is on its way
+  inviteFailed: false,
   canCreate: true, // whether projects can be started on this server
   userName: loadUserName(),
   me: null,
@@ -1296,33 +1298,54 @@ async function openInvite() {
   state.access = await api("GET", roomPath("/access"));
   // Nobody outside can reach this computer until there is someone to invite.
   const own = state.app && state.role === "owner";
-  if (own) state.reach = null;
+  if (own) Object.assign(state, { reach: null, inviteSoon: false, inviteFailed: false });
   renderInvite();
   if (!$("invite-dialog").open) $("invite-dialog").showModal();
   if (!own) return;
-  const { reach, url } = await appApi("POST", "invite", { roomId });
-  if (state.roomId !== roomId) return;
-  state.reach = reach;
-  state.access.shareUrl = new URL(url).origin;
-  renderInvite();
-  $("invite-dialog").querySelector("[data-copy-invite]").focus();
+  await getInvite(roomId);
+  if (state.reach) $("invite-dialog").querySelector("[data-copy-invite]").focus();
+}
+
+/** Gets the best link there is, and keeps asking while the dialog is open and a better one is on its way. */
+async function getInvite(roomId, wifi = false) {
+  const run = (state.inviteRun = (state.inviteRun || 0) + 1);
+  const wanted = () => state.inviteRun === run && state.roomId === roomId && $("invite-dialog").open;
+  while (wanted()) {
+    const { reach, url, soon = false, failed = false } = await appApi("POST", "invite", { roomId, wifi });
+    if (!wanted()) return;
+    Object.assign(state, { reach, inviteSoon: soon, inviteFailed: failed });
+    if (url) state.access.shareUrl = new URL(url).origin;
+    renderInvite();
+    if (!soon) return;
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
 }
 
 function renderInvite() {
-  const ready = !state.app || state.role !== "owner" || Boolean(state.reach);
-  $("invite-link").textContent = ready ? buildInvite() : "Getting a link your teammates can open…";
+  const own = state.app && state.role === "owner";
+  const ready = !own || Boolean(state.reach);
+  $("invite-link").textContent = ready ? buildInvite() : "Getting a link that works from anywhere…";
   for (const button of $("invite-dialog").querySelectorAll("[data-copy-invite], #btn-copy-chat-link")) button.disabled = !ready;
   $("invite-watch").hidden = state.role !== "owner";
-  const here = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::|$)/.test(shareOrigin());
-  $("invite-warning").hidden = !ready || (!here && state.reach !== "wifi");
+  const waiting = own && !ready && state.inviteSoon;
+  const here = ready && /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::|$)/.test(shareOrigin());
+  const wifi = own && state.reach === "wifi";
+  const install = /^Win/.test(navigator.platform)
+    ? "run <code>winget install Cloudflare.cloudflared</code> once, then start Multiplayer again in a new terminal."
+    : "run <code>brew install cloudflared</code> once and start Multiplayer again.";
+  $("invite-warning").hidden = !waiting && !here && !wifi;
   $("invite-warning").className = here ? "dialog-warning" : "dialog-note";
   setHtml(
     $("invite-warning"),
-    here
-      ? "This link only works on this computer. Connect to the internet and start Multiplayer again to invite people."
-      : /^Win/.test(navigator.platform)
-        ? "This link works on your Wi-Fi. To invite people anywhere, run <code>winget install Cloudflare.cloudflared</code> once, then start Multiplayer again in a new terminal."
-        : "This link works on your Wi-Fi. To invite people anywhere, run <code>brew install cloudflared</code> once and start Multiplayer again."
+    waiting
+      ? 'It shows up here as soon as it works, which can take Cloudflare 20 minutes on a bad day. All on the same Wi-Fi? <button class="link-btn" type="button" data-wifi-invite>Use a Wi-Fi link now</button>'
+      : here
+        ? "This link only works on this computer. Connect to the internet and start Multiplayer again to invite people."
+        : state.inviteSoon
+          ? "This link works on your Wi-Fi. One that works from anywhere takes its place here as soon as it's ready."
+          : state.inviteFailed
+            ? "This link works on your Wi-Fi. Couldn't get one that works from anywhere. Close this and click Invite again in a moment to retry."
+            : `This link works on your Wi-Fi. To invite people anywhere, ${install}`
   );
 }
 
@@ -2360,7 +2383,7 @@ function bindEvents() {
   // Dialogs and buttons that can appear anywhere
   document.addEventListener("click", (e) => {
     const target = e.target.closest(
-      "[data-open-settings], [data-open-invite], [data-close-dialog], [data-copy-code], [data-suggest], [data-jump], [data-copy-oneliner], [data-copy-message], [data-edit-project], [data-expand], [data-focus], [data-retry-agent], [data-ask-again], [data-ask-lead], [data-ask], [data-open-chat], [data-changes], [data-answer], [data-copy-invite], [data-pick-project]"
+      "[data-open-settings], [data-open-invite], [data-close-dialog], [data-copy-code], [data-suggest], [data-jump], [data-copy-oneliner], [data-copy-message], [data-edit-project], [data-expand], [data-focus], [data-retry-agent], [data-ask-again], [data-ask-lead], [data-ask], [data-open-chat], [data-changes], [data-answer], [data-copy-invite], [data-wifi-invite], [data-pick-project]"
     );
     if (!target) return;
     const data = target.dataset;
@@ -2369,6 +2392,7 @@ function bindEvents() {
     else if ("openChat" in data) attempt(async () => (myTabs()[0] ? setActiveView(myTabs()[0].id) : newChat()));
     else if ("changes" in data) attempt(() => openChanges(data.changes));
     else if ("openInvite" in data) attempt(openInvite);
+    else if ("wifiInvite" in data) attempt(() => getInvite(state.roomId, true));
     else if ("copyInvite" in data) void copyText(inviteMessage(), "Invite copied. Send it to your teammates.");
     else if ("answer" in data) {
       const allow = data.answer === "allow";

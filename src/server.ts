@@ -96,7 +96,7 @@ const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_EVENT_LOG = 500;
 /** Tools rewrite these, so two people changing them is normal. */
 const GENERATED_FILE = /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|[^/]+\.lockb?|pnpm-lock\.yaml|go\.sum|\.DS_Store)$/;
-export const SERVER_VERSION = "0.4.1"; // same as package.json
+export const SERVER_VERSION = "0.4.2"; // same as package.json
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -299,6 +299,8 @@ export class RoomServer {
   shareUrl?: string;
   /** Set when this server is part of the app on someone's computer, rather than running by itself. */
   app?: AppHandler;
+  /** While true, only this computer gets an answer, even if a way in from outside is there already. */
+  closed?: () => boolean;
   /** Where a project on a teammate's computer is, so its owner here can use it from their own page. */
   elsewhere?: (roomId: string) => string | undefined;
   /** Hears what this person does on their own page in a teammate's project, before it goes there. */
@@ -1353,6 +1355,7 @@ export class RoomServer {
     const method = req.method ?? "GET";
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const pathname = url.pathname.replace(/\/+$/, "") || "/";
+    if (this.closed?.() && !isOwnPage(req, url)) throw new StoreError(404, "Nothing is shared here yet.");
 
     // Self-contained zero-install teammate join script: GET /join/:roomId?token=...
     const joinMatch = pathname.match(/^\/join\/([^/]+)$/);

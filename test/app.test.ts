@@ -8,6 +8,7 @@ import { afterEach, describe, it } from "node:test";
 import { AppOptions, MultiplayerApp, findRunningApp, parseInviteLink } from "../src/app.js";
 import { RoomClient } from "../src/client.js";
 import { createProject, listFolders, listProjects, projectAt } from "../src/projects.js";
+import { startTunnel } from "../src/tunnel.js";
 import { fakeT3 } from "./fake-t3.js";
 import { removeDir } from "./remove-dir.js";
 
@@ -210,6 +211,71 @@ describe("Choosing a project in the app", () => {
     assert.equal(again.app.server.shareUrl, undefined);
     await again.app.openProject(path.join(dir, "shop"));
     await until(async () => again.app.server.shareUrl);
+  });
+
+  it("gets the link that works from anywhere ahead of time, and offers the Wi-Fi meanwhile", async () => {
+    let ready = (_url: string | null) => {};
+    let asked = 0;
+    const startTunnel = () => {
+      asked++;
+      return { ready: new Promise<string | null>((resolve) => (ready = resolve)), close: async () => {} };
+    };
+    const { app, key } = await startApp({ localOnly: false, startTunnel });
+    app.prepareInvites();
+    const { roomId } = await app.openProject(folderIn(tempDir(), "shop"));
+    const fromOutside = async (path: string) => (await fetch(`${app.url}${path}`, { headers: { "cf-connecting-ip": "203.0.113.7" } })).status;
+
+    // The way in exists before anyone is invited, but leads nowhere.
+    for (const path of ["/", "/health", "/app/projects", `/rooms/${roomId}`]) assert.equal(await fromOutside(path), 404);
+    assert.equal((await fetch(`${app.url}/health`)).status, 200);
+    assert.equal(app.server.shareUrl, undefined);
+
+    const invite = async (wifi?: boolean) => (await ask(app, key, "POST", "invite", { roomId, wifi })).body;
+    assert.deepEqual(await invite(), { url: "", reach: null, soon: true });
+    assert.equal(await fromOutside("/health"), 200);
+    const nearby = await invite(true);
+    assert.equal(nearby.soon, true);
+    assert.notEqual(nearby.reach, "anywhere");
+    assert.equal(parseInviteLink(nearby.url).roomId, roomId);
+
+    ready("https://some-words-here.trycloudflare.com");
+    await until(async () => app.server.shareUrl === "https://some-words-here.trycloudflare.com");
+    const best = await invite();
+    assert.equal(best.reach, "anywhere");
+    assert.equal(best.soon, undefined);
+    assert.equal(new URL(best.url).origin, "https://some-words-here.trycloudflare.com");
+    assert.equal(asked, 1);
+  });
+
+  it("falls back to the Wi-Fi when Cloudflare gives no link", async () => {
+    const { app } = await startApp({ localOnly: false, startTunnel: () => ({ ready: Promise.resolve(null), close: async () => {} }) });
+    app.prepareInvites();
+    const { roomId } = await app.openProject(folderIn(tempDir(), "shop"));
+    const { url, reach, soon, failed } = await app.invite(roomId);
+    assert.ok(url);
+    assert.notEqual(reach, "anywhere");
+    assert.deepEqual([soon, failed], [undefined, true]);
+  });
+
+  it("shows cloudflared's address only once it can be opened", { skip: process.platform === "win32" && "uses a shell script" }, async () => {
+    const dir = tempDir();
+    const fake = path.join(dir, "cloudflared");
+    fs.writeFileSync(fake, "#!/bin/sh\necho 'asking https://api.trycloudflare.com/tunnel' >&2\necho 'https://quick-' >&2\necho 'at https://two-words.trycloudflare.com' >&2\nexec sleep 60\n", { mode: 0o755 });
+    const before = process.env.PATH;
+    process.env.PATH = `${dir}${path.delimiter}${before}`;
+    try {
+      const tries: string[] = [];
+      const tunnel = startTunnel("http://127.0.0.1:1", { pollMs: 5, isOpen: async (host) => ![1, 3].includes(tries.push(host)) })!;
+      assert.equal(await tunnel.ready, "https://two-words.trycloudflare.com");
+      assert.deepEqual(tries, Array(8).fill("two-words.trycloudflare.com"));
+      await tunnel.close();
+
+      const stopped = startTunnel("http://127.0.0.1:1", { pollMs: 5, isOpen: async () => false })!;
+      setTimeout(() => void stopped.close(), 100);
+      assert.equal(await stopped.ready, null);
+    } finally {
+      process.env.PATH = before;
+    }
   });
 
   it("goes back to the same project next time, and tells same-named folders apart", async () => {

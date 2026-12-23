@@ -316,6 +316,7 @@ async function cmdApp(parsed: ParsedArgs, invite?: string): Promise<void> {
   });
 
   try {
+    if (!invite) app.prepareInvites();
     if (folder) await app.openFolder(folder, fresh);
     const url = app.startUrl(folder ? {} : hints);
     out();

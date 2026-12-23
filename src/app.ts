@@ -14,7 +14,7 @@ import { RoomServer, SERVER_VERSION, TURN_BATCH } from "./server.js";
 import { StoreError } from "./store.js";
 import { checkT3, t3Problem } from "./t3-driver.js";
 import { detectT3Theme } from "./t3-theme.js";
-import { TunnelHandle, detectLanIp, detectUserFirstName, startCloudflaredTunnel } from "./tunnel.js";
+import { Tunnel, detectLanIp, detectUserFirstName, startTunnel } from "./tunnel.js";
 
 /** How projects and AIs are started. Everything has a default. */
 export interface AppOptions
@@ -26,6 +26,8 @@ export interface AppOptions
   dataDir?: string | null;
   /** Never make a link that works outside this Wi-Fi. */
   localOnly?: boolean;
+  /** Gets the address that works from anywhere. */
+  startTunnel?: (localUrl: string) => Tunnel | null;
   userName?: string;
   agentName?: string;
   roomName?: string;
@@ -75,9 +77,24 @@ interface Memory {
   teams: Team[];
   /** Projects someone was invited to: their links have to keep working. */
   shared: string[];
+  /** Some of those links were for the same Wi-Fi. */
+  wifi?: boolean;
 }
 
 export type Reach = "anywhere" | "wifi" | "here";
+
+export interface Invite {
+  /** Empty while there is no link yet. */
+  url: string;
+  reach: Reach | null;
+  /** A link that works from anywhere is on its way. */
+  soon?: boolean;
+  /** cloudflared is installed, but didn't get one. */
+  failed?: boolean;
+}
+
+/** After this long, clicking Invite again asks Cloudflare again. */
+const TUNNEL_RETRY_MS = 15_000;
 
 type JoinState = { state: "waiting" | "failed"; error?: string } | { state: "done"; project: OpenedInfo };
 
@@ -111,8 +128,10 @@ export class MultiplayerApp {
   private readonly key: string;
   private readonly open: OpenProject[] = [];
   private readonly opening = new Map<string, Promise<OpenProject>>();
-  private tunnel: TunnelHandle | null = null;
-  private sharing: Promise<Reach> | null = null;
+  private tunnel: (Tunnel & { url?: string; failedAt?: number }) | null = null;
+  private wifi: Promise<Reach> | null = null;
+  /** Someone was invited, so the project may be reached from outside. */
+  private shared = false;
   private joining: (JoinState & { abort: AbortController }) | null = null;
   /** Someone else is using the same saved projects, so leave those alone. */
   private readonly alone: boolean;
@@ -122,6 +141,7 @@ export class MultiplayerApp {
     this.key = key;
     this.alone = alone;
     this.memory = readMemory(options.dataDir);
+    server.closed = () => !this.shared;
     server.app = (method, route, input) => this.handle(method, route, input);
     server.onOwnAction = (roomId, method, route, body) => this.open.find((p) => p.roomId === roomId)?.consent?.saw(method, route, body);
     server.elsewhere = (roomId) => this.open.find((p) => p.roomId === roomId)?.serverUrl;
@@ -152,6 +172,7 @@ export class MultiplayerApp {
     return (this.detected ??= this.options.userName ?? this.memory.userName ?? detectUserFirstName());
   }
   private detected?: string;
+  private closed = false;
 
   private remember(change: (memory: Memory) => void): void {
     change(this.memory);
@@ -164,27 +185,64 @@ export class MultiplayerApp {
     return startUrl(this.url, this.key, hints);
   }
 
-  /** Makes the server reachable for teammates: from anywhere if possible, else on this Wi-Fi. */
-  private share(): Promise<Reach> {
-    return (this.sharing ??= (async () => {
-      if (!this.options.localOnly) this.tunnel = await startCloudflaredTunnel(this.url);
-      if (this.tunnel) {
-        this.server.shareUrl = this.tunnel.publicUrl;
-        return "anywhere";
-      }
+  /**
+   * Asks for a link that works from anywhere before anyone needs it, because Cloudflare can take minutes.
+   * The server answers nobody who comes in that way until someone is invited.
+   */
+  prepareInvites(): void {
+    if (this.options.localOnly || this.closed) return;
+    const { tunnel } = this;
+    if (tunnel && !(tunnel.failedAt && Date.now() - tunnel.failedAt > TUNNEL_RETRY_MS)) return;
+    const started: MultiplayerApp["tunnel"] = (this.options.startTunnel ?? startTunnel)(this.url);
+    this.tunnel = started;
+    void started?.ready.then((url) => {
+      if (url) started.url = url;
+      else started.failedAt = Date.now();
+      this.openUp();
+    });
+  }
+
+  /** Once someone is invited, teammates get the best address there is. */
+  private openUp(): void {
+    const { tunnel } = this;
+    if (this.shared && tunnel?.url) this.server.shareUrl = tunnel.url;
+    else if (this.shared && (!tunnel || tunnel.failedAt)) void this.shareOnWifi();
+  }
+
+  private shareOnWifi(): Promise<Reach> {
+    return (this.wifi ??= (async () => {
       const lanIp = detectLanIp();
       const onWifi = lanIp !== null && (await this.server.listenOn(lanIp).then(() => true, () => false));
-      this.server.shareUrl = onWifi ? this.url.replace("127.0.0.1", lanIp) : this.url;
+      this.server.shareUrl ??= onWifi ? this.url.replace("127.0.0.1", lanIp) : this.url;
       return onWifi ? "wifi" : "here";
     })());
   }
 
-  /** The link to send to teammates. The project can't be reached from outside before someone asks for it. */
-  async invite(roomId: string): Promise<{ url: string; reach: Reach }> {
+  /** Teammates find their way back by themselves to a project they were invited to before. */
+  private shareAgain(): void {
+    this.shared = true;
+    this.prepareInvites();
+    this.openUp();
+    if (this.memory.wifi) void this.shareOnWifi();
+  }
+
+  /**
+   * The link to send to teammates. The project can't be reached from outside before someone asks for it.
+   * While the one that works from anywhere isn't there yet, `wifi` gets one for the same Wi-Fi.
+   */
+  async invite(roomId: string, wifi = false): Promise<Invite> {
     const { inviteToken } = this.server.store.getRoom(roomId);
-    const reach = await this.share();
+    this.shared = true;
     if (!this.memory.shared.includes(roomId)) this.remember((m) => m.shared.push(roomId));
-    return { url: `${this.server.shareUrl}/r/${encodeURIComponent(roomId)}#${new URLSearchParams({ token: inviteToken })}`, reach };
+    if (wifi && !this.memory.wifi) this.remember((m) => (m.wifi = true));
+    this.prepareInvites();
+    const { tunnel } = this;
+    const soon = Boolean(tunnel && !tunnel.url && !tunnel.failedAt);
+    let reach: Reach | null = "anywhere";
+    if (tunnel?.url) this.server.shareUrl = tunnel.url;
+    else reach = !soon || wifi || this.wifi ? await this.shareOnWifi() : null;
+    const url = reach ? `${this.server.shareUrl}/r/${encodeURIComponent(roomId)}#${new URLSearchParams({ token: inviteToken })}` : "";
+    return { url, reach, ...(soon ? { soon } : {}), ...(tunnel?.failedAt ? { failed: true } : {}) };
   }
 
   /** Opens a folder as a project of your own, where it was left if it was open before. */
@@ -263,8 +321,7 @@ export class MultiplayerApp {
     this.open.unshift(opened);
     this.say(`${title} is open${opened.resumed ? ", right where you left it" : ""}. ${agentName} is connected.`);
     if (note) this.say(note);
-    // Teammates find their way back by themselves.
-    if (this.memory.shared.includes(roomId)) void this.share();
+    if (this.memory.shared.includes(roomId)) this.shareAgain();
     return opened;
   }
 
@@ -351,7 +408,7 @@ export class MultiplayerApp {
       case "POST open":
         return this.show(await this.openAny(text(input.key), { title: text(input.title), fresh: input.fresh === true }));
       case "POST invite":
-        return this.invite(text(input.roomId));
+        return this.invite(text(input.roomId), input.wifi === true);
       case "POST name": {
         const userName = text(input.userName).slice(0, 40);
         if (!userName) throw new ProjectError("Your teammates need a name to call you.");
@@ -471,6 +528,7 @@ export class MultiplayerApp {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
     this.joining?.abort.abort();
     await Promise.all(this.open.splice(0).map((p) => p.worker.stop().catch(() => {})));
     await this.tunnel?.close().catch(() => {});
