@@ -43,6 +43,9 @@ export class ClientError extends Error {
 /** Longer than any answer takes. Without it, a request on a connection that went quiet would wait for minutes. */
 const REQUEST_TIMEOUT_MS = 90_000;
 
+export const NOT_REACHABLE = "The project isn't reachable. Is your teammate still running it?";
+const NOT_THROUGH = "Something on this network is in the way. If the Wi-Fi has a sign-in page, open it in your browser first.";
+
 export interface RoomClientOptions {
   serverUrl: string;
   token?: string;
@@ -90,6 +93,8 @@ export async function getThrough<T>(
 export class RoomClient {
   readonly serverUrl: string;
   private token?: string;
+  /** How far this computer's clock is ahead of the host's. */
+  private skewMs = 0;
 
   constructor(options: RoomClientOptions) {
     this.serverUrl = options.serverUrl.replace(/\/+$/, "");
@@ -102,6 +107,11 @@ export class RoomClient {
 
   withToken(token: string): RoomClient {
     return new RoomClient({ serverUrl: this.serverUrl, token });
+  }
+
+  /** What time it is for the host, whose clock is on everything in the project. */
+  now(): number {
+    return Date.now() - this.skewMs;
   }
 
   private async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
@@ -121,7 +131,9 @@ export class RoomClient {
       try {
         parsed = JSON.parse(text);
       } catch {
-        parsed = { error: text };
+        // A page from something in between: Cloudflare without a tunnel, a Wi-Fi's sign-in page, a school's filter.
+        // The project itself said nothing, so whatever the status, it's worth another try.
+        throw new ClientError(502, res.ok ? NOT_THROUGH : NOT_REACHABLE);
       }
     }
 
@@ -402,6 +414,7 @@ export class RoomClient {
           if (abort.signal.aborted) return;
           opened();
           after = news.lastEventId;
+          this.skewMs = Date.now() - Date.parse(news.now) || 0;
           if (news.reset) await opts.onReset?.();
           for (const event of news.events) onEvent(event);
           continue;

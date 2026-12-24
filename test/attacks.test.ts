@@ -199,7 +199,7 @@ describe("Junk from a teammate's computer", () => {
     assert.equal(await send("PATCH", "", []), 400);
     assert.equal(await send("POST", "/tasks", { assignedById: person.id }), 400);
     assert.equal(await send("PATCH", "", { name: "Good\u001b]0;evil\u0007 \u202Ename" }), 200);
-    assert.equal(store.getRoom(project.roomId).name, "Good]0;evil name");
+    assert.equal(store.getRoom(project.roomId).name, "Good name");
     assert.equal(await send("POST", "/messages", { senderId: person.id, text: "x".repeat(300_000) }), 201);
     assert.equal(store.getMessages(project.roomId).at(-1)!.text.length, 100_001);
     for (const bad of ["/rooms/%zz", "/join/%"]) assert.equal((await fetch(page.serverUrl + bad)).status, 400);

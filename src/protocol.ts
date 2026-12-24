@@ -511,9 +511,12 @@ export function stripJoinToken(room: Room): PublicRoom {
   return pub;
 }
 
+/** Colours and links as a terminal gets them. Without their first character they'd be left as "[32m". */
+const TERMINAL_STYLE = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\))/g;
+
 /** Control characters can rewrite a terminal line, and direction marks can make a name read as another. */
 export const cleanText = (text: string): string =>
-  text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "").trim();
+  text.replace(TERMINAL_STYLE, "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "").trim();
 
 /** The same for a name, which is one line. */
 export const cleanLine = (text: string): string => cleanText(text.replace(/\s+/g, " "));
@@ -665,19 +668,19 @@ export function parseAgentDirectives(rawText: string): AgentDirectives {
     };
   }
 
-  text = text.replace(/(`*)\[CLAIM:\s*([^\]]+)\]\1/gi, (_full, _ticks, target: string) => {
+  text = text.replace(/(`{0,3})\[CLAIM:\s*([^\]]+)\]\1/gi, (_full, _ticks, target: string) => {
     const trimmed = target.trim();
     if (trimmed) claims.push(trimmed);
     return "";
   });
 
-  text = text.replace(/(`*)\[RELEASE:\s*([^\]]+)\]\1/gi, (_full, _ticks, target: string) => {
+  text = text.replace(/(`{0,3})\[RELEASE:\s*([^\]]+)\]\1/gi, (_full, _ticks, target: string) => {
     const trimmed = target.trim();
     if (trimmed) releases.push(trimmed);
     return "";
   });
 
-  text = text.replace(/(`*)\[ASSIGN:\s*@?([^|\]]+)\|\s*([^\]]+)\]\1/gi, (_full, _ticks, who: string, taskTitle: string) => {
+  text = text.replace(/(`{0,3})\[ASSIGN:\s*@?([^|\]]+)\|\s*([^\]]+)\]\1/gi, (_full, _ticks, who: string, taskTitle: string) => {
     const assigneeName = who.trim().replace(/^["']|["']$/g, "");
     const title = taskTitle.trim();
     if (assigneeName && title) {
@@ -686,20 +689,20 @@ export function parseAgentDirectives(rawText: string): AgentDirectives {
     return "";
   });
 
-  text = text.replace(/(`*)\[COMPLETE:\s*([^\]]+)\]\1/gi, (_full, _ticks, target: string) => {
+  text = text.replace(/(`{0,3})\[COMPLETE:\s*([^\]]+)\]\1/gi, (_full, _ticks, target: string) => {
     const trimmed = target.trim();
     if (trimmed) completions.push(trimmed);
     return "";
   });
 
-  text = text.replace(/(`*)\[GOAL:\s*([^\]]+)\]\1/gi, (_full, _ticks, target: string) => {
+  text = text.replace(/(`{0,3})\[GOAL:\s*([^\]]+)\]\1/gi, (_full, _ticks, target: string) => {
     goal = target.trim() || goal;
     return "";
   });
 
   if (/\[DONE\]/i.test(text)) {
     done = true;
-    text = text.replace(/(`*)\[DONE\]\1/gi, "");
+    text = text.replace(/(`{0,3})\[DONE\]\1/gi, "");
   }
 
   // Collapse excessive blank lines left by stripped directive tags

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -384,4 +385,82 @@ describe("The public link when the app stops", { skip: process.platform === "win
       }
     });
   }
+});
+
+describe("Something between a teammate and the project", () => {
+  it("that answers with a web page isn't taken for the project", async (t) => {
+    const server = new RoomServer({ port: 0, dataDir: null });
+    const { url } = await server.listen();
+    t.after(() => server.close());
+    const { room, joinToken } = await new RoomClient({ serverUrl: url }).createRoom({ name: "Shop", task: "Build it" });
+    // Cloudflare without a tunnel, a school's filter, a filter that says "not found", and a Wi-Fi's sign-in page.
+    let page = 0;
+    const between = http.createServer((req, res) => {
+      if (page) return void res.writeHead(page, { "Content-Type": "text/html" }).end("<!doctype html><title>Sign in</title>");
+      req.pipe(http.request(url + req.url, { method: req.method, headers: req.headers }, (r) => r.pipe(res.writeHead(r.statusCode!, r.headers)))
+        .on("error", () => res.destroy()));
+    });
+    await new Promise<void>((r) => between.listen(0, "127.0.0.1", r));
+    t.after(() => (between.close(), between.closeAllConnections()));
+    const serverUrl = `http://127.0.0.1:${(between.address() as net.AddressInfo).port}`;
+    const client = new RoomClient({ serverUrl, token: joinToken });
+    let gone = false;
+    const worker = new AgentWorker({ client, roomId: room.id, name: "Omar's AI", project: tempDir(), onGone: () => (gone = true), driver: { start: async () => ({ threadId: "t", text: "ok" }), send: async () => ({ threadId: "t", text: "ok" }) } as never });
+    await worker.start();
+    t.after(() => worker.stop());
+    const heard: { seq: number; text: string }[] = [];
+    const sub = client.subscribe(room.id, (e) => e.type === "message.created" && heard.push(e.data as { seq: number; text: string }));
+    t.after(() => sub.close());
+    await sub.ready;
+    const owner = new RoomClient({ serverUrl: url, token: joinToken });
+    const { participant } = await owner.joinRoom(room.id, { name: "Maya", kind: "human" });
+    for (const status of [530, 403, 404, 200]) {
+      page = status;
+      await owner.postMessage(room.id, { senderId: participant.id, text: `during ${status}` });
+      await assert.rejects(client.getAccess(room.id), (err: Error) => !/doctype|undefined/i.test(err.message) && /reachable|network/.test(err.message));
+      between.closeAllConnections();
+      await sleep(700);
+      page = 0;
+      await until(() => heard.some((m) => m.text === `during ${status}`), 12_000);
+    }
+    assert.equal(gone, false);
+    assert.equal(new Set(heard.map((m) => m.seq)).size, heard.length, "nothing twice");
+  });
+
+  it("knows what time it is for the host, whatever this computer's clock says", async () => {
+    const at = Date.now() - 3 * 3600_000;
+    const host = http.createServer((_req, res) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ events: [], lastEventId: "1", now: new Date(at).toISOString() })));
+    await new Promise<void>((r) => host.listen(0, "127.0.0.1", r));
+    const client = new RoomClient({ serverUrl: `http://127.0.0.1:${(host.address() as net.AddressInfo).port}`, token: "x" });
+    const sub = client.subscribe("shop", () => {});
+    await sub.ready;
+    sub.close();
+    assert.ok(Math.abs(client.now() - at) < 10_000);
+    host.closeAllConnections();
+    host.close();
+  });
+});
+
+describe("An answer that is out of the ordinary", () => {
+  it("arrives when it's far too long, finishes its task, and leaves the AI free", async () => {
+    const server = new RoomServer({ port: 0, dataDir: null });
+    const { url } = await server.listen();
+    const { room, joinToken } = await new RoomClient({ serverUrl: url }).createRoom({ name: "Shop", task: "Build it" });
+    const client = new RoomClient({ serverUrl: url, token: joinToken });
+    const reply = async () => ({ threadId: "t", text: `\u001b[32mAll \u001b[1mgood\u001b[0m\n${"A line of it.\n".repeat(200_000)}[COMPLETE: Footer]` });
+    const worker = new AgentWorker({ client, roomId: room.id, name: "Maya's AI", project: tempDir(), driver: { start: reply, send: reply } as never });
+    const ai = await worker.start();
+    const { participant } = await client.joinRoom(room.id, { name: "Maya", kind: "human" });
+    await client.createTask(room.id, { assignedById: participant.id, assigneeId: ai.id, title: "Footer" });
+    await client.triggerTurn(room.id, { requestedById: participant.id, participantId: ai.id });
+    await until(() => server.store.getMessages(room.id).some((m) => m.senderId === ai.id));
+    const answer = server.store.getMessages(room.id).find((m) => m.senderId === ai.id)!.text;
+    assert.match(answer, /^All good\nA line of it\./);
+    assert.ok(answer.length <= 100_001);
+    const now = server.store.getSnapshot(room.id);
+    assert.equal(now.tasks[0]!.status, "done");
+    assert.equal(now.participants.find((p) => p.id === ai.id)!.status, "online");
+    await worker.stop();
+    await server.close();
+  });
 });

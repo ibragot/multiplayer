@@ -151,8 +151,8 @@ function clip(text: string, max: number): string {
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
-function ago(iso: string): string {
-  const minutes = Math.floor((Date.now() - Date.parse(iso)) / 60_000);
+function ago(iso: string, now: number): string {
+  const minutes = Math.floor((now - Date.parse(iso)) / 60_000);
   if (!(minutes >= 1)) return "just now";
   return minutes < 60 ? `${minutes} min ago` : `${Math.floor(minutes / 60)} h ago`;
 }
@@ -161,6 +161,9 @@ function ago(iso: string): string {
 const DELIVER_FOR_MS = 30 * 60_000;
 /** And to join, once let in. */
 const JOIN_FOR_MS = 30_000;
+
+/** The project keeps a bit less than this, and refuses to even read something of megabytes. */
+const MAX_ANSWER = 120_000;
 
 const reasonOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -643,7 +646,7 @@ export class AgentWorker {
       ...(recent.length > 0
         ? recent.map((m) => {
             const who = m.senderId === me.id ? "You" : m.senderKind === "system" ? "Note" : m.senderName;
-            return `[${ago(m.createdAt)}] ${who}${this.toMe(m)}: ${clip(m.text, 700)}`;
+            return `[${ago(m.createdAt, this.opts.client.now())}] ${who}${this.toMe(m)}: ${clip(m.text, 700)}`;
           })
         : ["(none yet)"]),
       "",
@@ -673,7 +676,7 @@ export class AgentWorker {
     const listTasks = (mine: TaskItem[]) => mine.map((t) => `  - ${t.title} (${this.isWaiting(t) ? "waiting for the owner to agree" : states[t.status]})`);
 
     const doing = (p: Participant): string => {
-      if (p.status === "offline") return `offline, last here ${ago(p.lastSeenAt)}`;
+      if (p.status === "offline") return `offline, last here ${ago(p.lastSeenAt, this.opts.client.now())}`;
       const step = p.activity?.steps.at(-1);
       if (p.activity?.needsInput) return "waiting for its owner to answer a question in T3 Code";
       if (p.status === "thinking") return `working on team tasks${step ? `. Its latest note: "${clip(step, 300)}"` : ""}`;
@@ -706,7 +709,7 @@ export class AgentWorker {
       ...(watching.length > 0 ? ["", `Here without an AI: ${watching.map((p) => p.name).join(", ")}`] : []),
       ...(nobody.length > 0 ? ["", "Tasks nobody has:", ...listTasks(nobody)] : []),
       ...(posts.length > 0
-        ? ["", "Latest from the team, oldest first:", ...posts.map((m) => `[${ago(m.createdAt)}] ${m.senderKind === "system" ? "Note" : m.senderName}: ${clip(m.text, 300)}`)]
+        ? ["", "Latest from the team, oldest first:", ...posts.map((m) => `[${ago(m.createdAt, this.opts.client.now())}] ${m.senderKind === "system" ? "Note" : m.senderName}: ${clip(m.text, 300)}`)]
         : [])
     ].join("\n");
   }
@@ -879,7 +882,7 @@ export class AgentWorker {
 
     const answer = {
       senderId,
-      text: [directives.cleanText, ...lines].filter(Boolean).join("\n") || "Done.",
+      text: ([directives.cleanText, ...lines].filter(Boolean).join("\n") || "Done.").slice(0, MAX_ANSWER),
       threadId: work.threadId,
       latencyMs: Date.now() - startedAt,
       onceId: crypto.randomUUID()
@@ -998,7 +1001,11 @@ export class AgentWorker {
     this.team.queue = this.team.queue
       .then(() => this.executeTurn(turn))
       .then(() => this.releaseIfIdle())
-      .catch((err) => this.log(`turn error: ${reasonOf(err)}`));
+      .catch(async (err) => {
+        this.log(`turn error: ${reasonOf(err)}`);
+        // Or it would look busy, and hold up the others, for good.
+        if (!this.stopped) await client.passTurn(roomId, this.participant!.id, turn.triggeredBySeq, `error: ${reasonOf(err)}`).catch(() => {});
+      });
   }
 
   private orderedMessages(afterSeq = 0): Message[] {
@@ -1241,7 +1248,7 @@ export class AgentWorker {
           ? "Done."
           : "Finished without a message.");
 
-    const report = { senderId: participantId, text: finalText, done: directives.done, threadId: work.threadId, latencyMs, onceId: crypto.randomUUID() };
+    const report = { senderId: participantId, text: finalText.slice(0, MAX_ANSWER), done: directives.done, threadId: work.threadId, latencyMs, onceId: crypto.randomUUID() };
     const posted = await this.deliver(() => client.postMessage(roomId, report));
     this.say("Finished a turn");
     // What others wrote meanwhile hasn't reached this thread, so lastDeliveredSeq stays before it.

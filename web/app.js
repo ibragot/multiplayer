@@ -298,7 +298,8 @@ async function api(method, path, body, tokenOverride, signal) {
   try {
     parsed = text ? JSON.parse(text) : {};
   } catch {
-    parsed = { error: text };
+    // A page from something in between, such as a Wi-Fi's sign-in page. The project itself said nothing.
+    throw new Error("Can't reach the project. Is the host still running it?");
   }
   if (!res.ok) throw Object.assign(new Error(parsed.error || `HTTP ${res.status}`), { status: res.status });
   return parsed;
@@ -1729,7 +1730,7 @@ async function waitForHost(roomId, key, name) {
     leaveToLobby();
   });
   const check = async () => {
-    const access = await accessOf(roomId, key).catch((err) => (err.status ? { role: "gone" } : { role: "pending" }));
+    const access = await accessOf(roomId, key).catch((err) => (err.status < 500 ? { role: "gone" } : { role: "pending" }));
     if (access.role === "pending") return void (waitTimer = setTimeout(check, 1500));
     if (access.role === "member") return enterRoom(roomId, key, access.name);
     forgetRoom(roomId);

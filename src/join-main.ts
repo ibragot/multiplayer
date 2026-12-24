@@ -5,7 +5,7 @@ import path from "node:path";
 import { AgentWorker, AgentWorkerOptions } from "./agent-worker.js";
 import { boardDir } from "./board.js";
 import { readChanges } from "./changes.js";
-import { ClientError, RoomClient, getThrough } from "./client.js";
+import { ClientError, NOT_REACHABLE, RoomClient, getThrough } from "./client.js";
 import { cleanLine } from "./protocol.js";
 import { saveFile } from "./save.js";
 import { checkT3 } from "./t3-driver.js";
@@ -140,7 +140,8 @@ function whyNot(err: unknown): string {
   if (err instanceof ClientError && (err.statusCode === 401 || err.statusCode === 404)) {
     return "this invite no longer works. Ask your teammate for a new one.";
   }
-  return /fetch failed/i.test(why) ? "the project isn't reachable. Is your teammate still running it?" : why;
+  if (/fetch failed|terminated|due to timeout/i.test(why)) return NOT_REACHABLE;
+  return why;
 }
 
 export interface JoinedProject {
@@ -194,7 +195,8 @@ export async function connectToTeam(
     await worker.start();
     return { worker, token: key ?? options.token, userName, roomName, agentName, sharesChanges, note };
   } catch (err) {
-    throw new Error(`Couldn't join: ${whyNot(err)}`);
+    const why = whyNot(err);
+    throw new Error(`Couldn't join: ${why[0]!.toLowerCase()}${why.slice(1)}`);
   }
 }
 
