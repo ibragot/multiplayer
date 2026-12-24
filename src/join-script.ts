@@ -17,6 +17,7 @@ const MODULES = [
   "board-command",
   "board",
   "agent-worker",
+  "save",
   "join-main"
 ];
 

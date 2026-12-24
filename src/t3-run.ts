@@ -269,7 +269,7 @@ export function createT3Runner(deps: T3RunnerDeps) {
       await exec(["--version"], "", 20_000);
       return null;
     } catch (err) {
-      return explain(err);
+      return /timed out/.test(String(err)) ? "T3 Code isn't answering. Quit it, open it again, then try again." : explain(err);
     }
   };
 

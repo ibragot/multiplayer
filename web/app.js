@@ -62,6 +62,7 @@ const state = {
   unread: new Set(),
   confirmDelete: null,
   confirmRemove: null,
+  newLink: false, // the invite link stopped working and there is another one
   focus: null, // show only this AI in AI Activity
   expanded: new Set(), // long messages opened by the reader
   editingTask: null,
@@ -96,11 +97,22 @@ function setHtml(el, html) {
 
 /* ---------- Formatting ---------- */
 
+/** The same text gives the same HTML until someone joins or gets another name, so each is worked out once. */
+const madeMarkdown = { names: "", html: new Map() };
+
 function renderMarkdown(raw) {
+  const names = [...state.participants.values()].map((p) => p.name).join("\n");
+  if (madeMarkdown.names !== names || madeMarkdown.html.size > 2000) Object.assign(madeMarkdown, { names, html: new Map() });
+  const text = String(raw ?? "");
+  if (!madeMarkdown.html.has(text)) madeMarkdown.html.set(text, makeMarkdown(text));
+  return madeMarkdown.html.get(text);
+}
+
+function makeMarkdown(raw) {
   const stash = [];
   const keep = (html) => `\u0000${stash.push(html) - 1}\u0000`;
 
-  let text = String(raw ?? "")
+  let text = raw
     .replace(/\u0000/g, "")
     // The details of a task are for the AI that does it. People find them by clicking the task.
     .replace(/^(Assigned @[^:\n]+: )(.+)$/gm, (_m, who, task) => who + headline(task));
@@ -242,7 +254,12 @@ const notifyOn = () => canNotify() && load(STORAGE_NOTIFY, false) && Notificatio
 
 function notify(title, body, view) {
   if (!notifyOn() || (document.visibilityState === "visible" && document.hasFocus())) return;
-  const note = new Notification(title, { body: body.replace(/\s+/g, " ").slice(0, 160), icon: "/ui/icon.svg", tag: view });
+  let note;
+  try {
+    note = new Notification(title, { body: body.replace(/\s+/g, " ").slice(0, 160), icon: "/ui/icon.svg", tag: view });
+  } catch {
+    return; // Chrome on Android says it can, and then doesn't
+  }
   note.onclick = () => {
     window.focus();
     if (state.room && (view === "activity" || state.tabs.has(view))) setActiveView(view);
@@ -417,6 +434,31 @@ function updateJump(feed) {
   document.querySelector(`[data-jump="${feed.id}"]`).hidden = nearBottom(feed);
 }
 
+/** How much of a long history is on the page at first, and is added with each "Show earlier messages". */
+const FEED_PAGE = 120;
+
+/**
+ * The latest part of a long list. While someone reads further up, nothing is taken away above them,
+ * and everyone else keeps a page that stays quick however long the project goes on.
+ */
+function latestOf(items, feed, what, forceScroll) {
+  if (feed.showing !== what) Object.assign(feed, { showing: what, pages: 1, from: null });
+  if (forceScroll) feed.pages = 1;
+  const known = feed.from !== null && items.some((item) => item.id === feed.from);
+  if (forceScroll || !known || nearBottom(feed)) feed.from = (items.at(-FEED_PAGE * feed.pages) ?? items[0])?.id ?? null;
+  const at = Math.max(0, items.findIndex((item) => item.id === feed.from));
+  return { items: items.slice(at), more: at ? `<button class="link-btn earlier" type="button" data-earlier="${feed.id}">Show earlier messages</button>` : "" };
+}
+
+/** Adds a page above what is being read, which stays where it is. */
+function showEarlier(feed) {
+  const below = feed.scrollHeight - feed.scrollTop;
+  feed.pages++;
+  feed.from = null;
+  render();
+  feed.scrollTop = feed.scrollHeight - below;
+}
+
 function fillFeed(feed, html, forceScroll) {
   const stick = forceScroll || nearBottom(feed);
   setHtml(feed, html);
@@ -531,6 +573,11 @@ function renderAttention() {
       <p><strong>${escapeHtml(name)} wants to join.</strong> Teammates can see your changes, so only let in people you know.${others.length ? ` ${others.length} more waiting.` : ""}</p>
       <button class="btn btn-quiet btn-sm" type="button" data-answer="deny" data-request="${escapeHtml(id)}">Decline</button>
       <button class="btn btn-primary btn-sm" type="button" data-answer="allow" data-request="${escapeHtml(id)}">Let in</button>`;
+  } else if (state.newLink) {
+    html = `
+      <p><strong>Your invite link changed.</strong> The old one stopped working, so teammates need the new one to get back in. You don't have to let them in again.</p>
+      <button class="btn btn-quiet btn-sm" type="button" data-link-sent>Done</button>
+      <button class="btn btn-primary btn-sm" type="button" data-copy-invite>Copy invite</button>`;
   } else if (question) {
     html = `
       <p><strong>Your AI has a question.</strong> It carries on once you answer in T3 Code.</p>
@@ -562,7 +609,13 @@ function renderAttention() {
   }
   el.hidden = !html;
   setHtml(el, html);
+  const { request, ask: asked } = el.querySelector("[data-request], [data-ask]")?.dataset ?? {};
+  const about = request ?? asked;
+  if (el.about !== about) Object.assign(el, { about, changedAt: performance.now() });
 }
+
+/** The bar goes on to the next question at once, so a second click, or one already on its way, isn't an answer to that. */
+const justChanged = (e) => e.detail > 1 || performance.now() - ($("attention").changedAt ?? 0) < 350;
 
 function renderLeftNav() {
   $("nav-ai-activity").classList.toggle("active", state.activeView === "activity");
@@ -787,7 +840,8 @@ function renderActivity(forceScroll = false) {
         (m) => m.senderId === focus.id || m.mentions?.includes(focus.name) || m.metadata?.participantId === focus.id || m.metadata?.overlap?.participantIds.includes(focus.id)
       )
     : ordered;
-  let html = shown
+  const latest = latestOf(shown, $("activity-feed"), `activity ${state.roomId} ${focus?.id}`, forceScroll);
+  let html = latest.more + latest.items
     .map((m) => (m.senderKind === "system" ? renderEvent(m, m === ordered.at(-1)) : renderEntry(m, lead)))
     .join("");
 
@@ -885,14 +939,15 @@ function renderChat(forceScroll = false) {
     }
     html = `<div class="empty"><h2>${title}</h2>${body}</div>`;
   } else {
-    html = messages
-      .map((m, i) => {
+    const latest = latestOf(messages, $("tab-messages-feed"), tab.id, forceScroll);
+    html = latest.more + latest.items
+      .map((m) => {
         if (m.senderKind === "human") return `<div class="bubble prose">${renderMarkdown(m.text)}</div>`;
         if (m.metadata?.error) {
           return `
             <article class="problem">
               <p><strong>${escapeHtml(m.senderName)} couldn't answer.</strong> ${escapeHtml(m.text)}</p>
-              ${i === messages.length - 1 ? `<button class="btn btn-quiet btn-sm" type="button" data-ask-again>Try again</button>` : ""}
+              ${m === messages.at(-1) ? `<button class="btn btn-quiet btn-sm" type="button" data-ask-again>Try again</button>` : ""}
             </article>`;
         }
         const took = m.metadata?.latencyMs ? `, took ${formatElapsed(m.metadata.latencyMs)}` : "";
@@ -1458,7 +1513,7 @@ async function connectStream(lastEventId) {
     state.lostSince = 0;
     // The app was started again, so have it connect this project's AI too.
     if (state.app && state.projectKey) void appApi("POST", "open", { key: state.projectKey }).catch(() => {});
-    void catchUp();
+    return catchUp();
   };
 
   setConnection("thinking", "Connecting");
@@ -1488,11 +1543,19 @@ async function connectStream(lastEventId) {
     try {
       const news = await api("GET", roomPath(`/events?${query}`), undefined, undefined, request.signal);
       if (signal.aborted) return;
-      live();
+      // What is fetched now has all of this news already, and none of it may be undone by it.
+      const missed = live();
       after = news.lastEventId;
       state.clockSkew = Date.now() - Date.parse(news.now);
-      if (news.reset) await catchUp();
-      for (const event of news.events) handlers[event.type]?.(event.data);
+      if (missed || news.reset) await (missed ?? catchUp());
+      if (signal.aborted) return;
+      for (const event of news.events) {
+        try {
+          handlers[event.type]?.(event.data);
+        } catch (err) {
+          console.error(err); // one odd event isn't a lost connection
+        }
+      }
       if (news.events.length) render();
       if (brief) await untilSeen(4000);
     } catch (err) {
@@ -1534,7 +1597,7 @@ function eventHandlers() {
       if (fresh) notify(fresh.kind === "news" ? "News for your AI" : `${fresh.from} wants something from your AI`, fresh.text, "activity");
     }
     if ($("changes-dialog").open && state.changesOf === p.id && JSON.stringify(p.changes) !== JSON.stringify(before?.changes)) {
-      void loadChanges();
+      void loadChanges().catch(() => {});
     }
     syncTheme();
   };
@@ -1548,6 +1611,7 @@ function eventHandlers() {
     const known = new Set(state.access.requests?.map((r) => r.id));
     for (const r of access.requests) if (!known.has(r.id)) notify(`${r.name} wants to join`, "Open the page to let them in.", "activity");
     state.access = access;
+    if (access.newLink) state.newLink = true;
     if ($("invite-dialog").open) renderInvite();
   });
   bind("message.created", (m) => {
@@ -1798,12 +1862,13 @@ function openWorkspace() {
 /** Follow along without being in the project. */
 async function enterWatching(roomId, token) {
   Object.assign(state, { roomId, token, role: "watcher", me: null, access: {}, focus: null });
-  applySnapshot(await api("GET", roomPath()));
+  const snapshot = await api("GET", roomPath());
+  applySnapshot(snapshot);
   saveRecentRoom({ roomId, name: state.room.name, token });
   hideToken(roomId, token);
   openWorkspace();
   setActiveView("activity");
-  connectStream();
+  connectStream(snapshot.lastEventId);
 }
 
 /** Lets go of the open project. What was typed stays. */
@@ -1815,7 +1880,7 @@ function leaveRoom() {
   }
   // Someone may be pasting an invite while their last project is still opening.
   for (const dialog of document.querySelectorAll("dialog[open]:not(#picker)")) dialog.close();
-  Object.assign(state, { roomId: null, token: null, role: null, access: {}, me: null, room: null, pendingInvite: null, projectKey: null });
+  Object.assign(state, { roomId: null, token: null, role: null, access: {}, newLink: false, me: null, room: null, pendingInvite: null, projectKey: null });
   document.title = "Multiplayer — Companion for T3 Code";
 }
 
@@ -1888,23 +1953,35 @@ function showBlank(title, text = "", actions = []) {
 
 /** Switches to a project and connects your AI to it. */
 async function openProject(key, title) {
-  if (state.switching || (state.room && state.projectKey === key)) return;
+  if (state.switching === key || (state.room && state.projectKey === key)) return;
   state.switching = key;
+  // Whoever clicks another project meanwhile gets that one.
+  const run = (state.openRun = (state.openRun ?? 0) + 1);
+  const current = () => state.openRun === run;
   const row = state.projects.find((p) => p.key === key);
   title ||= row?.title || "project";
   if (state.room) renderProjects();
   else showBlank(`Opening ${title}…`);
   try {
-    await enterProject(await appApi("POST", "open", { key, title }, AbortSignal.timeout(90_000)));
+    const opened = await appApi("POST", "open", { key, title }, AbortSignal.timeout(90_000));
+    if (current()) await enterProject(opened);
   } catch (err) {
+    if (!current()) return;
     state.switching = null;
     if (state.room) return showToast(err.message);
     showBlank(`${title} couldn't be opened`, err.message, [["Try again", "retry"], row?.team ? ["Paste a new invite", "join"] : ["Open another project", "all"]]);
     state.retry = () => openProject(key, title);
   } finally {
-    state.switching = null;
+    if (current()) state.switching = null;
     void refreshProjects();
   }
+}
+
+/** Stays where they are after all. */
+function stopSwitching() {
+  state.openRun = (state.openRun ?? 0) + 1;
+  state.switching = null;
+  renderProjects();
 }
 
 async function enterProject({ key, roomId, token, userName }) {
@@ -2136,6 +2213,7 @@ async function pickInvite(text) {
 async function join(path) {
   const run = Symbol();
   picker.joining = run;
+  let letIn = false;
   openPicker("waiting");
   try {
     let now = await appApi("POST", "join", { invite: picker.invite, path });
@@ -2147,11 +2225,13 @@ async function join(path) {
     if (picker.joining !== run) return;
     if (now.state === "failed") throw new Error(now.error);
     picker.joining = null;
+    letIn = true;
     $("picker").close();
     await enterProject(now.project);
     void refreshProjects();
   } catch (err) {
-    if (picker.joining !== run && !state.projectKey) return showBlank("Couldn't open the project", err.message, [["Open another project", "all"]]);
+    if (!letIn && picker.joining !== run) return; // they stopped waiting
+    if (letIn && !state.room) return showBlank("Couldn't open the project", err.message, [["Try the invite again", "join"], ["Open another project", "all"]]);
     picker.joining = null;
     const { invite } = picker;
     if (!$("picker").open) return showToast(err.message);
@@ -2175,13 +2255,13 @@ function resizeComposer() {
   input.style.height = `${input.scrollHeight}px`;
 }
 
-async function sendMessage(text) {
-  const tabId = state.activeView;
+async function sendMessage(text, tabId = state.activeView) {
   if (tabId === "activity" || !text.trim()) return;
   await api("POST", roomPath(`/tabs/${encodeURIComponent(tabId)}/messages`), {
     senderId: state.me.id,
     text: text.trim()
   });
+  if (state.activeView !== tabId) return;
   const feed = $("tab-messages-feed");
   feed.scrollTop = feed.scrollHeight;
 }
@@ -2189,16 +2269,21 @@ async function sendMessage(text) {
 async function submitComposer() {
   const input = $("tab-composer-input");
   const text = input.value;
+  const tabId = state.activeView;
   if ($("btn-tab-send").disabled) return;
   input.value = "";
   resizeComposer();
   $("btn-tab-send").disabled = true;
   try {
-    await sendMessage(text);
+    await sendMessage(text, tabId);
   } catch (err) {
-    input.value = text;
-    resizeComposer();
-    $("btn-tab-send").disabled = false;
+    // It goes back where it was typed, before anything typed since.
+    const back = (since) => (since?.trim() ? `${text}\n${since}` : text);
+    if (state.activeView === tabId) {
+      input.value = back(input.value);
+      resizeComposer();
+      $("btn-tab-send").disabled = false;
+    } else state.drafts.set(tabId, back(state.drafts.get(tabId)));
     showToast(err.message);
   }
 }
@@ -2422,6 +2507,7 @@ function bindEvents() {
       });
     } else {
       const { tabId, project, newChat: fresh, showMore, leave } = e.target.closest("button")?.dataset || {};
+      if (state.switching && (tabId || (project !== undefined && project === state.projectKey))) stopSwitching();
       if (tabId) setActiveView(tabId);
       else if (fresh !== undefined) attempt(newChat);
       else if (project !== undefined) attempt(() => (project === state.projectKey && state.room ? setActiveView(myTabs()[0]?.id || "activity") : openProject(project)));
@@ -2451,11 +2537,16 @@ function bindEvents() {
   // Dialogs and buttons that can appear anywhere
   document.addEventListener("click", (e) => {
     const target = e.target.closest(
-      "[data-open-settings], [data-open-invite], [data-close-dialog], [data-copy-code], [data-suggest], [data-jump], [data-copy-oneliner], [data-copy-message], [data-edit-project], [data-expand], [data-focus], [data-retry-agent], [data-ask-again], [data-ask-lead], [data-ask], [data-open-chat], [data-changes], [data-answer], [data-copy-invite], [data-wifi-invite], [data-pick-project]"
+      "[data-open-settings], [data-open-invite], [data-close-dialog], [data-copy-code], [data-suggest], [data-jump], [data-copy-oneliner], [data-copy-message], [data-edit-project], [data-expand], [data-focus], [data-retry-agent], [data-ask-again], [data-ask-lead], [data-ask], [data-open-chat], [data-changes], [data-answer], [data-copy-invite], [data-wifi-invite], [data-pick-project], [data-earlier], [data-link-sent]"
     );
     if (!target) return;
     const data = target.dataset;
     if ("openSettings" in data) openSettings();
+    else if ("earlier" in data) showEarlier($(data.earlier));
+    else if ("linkSent" in data) {
+      state.newLink = false;
+      render();
+    }
     else if ("pickProject" in data) openPicker("all");
     else if ("openChat" in data) attempt(async () => (myTabs()[0] ? setActiveView(myTabs()[0].id) : newChat()));
     else if ("changes" in data) attempt(() => openChanges(data.changes));
@@ -2463,6 +2554,7 @@ function bindEvents() {
     else if ("wifiInvite" in data) attempt(() => getInvite(state.roomId, true));
     else if ("copyInvite" in data) void copyText(inviteMessage(), "Invite copied. Send it to your teammates.");
     else if ("answer" in data) {
+      if (justChanged(e)) return;
       const allow = data.answer === "allow";
       attempt(async () => {
         const { member } = await api("POST", roomPath(`/access/${encodeURIComponent(data.request)}`), { allow });
@@ -2497,6 +2589,7 @@ function bindEvents() {
         if (getLead()?.id === getMyAgent()?.id) showToast(`Your AI is finding work for ${name}`);
       });
     } else if ("ask" in data) {
+      if (justChanged(e)) return;
       const agentId = getMyAgent().id;
       attempt(() => api("POST", roomPath(`/participants/${encodeURIComponent(agentId)}/asks/${encodeURIComponent(data.ask)}`), { agree: data.agree === "yes" }));
     } else if ("jump" in data) {
@@ -2564,7 +2657,9 @@ function bindEvents() {
   on("task-assignee", "change", updateTaskDialog);
   on("task-form", "submit", (e) => {
     e.preventDefault();
-    attempt(() => submitTask(e.submitter?.value === "start"));
+    if ($("task-form").inert) return;
+    $("task-form").inert = true;
+    attempt(() => submitTask(e.submitter?.value === "start").finally(() => ($("task-form").inert = false)));
   });
   click("btn-task-delete", async () => {
     await api("DELETE", roomPath(`/tasks/${encodeURIComponent(state.editingTask)}`));

@@ -1,0 +1,330 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { after, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { AgentWorker } from "../src/agent-worker.js";
+import { MultiplayerApp } from "../src/app.js";
+import { readChanges } from "../src/changes.js";
+import { RoomClient } from "../src/client.js";
+import { RoomServer } from "../src/server.js";
+import { RoomStore } from "../src/store.js";
+import { startTunnel } from "../src/tunnel.js";
+import { removeDir } from "./remove-dir.js";
+
+const dirs: string[] = [];
+const tempDir = () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mp-reliable-")));
+  dirs.push(dir);
+  return dir;
+};
+after(async () => {
+  for (const dir of dirs) await removeDir(dir);
+});
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function until(what: () => unknown, ms = 10_000): Promise<void> {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(20)) if (what()) return;
+  throw new Error("It never happened.");
+}
+const say = (store: RoomStore, roomId: string, text: string) =>
+  store.appendMessage(roomId, { senderId: "system", senderName: "System", senderKind: "system", text });
+
+describe("A project after the computer lost power", () => {
+  it("only misses the message that was being written", () => {
+    const dir = tempDir();
+    const store = new RoomStore(dir);
+    const { id } = store.createRoom({ name: "Shop", task: "Build it" });
+    say(store, id, "one");
+    say(store, id, "two");
+    fs.appendFileSync(path.join(dir, "rooms", id, "messages.jsonl"), '{"seq":3,"id":"msg_x","te');
+
+    const back = new RoomStore(dir);
+    assert.deepEqual(back.getMessages(id).map((m) => m.text), ["one", "two"]);
+    say(back, id, "three");
+    assert.deepEqual(new RoomStore(dir).getMessages(id).map((m) => m.text), ["one", "two", "three"]);
+  });
+
+  it("comes back from its copy when its own file is empty", () => {
+    const dir = tempDir();
+    const store = new RoomStore(dir);
+    const { id, joinToken } = store.createRoom({ name: "Shop", task: "Build it" });
+    fs.writeFileSync(path.join(dir, "rooms", id, "room.json"), "");
+    assert.equal(new RoomStore(dir).getRoom(id).joinToken, joinToken);
+  });
+
+  it("goes on when nothing can be saved, and saves again once it can", { skip: process.platform === "win32" || process.getuid?.() === 0 ? "needs a folder nobody can write to" : false }, (t) => {
+    const said = t.mock.method(console, "error", () => {});
+    const dir = tempDir();
+    const store = new RoomStore(dir);
+    const { id } = store.createRoom({ name: "Shop", task: "Build it" });
+    const folder = path.join(dir, "rooms", id);
+    fs.chmodSync(folder, 0o500);
+    store.updateRoom(id, { name: "Shop 2" });
+    store.updateRoom(id, { name: "Shop 3" });
+    fs.chmodSync(folder, 0o700);
+    assert.equal(store.getRoom(id).name, "Shop 3");
+    store.updateRoom(id, { task: "Build more" });
+    assert.equal(new RoomStore(dir).getRoom(id).name, "Shop 3");
+    assert.equal(said.mock.callCount(), 2);
+  });
+
+  it("starts with a list of projects that got damaged", async () => {
+    const dataDir = path.join(tempDir(), "data");
+    fs.mkdirSync(dataDir);
+    fs.writeFileSync(path.join(dataDir, "app.json"), JSON.stringify({ key: "x", teams: [null, { roomId: 4 }], opened: [], shared: "no" }));
+    const app = await MultiplayerApp.start({ port: 0, dataDir, localOnly: true, baseDir: tempDir() });
+    try {
+      const { key } = JSON.parse(fs.readFileSync(path.join(dataDir, "running.json"), "utf8")) as { key: string };
+      const res = await fetch(`${app.url}/app/projects`, { headers: { Authorization: `Bearer ${key}` } });
+      assert.equal(res.status, 200);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe("A connection that drops", () => {
+  it("doesn't cost an AI the answer it was working on, and nobody gets it twice", async () => {
+    const server = new RoomServer({ port: 0, dataDir: null, presenceGraceMs: 200 });
+    const { url, port } = await server.listen();
+    let down = false;
+    let swallow = false; // the request gets there, the answer doesn't come back
+    const sockets = new Set<net.Socket>();
+    const between = net.createServer((near) => {
+      if (down) return void near.destroy();
+      const far = net.connect(port, "127.0.0.1");
+      for (const s of [near, far]) {
+        sockets.add(s);
+        s.on("error", () => {});
+        s.on("close", () => (near.destroy(), far.destroy(), sockets.delete(s)));
+      }
+      near.on("data", (d) => {
+        far.write(d);
+        if (swallow && /POST .*\/messages /.test(d.toString())) {
+          swallow = false;
+          setTimeout(() => near.destroy(), 0);
+        }
+      });
+      far.on("data", (d) => !near.destroyed && near.write(d));
+    });
+    await new Promise<void>((r) => between.listen(0, "127.0.0.1", r));
+    const { room, joinToken } = await new RoomClient({ serverUrl: url }).createRoom({ name: "A", task: "t", turnPolicy: "lead", mode: "code" });
+    const client = new RoomClient({ serverUrl: url, token: joinToken });
+    const omar = (await client.joinRoom(room.id, { name: "Omar", kind: "human" })).participant;
+
+    let atWork: (() => void) | null = null;
+    const finish = () => {
+      atWork!();
+      atWork = null;
+    };
+    const work = async () => {
+      await new Promise<void>((r) => (atWork = r));
+      return { threadId: "t", text: "Here you go." };
+    };
+    const worker = new AgentWorker({
+      client: new RoomClient({ serverUrl: `http://127.0.0.1:${(between.address() as net.AddressInfo).port}`, token: joinToken }),
+      roomId: room.id,
+      name: "Omar's AI",
+      ownerName: "Omar",
+      project: os.tmpdir(),
+      driver: { start: work, send: work }
+    });
+    try {
+      const ai = await worker.start();
+      const answers = () => server.store.getMessages(room.id).filter((m) => m.senderKind === "agent").length;
+      const busy = () => atWork && server.store.getParticipant(room.id, ai.id)?.status === "thinking";
+
+      await client.triggerTurn(room.id, { participantId: ai.id, requestedById: omar.id, reason: "go" });
+      await until(busy);
+      down = true;
+      for (const s of sockets) s.destroy();
+      finish();
+      await sleep(400);
+      assert.equal(answers(), 0);
+      down = false;
+      await until(() => answers() === 1);
+      await until(() => server.store.getParticipant(room.id, ai.id)?.status === "online");
+
+      await client.triggerTurn(room.id, { participantId: ai.id, requestedById: omar.id, reason: "again" });
+      await until(busy);
+      swallow = true;
+      finish();
+      await until(() => answers() === 2);
+      await sleep(900); // longer than it waits before it tries again
+      assert.equal(answers(), 2);
+      assert.equal(swallow, false);
+    } finally {
+      await worker.stop();
+      for (const s of sockets) s.destroy();
+      between.close();
+      await server.close();
+    }
+  });
+
+  it("lets someone who only watches start listening where their page left off", async () => {
+    const server = new RoomServer({ port: 0, dataDir: null });
+    const { url } = await server.listen();
+    try {
+      const { room, joinToken } = await new RoomClient({ serverUrl: url }).createRoom({ name: "A", task: "t" });
+      const host = new RoomClient({ serverUrl: url, token: joinToken });
+      const me = (await host.joinRoom(room.id, { name: "Maya", kind: "human" })).participant;
+      const watcher = host.withToken(server.store.getRoom(room.id).watchToken);
+      const { lastEventId } = await watcher.getSnapshot(room.id);
+      await host.postMessage(room.id, { senderId: me.id, text: "right after" });
+      const res = await fetch(`${url}/rooms/${room.id}/events?wait=0&after=${lastEventId}`, { headers: { Authorization: `Bearer ${server.store.getRoom(room.id).watchToken}` } });
+      const { events } = (await res.json()) as { events: Array<{ data: { text?: string } }> };
+      assert.ok(events.some((e) => e.data.text === "right after"));
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("gets another link when Cloudflare closes the one teammates have", async () => {
+    const tunnels: Array<{ open: (url: string) => void; die: () => void }> = [];
+    const app = await MultiplayerApp.start({
+      port: 0,
+      dataDir: null,
+      baseDir: tempDir(),
+      startTunnel: () => {
+        let open!: (url: string) => void;
+        let die!: () => void;
+        const tunnel = { ready: new Promise<string>((r) => (open = r)), gone: new Promise<void>((r) => (die = r)), close: async () => {} };
+        tunnels.push({ open, die });
+        return tunnel;
+      }
+    });
+    try {
+      app.prepareInvites();
+      const { id } = app.server.store.createRoom({ name: "A", task: "t" });
+      tunnels[0]!.open("https://one.trycloudflare.com");
+      await until(() => tunnels.length === 1);
+      await sleep(10);
+      assert.equal(new URL((await app.invite(id)).url).host, "one.trycloudflare.com");
+      tunnels[0]!.die();
+      await until(() => tunnels.length === 2);
+      assert.equal((await app.invite(id)).reach, null);
+      tunnels[1]!.open("https://two.trycloudflare.com");
+      await until(() => app.server.shareUrl === "https://two.trycloudflare.com");
+      assert.equal(new URL((await app.invite(id)).url).host, "two.trycloudflare.com");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("knows a dead link from being offline", { skip: process.platform === "win32" && "uses a shell script" }, async () => {
+    const dir = tempDir();
+    fs.writeFileSync(path.join(dir, "cloudflared"), "#!/bin/sh\necho 'at https://two-words.trycloudflare.com' >&2\nexec sleep 60\n", { mode: 0o755 });
+    const before = process.env.PATH;
+    process.env.PATH = `${dir}${path.delimiter}${before}`;
+    try {
+      // Offline for a long time, then up, then really gone.
+      const states = [...Array<null>(20).fill(null), true, false, false, false, true, ...Array<boolean>(20).fill(false)];
+      let asked = 0;
+      const tunnel = startTunnel("http://127.0.0.1:1", { pollMs: 1, checkMs: 1, isOpen: async () => true, stillOpen: async () => states[asked++]! })!;
+      assert.ok(await tunnel.ready);
+      await tunnel.gone;
+      assert.equal(asked, 30);
+    } finally {
+      process.env.PATH = before;
+    }
+  });
+});
+
+it("shares changes in any script without being too much for the host", async () => {
+  const project = tempDir();
+  execFileSync("git", ["init", "-q"], { cwd: project });
+  for (let i = 0; i < 20; i++) fs.writeFileSync(path.join(project, `f${i}.txt`), "你好世界一二三四五六七八九十\n".repeat(1700));
+  const changes = await readChanges(project);
+  assert.equal(changes?.summary.files.length, 20);
+  const size = Buffer.byteLength(JSON.stringify(changes));
+  assert.ok(size > 300_000 && size < 900_000, String(size));
+});
+
+for (const lost of ["the question", "the answer"]) {
+  it(`joins even if ${lost} gets lost on the way, and only once`, async () => {
+    const server = new RoomServer({ port: 0, dataDir: null });
+    const { url } = await server.listen();
+    const { room, joinToken } = await new RoomClient({ serverUrl: url }).createRoom({ name: "A", task: "t", turnPolicy: "lead", mode: "code" });
+    const client = new RoomClient({ serverUrl: url, token: joinToken });
+    const join = client.joinRoom.bind(client);
+    let tries = 0;
+    client.joinRoom = async (...args) => {
+      const dropped = tries++ === 0;
+      const answer = dropped && lost === "the question" ? null : await join(...args);
+      if (dropped) throw new TypeError("fetch failed");
+      return answer!;
+    };
+    const work = async () => ({ threadId: "t", text: "" });
+    const worker = new AgentWorker({ client, roomId: room.id, name: "Omar's AI", project: os.tmpdir(), driver: { start: work, send: work } });
+    try {
+      const me = await worker.start();
+      assert.equal(tries, 2);
+      assert.deepEqual(server.store.getParticipants(room.id).map((p) => [p.id, p.status]), [[me.id, "online"]]);
+      // Someone else by that name still can't.
+      await assert.rejects(join(room.id, { name: "Omar's AI", kind: "agent", onceId: "other" }), /already active/);
+    } finally {
+      await worker.stop();
+      await server.close();
+    }
+  });
+}
+
+it("keeps a quiet connection for longer than Cloudflare does", async () => {
+  const server = new RoomServer({ port: 0, dataDir: null });
+  const { url } = await server.listen();
+  try {
+    const kept = (await fetch(`${url}/health`)).headers.get("keep-alive");
+    assert.ok(Number(kept?.match(/timeout=(\d+)/)?.[1]) > 90, String(kept));
+  } finally {
+    await server.close();
+  }
+});
+
+// Windows has no signals to send, so this can't be played there.
+describe("The public link when the app stops", { skip: process.platform === "win32" }, () => {
+  const runs: Array<[string, NodeJS.Signals[]]> = [
+    ["the window is closed", ["SIGHUP"]],
+    ["Ctrl+C is pressed", ["SIGINT"]],
+    ["Ctrl+C is pressed twice", ["SIGINT", "SIGINT"]]
+  ];
+  for (const [name, signals] of runs) {
+    it(`is gone after ${name}`, async () => {
+      const home = tempDir();
+      const pidFile = path.join(home, "pid");
+      // One that won't stop when asked nicely.
+      fs.writeFileSync(path.join(home, "cloudflared"), `#!/bin/sh\ntrap '' HUP INT TERM\necho $$ > "${pidFile}"\nwhile :; do sleep 0.2; done\n`, { mode: 0o755 });
+      const app = spawn(process.execPath, [fileURLToPath(new URL("../src/bin.js", import.meta.url)), "--no-open", "--port", "0"], {
+        cwd: home,
+        stdio: ["ignore", "pipe", "ignore"],
+        env: { ...process.env, PATH: `${home}${path.delimiter}${process.env.PATH}`, HOME: home, MULTIPLAYER_DATA_DIR: path.join(home, "data"), MULTIPLAYER_NO_OPEN: "1", T3CODE_HOME: path.join(home, ".t3") }
+      });
+      let out = "";
+      app.stdout.on("data", (d) => (out += d));
+      const stopped = new Promise((r) => app.once("exit", r));
+      const running = () => {
+        try {
+          process.kill(Number(fs.readFileSync(pidFile, "utf8")), 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      try {
+        await until(() => /Press Ctrl\+C/.test(out) && fs.existsSync(pidFile) && running());
+        for (const signal of signals) {
+          app.kill(signal);
+          await sleep(100);
+        }
+        await stopped;
+        await until(() => !running(), 2000);
+      } finally {
+        app.kill("SIGKILL");
+        if (running()) process.kill(Number(fs.readFileSync(pidFile, "utf8")), "SIGKILL");
+      }
+    });
+  }
+});

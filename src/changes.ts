@@ -13,7 +13,8 @@ export interface LocalChanges {
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const MAX_FILES = 300;
 const MAX_PATCH = 30_000;
-const MAX_TOTAL = 400_000;
+/** In bytes as they are sent, well under what the host takes. */
+const MAX_TOTAL = 600_000;
 /** Listed by name only: their contents never leave the machine. */
 const PRIVATE_FILE = new RegExp(
   [
@@ -72,8 +73,10 @@ export async function readChanges(project: string): Promise<LocalChanges | null>
   const patches: Record<string, string> = {};
   let total = 0;
   const keep = (file: string, patch: string | undefined) => {
-    if (!patch || HAS_KEY.test(patch) || patch.length > MAX_PATCH || total + patch.length > MAX_TOTAL) return;
-    total += patch.length;
+    if (!patch || patch.length > MAX_PATCH || HAS_KEY.test(patch)) return;
+    const size = Buffer.byteLength(JSON.stringify(patch));
+    if (total + size > MAX_TOTAL) return;
+    total += size;
     patches[file] = patch;
   };
 

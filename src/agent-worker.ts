@@ -1,8 +1,9 @@
+import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { Board, openBoard } from "./board.js";
 import type { LocalChanges } from "./changes.js";
-import { ClientError, EventSubscription, RoomClient } from "./client.js";
+import { ClientError, EventSubscription, RoomClient, getThrough } from "./client.js";
 import {
   ALREADY_ANSWERED,
   AccessInfo,
@@ -11,6 +12,7 @@ import {
   ChatTab,
   ChatTabMessage,
   Claim,
+  JoinRoomRequest,
   Message,
   ModelChoice,
   Participant,
@@ -155,6 +157,11 @@ function ago(iso: string): string {
   return minutes < 60 ? `${minutes} min ago` : `${Math.floor(minutes / 60)} h ago`;
 }
 
+/** How long to keep trying to hand in finished work while the project can't be reached. */
+const DELIVER_FOR_MS = 30 * 60_000;
+/** And to join, once let in. */
+const JOIN_FOR_MS = 30_000;
+
 const reasonOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export class AgentWorker {
@@ -223,7 +230,8 @@ export class AgentWorker {
 
     const theme = this.opts.readTheme?.() ?? null;
     this.lastTheme = JSON.stringify(theme);
-    const joined = await this.opts.client.joinRoom(this.opts.roomId, {
+    const me: JoinRoomRequest = {
+      onceId: crypto.randomUUID(),
       name: this.opts.name,
       kind: "agent",
       role: this.opts.role,
@@ -235,7 +243,8 @@ export class AgentWorker {
       threadId: this.team.threadId,
       worktree: this.opts.worktree,
       branch: this.opts.branch
-    });
+    };
+    const joined = await getThrough(() => this.opts.client.joinRoom(this.opts.roomId, me), { forMs: JOIN_FOR_MS });
 
     const { snapshot } = joined;
     this.participant = joined.participant;
@@ -252,7 +261,8 @@ export class AgentWorker {
       },
       onReset: () => {
         const { client, roomId } = this.opts;
-        void client.getSnapshot(roomId).then((snapshot) => this.applySnapshot(snapshot), () => {});
+        // Waited for, or news that comes meanwhile would be undone by it.
+        return this.deliver(() => client.getSnapshot(roomId)).then((snapshot) => this.applySnapshot(snapshot), () => {});
       },
       onError: (err) => this.handleStreamError(err)
     });
@@ -456,6 +466,18 @@ export class AgentWorker {
     }
   }
 
+  /**
+   * An AI can work for half an hour on an answer, so a connection that drops just then mustn't cost it.
+   * Tries until it gets through, or until the project itself says no.
+   */
+  private deliver<T>(send: () => Promise<T>): Promise<T> {
+    return getThrough(send, {
+      forMs: DELIVER_FOR_MS,
+      stopped: () => this.stopped,
+      onRetry: (err) => this.log(`couldn't hand in the work, trying again: ${reasonOf(err)}`)
+    });
+  }
+
   /** Asks T3 Code for a reply in one thread and reports what the AI is doing meanwhile. */
   private async askT3(work: Work, ask: Ask): Promise<string> {
     this.running++;
@@ -559,22 +581,22 @@ export class AgentWorker {
     const conflicts: string[] = [];
 
     if (directives.goal && directives.goal !== this.room!.task) {
-      this.room = await client.updateRoom(roomId, { task: directives.goal }).catch(() => this.room);
+      this.room = await this.deliver(() => client.updateRoom(roomId, { task: directives.goal })).catch(() => this.room);
     }
     for (const target of directives.claims) {
-      await client.createClaim(roomId, { participantId, target }).catch((err) => {
+      await this.deliver(() => client.createClaim(roomId, { participantId, target })).catch((err) => {
         conflicts.push(`(Claim conflict for "${target}": ${reasonOf(err)})`);
       });
     }
     for (const target of directives.releases) {
-      await client.releaseClaim(roomId, target, participantId).catch(() => {}); // already released
+      await this.deliver(() => client.releaseClaim(roomId, target, participantId)).catch(() => {}); // already released
     }
     for (const { assigneeName, title } of directives.assignments) {
-      const task = await client.createTask(roomId, { assignedById: participantId, assigneeName, title }).catch(() => null);
+      const task = await this.deliver(() => client.createTask(roomId, { assignedById: participantId, assigneeName, title })).catch(() => null);
       if (task) assigned.push(task);
     }
     for (const target of directives.completions) {
-      const task = await client.updateTask(roomId, target, { status: "done" }).catch(() => null);
+      const task = await this.deliver(() => client.updateTask(roomId, target, { status: "done" })).catch(() => null);
       if (task) finished.push(task);
     }
     for (const task of [...assigned, ...finished]) this.tasks.set(task.id, task);
@@ -841,7 +863,8 @@ export class AgentWorker {
       this.log(`tab driver failed: ${reasonOf(err)}`);
       const text = explainT3Error(err);
       this.say(`Problem: ${text}`);
-      await client.postTabMessage(roomId, tabId, { senderId, text, error: true }).catch(() => {});
+      const onceId = crypto.randomUUID();
+      await this.deliver(() => client.postTabMessage(roomId, tabId, { senderId, text, error: true, onceId })).catch(() => {});
       return;
     }
 
@@ -854,12 +877,14 @@ export class AgentWorker {
     const { assigned, finished } = await this.apply(directives);
     const lines = this.taskLines(assigned, finished);
 
-    await client.postTabMessage(roomId, tabId, {
+    const answer = {
       senderId,
       text: [directives.cleanText, ...lines].filter(Boolean).join("\n") || "Done.",
       threadId: work.threadId,
-      latencyMs: Date.now() - startedAt
-    });
+      latencyMs: Date.now() - startedAt,
+      onceId: crypto.randomUUID()
+    };
+    await this.deliver(() => client.postTabMessage(roomId, tabId, answer));
     this.say("Replied");
     void this.syncChanges();
     if (!before) void this.syncModels();
@@ -869,7 +894,8 @@ export class AgentWorker {
     if (assigned.length > 0 && this.room.status === "paused") {
       await client.updateRoom(roomId, { status: "open" }).catch(() => {});
     }
-    await client.postMessage(roomId, { senderId, text: lines.join("\n"), outOfTurn: true }).catch(() => {});
+    const news = { senderId, text: lines.join("\n"), outOfTurn: true, onceId: crypto.randomUUID() };
+    await this.deliver(() => client.postMessage(roomId, news)).catch(() => {});
   }
 
   private chatIntro(tabTurn: TabTurnAssignment): string {
@@ -1180,7 +1206,7 @@ export class AgentWorker {
       this.say(`Problem: ${why}`);
       // Release thinking status and pass turn so room doesn't hang
       await client.heartbeat(roomId, { participantId, status: "online", threadId: work.threadId }).catch(() => {});
-      await client.passTurn(roomId, participantId, turn.triggeredBySeq, `error: ${why}`).catch(() => {});
+      await this.deliver(() => client.passTurn(roomId, participantId, turn.triggeredBySeq, `error: ${why}`)).catch(() => {});
       return;
     } finally {
       this.onTeamWork = false;
@@ -1197,7 +1223,7 @@ export class AgentWorker {
 
     if (directives.pass) {
       this.log("passed turn");
-      await client.passTurn(roomId, participantId, turn.triggeredBySeq);
+      await this.deliver(() => client.passTurn(roomId, participantId, turn.triggeredBySeq));
       return;
     }
 
@@ -1215,13 +1241,8 @@ export class AgentWorker {
           ? "Done."
           : "Finished without a message.");
 
-    const posted = await client.postMessage(roomId, {
-      senderId: participantId,
-      text: finalText,
-      done: directives.done,
-      threadId: work.threadId,
-      latencyMs
-    });
+    const report = { senderId: participantId, text: finalText, done: directives.done, threadId: work.threadId, latencyMs, onceId: crypto.randomUUID() };
+    const posted = await this.deliver(() => client.postMessage(roomId, report));
     this.say("Finished a turn");
     // What others wrote meanwhile hasn't reached this thread, so lastDeliveredSeq stays before it.
     this.messages.set(posted.message.seq, posted.message);

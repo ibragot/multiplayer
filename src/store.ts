@@ -46,18 +46,7 @@ import {
   cleanLine,
   headline
 } from "./protocol.js";
-
-/** Windows refuses while a virus scanner or backup has the old file open, which passes in no time. */
-function replaceFile(from: string, to: string): void {
-  for (let tries = 0; ; tries++) {
-    try {
-      return fs.renameSync(from, to);
-    } catch (err) {
-      if (process.platform !== "win32" || tries >= 20 || !/^(?:EPERM|EACCES|EBUSY)$/.test((err as NodeJS.ErrnoException).code ?? "")) throw err;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-    }
-  }
-}
+import { saveFile } from "./save.js";
 
 /** Owners read all of what they agree to, so it's long enough for real messages and says when there is more. */
 const clipText = (text: string) => (text.length > 4000 ? `${text.slice(0, 4000)}… (cut off, the rest is in AI Activity)` : text);
@@ -218,16 +207,54 @@ function sanitizeRoomId(raw: string): string {
   return cleaned;
 }
 
+/** A computer that loses power can leave a file empty or cut off, so there is a recent copy. */
+const BACKUP_EVERY_MS = 60_000;
+
+function readState(file: string): PersistedRoomState | null {
+  for (const from of [file, `${file}.bak`]) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(from, "utf8")) as PersistedRoomState;
+      if (parsed?.room?.id) return parsed;
+    } catch {
+      // the copy, or nothing at all
+    }
+  }
+  return null;
+}
+
+/** Every message that is still whole. One that was cut off is dropped, and the next starts on a line of its own. */
+function readMessages(file: string): Message[] {
+  if (!fs.existsSync(file)) return [];
+  const saved = fs.readFileSync(file, "utf8");
+  if (saved && !saved.endsWith("\n")) fs.appendFileSync(file, "\n");
+  return saved.split("\n").flatMap((line) => {
+    try {
+      const message = JSON.parse(line) as Message;
+      return Number.isSafeInteger(message?.seq) && typeof message.text === "string" ? [message] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
 export class RoomStore {
   private readonly dataDir: string | null;
   private readonly rooms = new Map<string, InMemoryRoomRecord>();
+  private readonly backedUp = new Map<string, number>();
+  /** Set while nothing can be saved, such as on a full disk. */
+  private failing = false;
 
   constructor(dataDir: string | null = null) {
     this.dataDir = dataDir ? path.resolve(dataDir) : null;
     if (this.dataDir) {
       // Chats and keys are in here, so other accounts on this computer stay out.
-      fs.mkdirSync(path.join(this.dataDir, "rooms"), { recursive: true, mode: 0o700 });
-      fs.chmodSync(this.dataDir, 0o700);
+      try {
+        fs.mkdirSync(path.join(this.dataDir, "rooms"), { recursive: true, mode: 0o700 });
+        fs.chmodSync(this.dataDir, 0o700);
+        fs.accessSync(path.join(this.dataDir, "rooms"), fs.constants.W_OK);
+      } catch (err) {
+        throw new Error(`Multiplayer can't save anything in ${this.dataDir} (${(err as NodeJS.ErrnoException).code}). Make sure that folder belongs to you, or choose another one with --data-dir.`);
+      }
       this.loadFromDisk();
     }
   }
@@ -247,18 +274,11 @@ export class RoomStore {
     for (const entry of fs.readdirSync(roomsRoot, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const stateFile = path.join(roomsRoot, entry.name, "room.json");
-      if (!fs.existsSync(stateFile)) continue;
 
       try {
-        const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8")) as PersistedRoomState;
-        const msgFile = path.join(roomsRoot, entry.name, "messages.jsonl");
-        const messages: Message[] = [];
-        if (fs.existsSync(msgFile)) {
-          const lines = fs.readFileSync(msgFile, "utf8").split("\n").filter(Boolean);
-          for (const line of lines) {
-            messages.push(JSON.parse(line) as Message);
-          }
-        }
+        const parsed = readState(stateFile);
+        if (!parsed) continue;
+        const messages = readMessages(path.join(roomsRoot, entry.name, "messages.jsonl"));
         const maxSeq = messages.reduce((acc, m) => Math.max(acc, m.seq), 0);
         this.rooms.set(parsed.room.id, {
           room: {
@@ -292,10 +312,8 @@ export class RoomStore {
 
   private persistState(record: InMemoryRoomRecord): void {
     if (!this.dataDir) return;
-    const dir = this.roomDir(record.room.id);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const target = path.join(dir, "room.json");
-    const tmp = `${target}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    const { id } = record.room;
+    const target = path.join(this.roomDir(id), "room.json");
     const payload: PersistedRoomState = {
       room: record.room,
       members: record.members,
@@ -306,16 +324,35 @@ export class RoomStore {
       artifactSummary: record.artifactSummary,
       activeTurn: record.activeTurn
     };
-    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
-    replaceFile(tmp, target);
+    this.trySaving(() => {
+      fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+      const text = JSON.stringify(payload);
+      saveFile(target, text);
+      if (Date.now() - (this.backedUp.get(id) ?? 0) < BACKUP_EVERY_MS) return;
+      this.backedUp.set(id, Date.now());
+      saveFile(`${target}.bak`, text);
+    });
+  }
+
+  /** The team can go on working without a disk. Whatever is saved next has everything again. */
+  private trySaving(save: () => void): void {
+    try {
+      save();
+      if (this.failing) console.error("  Saving works again.");
+      this.failing = false;
+    } catch (err) {
+      if (!this.failing) console.error(`  Couldn't save the project (${err instanceof Error ? err.message : String(err)}). Is the disk full? Keep this window open: it goes on without saving.`);
+      this.failing = true;
+    }
   }
 
   private appendMessageToDisk(roomId: string, message: Message): void {
     if (!this.dataDir) return;
     const dir = this.roomDir(roomId);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const msgFile = path.join(dir, "messages.jsonl");
-    fs.appendFileSync(msgFile, `${JSON.stringify(message)}\n`, { encoding: "utf8", mode: 0o600 });
+    this.trySaving(() => {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.appendFileSync(path.join(dir, "messages.jsonl"), `${JSON.stringify(message)}\n`, { encoding: "utf8", mode: 0o600 });
+    });
   }
 
   private requireRecord(roomId: string): InMemoryRoomRecord {
@@ -393,6 +430,10 @@ export class RoomStore {
     this.rooms.set(id, record);
     this.persistState(record);
     return room;
+  }
+
+  has(roomId: string): boolean {
+    return this.rooms.has(roomId);
   }
 
   getRoom(roomId: string): Room {

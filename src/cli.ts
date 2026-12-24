@@ -133,6 +133,12 @@ function getIntFlag(parsed: ParsedArgs, name: string, fallback: number): number 
   return n;
 }
 
+function getPort(parsed: ParsedArgs): number {
+  const port = getIntFlag(parsed, "port", 4317);
+  if (port > 65_535) throw new Error(`--port needs a number up to 65535, not ${port}.`);
+  return port;
+}
+
 function defaultServerUrl(parsed: ParsedArgs): string {
   return getFlag(parsed, "server") ?? process.env.MULTIPLAYER_SERVER ?? "http://127.0.0.1:4317";
 }
@@ -255,6 +261,19 @@ FOR SCRIPTS AND YOUR OWN SERVER
 }
 
 /** Opens the app in the latest project, or in the given folder. */
+/** A team depends on this window, so one surprise doesn't end it for everybody. */
+function keepGoing(): void {
+  const said = new Set<string>();
+  const carryOn = (err: unknown) => {
+    const why = err instanceof Error ? err.message : String(err);
+    if (said.has(why)) return;
+    said.add(why);
+    console.error(`  Something went wrong, but Multiplayer goes on: ${why}`);
+  };
+  process.on("uncaughtException", carryOn);
+  process.on("unhandledRejection", carryOn);
+}
+
 async function cmdApp(parsed: ParsedArgs, invite?: string): Promise<void> {
   const folder = getFlag(parsed, "project") ?? parsed.positionals[0];
   const dataDir = defaultDataDir(parsed);
@@ -280,7 +299,7 @@ async function cmdApp(parsed: ParsedArgs, invite?: string): Promise<void> {
   }
 
   const app = await MultiplayerApp.start({
-    port: getIntFlag(parsed, "port", 4317),
+    port: getPort(parsed),
     dataDir,
     localOnly: parsed.booleans.has("local"),
     hideChanges: parsed.booleans.has("hide-changes"),
@@ -312,7 +331,7 @@ async function cmdApp(parsed: ParsedArgs, invite?: string): Promise<void> {
     };
     process.on("SIGINT", stop);
     process.on("SIGTERM", stop);
-    if (process.platform === "win32") process.on("SIGHUP", stop); // the window was closed
+    process.on("SIGHUP", stop); // the window was closed
   });
 
   try {
@@ -326,6 +345,7 @@ async function cmdApp(parsed: ParsedArgs, invite?: string): Promise<void> {
     out("Leave this window open while you work. Press Ctrl+C to stop.");
     out();
     keepAwake();
+    keepGoing();
     show(url);
   } catch (err) {
     await app.close();

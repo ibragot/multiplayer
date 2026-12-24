@@ -924,6 +924,11 @@ a.btn {
   min-height: 24px;
 }
 
+.earlier {
+  display: block;
+  margin: 0 auto 16px;
+}
+
 .entry .more {
   grid-column: 2;
   justify-self: start;

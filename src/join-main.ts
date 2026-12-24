@@ -5,8 +5,9 @@ import path from "node:path";
 import { AgentWorker, AgentWorkerOptions } from "./agent-worker.js";
 import { boardDir } from "./board.js";
 import { readChanges } from "./changes.js";
-import { ClientError, RoomClient } from "./client.js";
+import { ClientError, RoomClient, getThrough } from "./client.js";
 import { cleanLine } from "./protocol.js";
+import { saveFile } from "./save.js";
 import { checkT3 } from "./t3-driver.js";
 import { detectT3Theme } from "./t3-theme.js";
 import { detectUserFirstName, keepAwake, openBrowser } from "./tunnel.js";
@@ -58,7 +59,7 @@ function saveKey(roomId: string, saved: SavedKey): void {
   try {
     const file = KEYS_FILE();
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(file, JSON.stringify({ ...savedKeys(), [roomId]: saved }, null, 2), { mode: 0o600 });
+    saveFile(file, JSON.stringify({ ...savedKeys(), [roomId]: saved }, null, 2));
   } catch {
     // They'd have to ask again next time.
   }
@@ -74,7 +75,7 @@ async function isSameHost(client: RoomClient, roomId: string, key: string): Prom
   const nonce = crypto.randomBytes(24).toString("base64url");
   const known = sha256(key); // what a host keeps of a key
   const expected = crypto.createHmac("sha256", known).update(`${nonce}\n${client.serverUrl}`).digest("base64url");
-  return (await client.proveKey(roomId, sha256(known), nonce).catch(() => "")) === expected;
+  return (await getThrough(() => client.proveKey(roomId, sha256(known), nonce), { forMs: 3000 }).catch(() => "")) === expected;
 }
 
 export interface WaitOptions {
@@ -91,7 +92,7 @@ export async function getIn(
   userName: string,
   { onWaiting, signal, pollMs = 1500 }: WaitOptions = {}
 ): Promise<{ client: RoomClient; key?: string; name: string; roomName: string }> {
-  const { role, name, roomName } = await client.getAccess(roomId);
+  const { role, name, roomName } = await getThrough(() => client.getAccess(roomId), { forMs: 3000 });
   if (role === "watcher") throw new Error("this link is only for watching. Ask your teammate for the invite.");
   if (role !== "invited") return { client, name: name ?? userName, roomName };
 
@@ -99,14 +100,16 @@ export async function getIn(
   const saved = typeof found === "string" ? { key: found } : found;
   if (saved && (saved.from === client.serverUrl || (await isSameHost(client, roomId, saved.key)))) {
     const mine = client.withToken(saved.key);
-    const access = await mine.getAccess(roomId).catch(() => null);
+    const access = await getThrough(() => mine.getAccess(roomId), { forMs: 3000 }).catch(() => null);
     if (access?.role === "member") {
       saveKey(roomId, { key: saved.key, from: client.serverUrl });
       return { client: mine, key: saved.key, name: access.name ?? userName, roomName };
     }
   }
 
-  let { key } = await client.requestAccess(roomId, userName);
+  // One that got through without us hearing back is dropped, because nobody asks after it.
+  const ask = () => getThrough(() => client.requestAccess(roomId, userName), { forMs: 15_000 });
+  let { key } = await ask();
   onWaiting?.(userName);
   for (;;) {
     await new Promise((resolve) => setTimeout(resolve, pollMs));
@@ -118,7 +121,7 @@ export async function getIn(
     } catch (err) {
       if (!(err instanceof ClientError)) continue; // the connection dropped; the host may be back in a moment
       // The host restarted meanwhile, which forgets who was waiting.
-      if (err.statusCode === 401) ({ key } = await client.requestAccess(roomId, userName));
+      if (err.statusCode === 401) ({ key } = await ask());
       continue;
     }
     if (access.role === "declined") throw new Error("the host didn't let you in.");

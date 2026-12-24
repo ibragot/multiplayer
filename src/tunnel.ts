@@ -5,6 +5,8 @@ import os from "node:os";
 export interface Tunnel {
   /** Its address, once that can be opened. Null if there won't be one. */
   ready: Promise<string | null>;
+  /** Resolves when an address that worked has stopped working for good. */
+  gone?: Promise<void>;
   close(): Promise<void>;
 }
 
@@ -90,33 +92,47 @@ export async function isTunnelOpen(host: string): Promise<boolean> {
   return (await Promise.all(Array.from({ length: 4 }, () => answersFor(host)))).every(Boolean);
 }
 
-function answersFor(host: string, edge = "trycloudflare.com"): Promise<boolean> {
+/** Null if Cloudflare can't be asked, such as while this computer is offline. */
+function answersFor(host: string, edge = "trycloudflare.com"): Promise<boolean | null> {
   return new Promise((resolve) => {
     const req = https.get({ host: edge, servername: host, path: "/health", headers: { host }, agent: false, timeout: 4000 }, (res) => {
       res.resume();
       resolve((res.statusCode ?? 500) < 500); // 530 until it exists
     });
     req.on("timeout", () => req.destroy());
-    req.on("error", () => resolve(false));
+    req.on("error", () => resolve(null));
   });
 }
 
 /** How often in a row an address has to work before anyone gets it. */
 const STEADY = 5;
+/** And how often in a row Cloudflare has to say it's gone before there is a new one, which nobody has yet. */
+const GONE = 5;
 
 /**
  * Asks cloudflared for an address that works from anywhere. It is named within seconds, but Cloudflare
  * can take many minutes before it works everywhere, so `ready` waits until it has worked a few times in
  * a row. Null if cloudflared isn't installed.
  */
-export function startTunnel(localUrl: string, options: { isOpen?: (host: string) => Promise<boolean>; nameTimeoutMs?: number; pollMs?: number } = {}): Tunnel | null {
-  const { isOpen = isTunnelOpen, nameTimeoutMs = 30_000, pollMs = 1000 } = options;
+export function startTunnel(localUrl: string, options: {
+  isOpen?: (host: string) => Promise<boolean>;
+  /** Null if nobody can tell. */
+  stillOpen?: (host: string) => Promise<boolean | null>;
+  nameTimeoutMs?: number;
+  pollMs?: number;
+  checkMs?: number;
+} = {}): Tunnel | null {
+  const { isOpen = isTunnelOpen, stillOpen = answersFor, nameTimeoutMs = 30_000, pollMs = 1000, checkMs = 30_000 } = options;
   if (!isCommandAvailable("cloudflared")) return null;
   const child = spawn("cloudflared", ["tunnel", "--url", localUrl, "--no-autoupdate"], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  // The address must not outlive this program, however it stops.
+  const endToo = () => void child.kill("SIGKILL");
+  process.once("exit", endToo);
   let ended = false;
   const end = new Promise<void>((resolve) => {
     const done = () => {
       ended = true;
+      process.off("exit", endToo);
       resolve();
     };
     child.once("error", done);
@@ -156,5 +172,19 @@ export function startTunnel(localUrl: string, options: { isOpen?: (host: string)
     return null;
   });
 
-  return { ready, close };
+  // cloudflared can stop, or go on running with an address Cloudflare forgot while the computer slept.
+  const gone = ready.then(async (url) => {
+    let failed = 0;
+    while (url && !ended && failed < GONE) {
+      let timer!: NodeJS.Timeout;
+      await Promise.race([end, new Promise((r) => (timer = setTimeout(r, checkMs)).unref())]);
+      clearTimeout(timer);
+      if (ended) break;
+      const open = await stillOpen(new URL(url).hostname);
+      failed = open === false ? failed + 1 : open ? 0 : failed;
+    }
+    await close();
+  });
+
+  return { ready, gone, close };
 }

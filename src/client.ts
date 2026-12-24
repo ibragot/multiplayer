@@ -40,6 +40,9 @@ export class ClientError extends Error {
   }
 }
 
+/** Longer than any answer takes. Without it, a request on a connection that went quiet would wait for minutes. */
+const REQUEST_TIMEOUT_MS = 90_000;
+
 export interface RoomClientOptions {
   serverUrl: string;
   token?: string;
@@ -58,8 +61,30 @@ export interface SubscribeOptions {
   reconnect?: boolean;
   onOpen?: () => void;
   /** Too much was missed to replay it: fetch a fresh snapshot. */
-  onReset?: () => void;
+  onReset?: () => void | Promise<void>;
   onError?: (err: Error) => void;
+}
+
+/**
+ * Tries until it gets through, or until the project itself says no. What it sends must be fine to
+ * arrive twice, because an answer can get lost as well.
+ */
+export async function getThrough<T>(
+  send: () => Promise<T>,
+  { forMs, stopped, onRetry }: { forMs: number; stopped?: () => boolean; onRetry?: (err: unknown) => void }
+): Promise<T> {
+  const giveUpAt = Date.now() + forMs;
+  for (let waitMs = 500; ; waitMs = Math.min(waitMs * 2, 5000)) {
+    try {
+      return await send();
+    } catch (err) {
+      const refused = err instanceof ClientError && err.statusCode < 500;
+      if (refused || stopped?.() || Date.now() + waitMs > giveUpAt) throw err;
+      onRetry?.(err);
+    }
+    await new Promise((r) => setTimeout(r, waitMs));
+    if (stopped?.()) throw new Error("stopped before it got through");
+  }
 }
 
 export class RoomClient {
@@ -87,7 +112,7 @@ export class RoomClient {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal
+      signal: signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS)
     });
 
     const text = await res.text();
@@ -377,7 +402,7 @@ export class RoomClient {
           if (abort.signal.aborted) return;
           opened();
           after = news.lastEventId;
-          if (news.reset) opts.onReset?.();
+          if (news.reset) await opts.onReset?.();
           for (const event of news.events) onEvent(event);
           continue;
         } catch (err) {

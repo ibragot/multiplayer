@@ -364,14 +364,19 @@ describe("The command a teammate pastes", () => {
         cwd: dir,
         env: { ...process.env, T3_BIN: bin, MULTIPLAYER_USER: "Leo", MULTIPLAYER_KEYS_FILE: path.join(dir, "keys.json") }
       });
-      const said = { out: "", exited: false };
+      const said = { out: "", exited: false, how: "" };
       child.stdout.on("data", (d) => (said.out += d));
       child.stderr.on("data", (d) => (said.out += d));
-      child.on("close", () => (said.exited = true));
+      child.on("close", (code, signal) => {
+        said.exited = true;
+        said.how = String(signal ?? code);
+      });
       child.stdin.end(script);
       cleanup.push(() => child.kill("SIGKILL"));
       return { child, said };
     };
+    const joins = ({ said }: ReturnType<typeof run>) =>
+      waitFor(online).catch(() => assert.fail(`${said.exited ? `It stopped (${said.how})` : "It's stuck"} after saying: ${said.out.replace(/token=[^&\s]+/g, "token")}`));
     const online = async () => (await host.getSnapshot(room.id)).participants.some((p) => p.name === "Leo's AI" && p.status !== "offline");
 
     const first = run();
@@ -380,7 +385,7 @@ describe("The command a teammate pastes", () => {
     await waitFor(() => /Asked the host to let you in as Leo/.test(first.said.out));
     assert.equal(await online(), false);
     await host.answerRequest(room.id, access!.requests![0]!.id, true);
-    await waitFor(online);
+    await joins(first);
     await waitFor(() => /Your page/.test(first.said.out));
     assert.ok(!first.said.out.includes(inviteToken!));
     first.child.kill("SIGINT");
@@ -389,7 +394,7 @@ describe("The command a teammate pastes", () => {
     await waitFor(async () => !(await online()), process.platform === "win32" ? 45_000 : undefined);
 
     const second = run();
-    await waitFor(online);
+    await joins(second);
     assert.doesNotMatch(second.said.out, /Asked the host/);
   });
 

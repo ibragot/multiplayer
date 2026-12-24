@@ -4,6 +4,8 @@ import http, { IncomingMessage, ServerResponse } from "node:http";
 import { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { gzip } from "node:zlib";
 import {
   AccessInfo,
   CreateClaimRequest,
@@ -88,6 +90,8 @@ interface RoomRuntime {
   goneTimers: Map<string, NodeJS.Timeout>;
   /** What each AI changed, per file. Only kept while the server runs. */
   patches: Map<string, Record<string, string>>;
+  /** Answers to what may be sent again because the connection dropped, by its id. */
+  answered: Map<string, unknown>;
 }
 
 /** Turns the AIs may take before pausing so a person can check in. */
@@ -96,7 +100,7 @@ const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_EVENT_LOG = 500;
 /** Tools rewrite these, so two people changing them is normal. */
 const GENERATED_FILE = /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|[^/]+\.lockb?|pnpm-lock\.yaml|go\.sum|\.DS_Store)$/;
-export const SERVER_VERSION = "0.4.4"; // same as package.json
+export const SERVER_VERSION = "0.4.5"; // same as package.json
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -152,14 +156,28 @@ function setSecurityHeaders(res: ServerResponse): void {
   res.setHeader("Content-Security-Policy", PAGE_POLICY);
 }
 
-function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
-  const payload = JSON.stringify(body);
-  res.writeHead(statusCode, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Content-Length": Buffer.byteLength(payload),
-    "Cache-Control": "no-store"
+const compress = promisify(gzip);
+/** Smaller answers aren't worth the work. */
+const COMPRESS_FROM = 4096;
+
+/** A project with a long history is megabytes, which is slow over a hackathon's Wi-Fi. This computer's own page gets it as it is. */
+function send(res: ServerResponse, statusCode: number, headers: Record<string, string>, body: Buffer): void {
+  const { req } = res;
+  const plainly = body.length < COMPRESS_FROM || !/\bgzip\b/.test(String(req.headers["accept-encoding"] ?? "")) || (isLoopback(req.socket.remoteAddress) && !viaProxy(req));
+  if (plainly) {
+    res.writeHead(statusCode, { ...headers, "Content-Length": body.length });
+    res.end(body);
+    return;
+  }
+  void compress(body, { level: 4 }).then((small) => {
+    if (res.destroyed) return;
+    res.writeHead(statusCode, { ...headers, "Content-Encoding": "gzip", Vary: "Accept-Encoding", "Content-Length": small.length });
+    res.end(small);
   });
-  res.end(payload);
+}
+
+function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+  send(res, statusCode, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }, Buffer.from(JSON.stringify(body)));
 }
 
 /* ---------- Who may see and do what ---------- */
@@ -241,7 +259,7 @@ const TEXT_LIMITS: Record<string, number> = {
     ["name", "role", "ownerName", "machine", "provider", "kind", "mode", "turnPolicy", "status", "assigneeName", "participantName"].map((k) => [k, 200])
   ),
   ...Object.fromEntries(
-    ["participantId", "senderId", "assigneeId", "assignedById", "requestedById", "ownerId", "agentId", "leadParticipantId"].map((k) => [k, 100])
+    ["participantId", "onceId", "senderId", "assigneeId", "assignedById", "requestedById", "ownerId", "agentId", "leadParticipantId"].map((k) => [k, 100])
   )
 };
 const ONE_LINE = new Set(["name", "ownerName", "machine", "role", "assigneeName", "participantName", "target"]);
@@ -277,10 +295,12 @@ function isLoopback(address: string | undefined): boolean {
   return address === "::1" || /^(?:::ffff:)?127\./.test(address ?? "");
 }
 
+const viaProxy = (req: IncomingMessage) => req.headers["x-forwarded-for"] !== undefined || req.headers["cf-connecting-ip"] !== undefined;
+
 /** A page on this computer, rather than one that came in through the Wi-Fi or a tunnel. */
 function isOwnPage(req: IncomingMessage, url: URL): boolean {
   const local = ["127.0.0.1", "localhost"].includes(url.hostname) && isLoopback(req.socket.remoteAddress);
-  return local && req.headers["x-forwarded-for"] === undefined && req.headers["cf-connecting-ip"] === undefined;
+  return local && !viaProxy(req);
 }
 
 function extractToken(req: IncomingMessage, url: URL): string | undefined {
@@ -336,13 +356,7 @@ export class RoomServer {
     }
     const ext = path.extname(filePath).toLowerCase();
     const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
-    const data = fs.readFileSync(filePath);
-    res.writeHead(200, {
-      "Content-Type": contentType,
-      "Content-Length": data.length,
-      "Cache-Control": "no-cache"
-    });
-    res.end(data);
+    send(res, 200, { "Content-Type": contentType, "Cache-Control": "no-cache" }, fs.readFileSync(filePath));
     return true;
   }
 
@@ -377,7 +391,8 @@ export class RoomServer {
         reportTimer: null,
         answering: null,
         goneTimers: new Map(),
-        patches: new Map()
+        patches: new Map(),
+        answered: new Map()
       };
       this.runtimes.set(roomId, rt);
     }
@@ -434,6 +449,11 @@ export class RoomServer {
       info.members = this.store.getMembers(roomId);
     }
     return info;
+  }
+
+  /** The project is on another address now, which its owner has to send around. */
+  tellNewLink(roomId: string): void {
+    if (this.store.has(roomId)) this.emit(roomId, "access.updated", { ...this.accessInfo(roomId, { role: "owner" }), newLink: true }, [undefined]);
   }
 
   private emitAccess(roomId: string): void {
@@ -507,6 +527,25 @@ export class RoomServer {
     }
 
     return event;
+  }
+
+  /** Sends the first answer again if this was sent before. */
+  private repeated(roomId: string, res: ServerResponse, onceId: string | undefined): boolean {
+    const answer = onceId && this.getRuntime(roomId).answered.get(onceId);
+    if (answer) sendJson(res, 200, answer);
+    return Boolean(answer);
+  }
+
+  private answerOnce(roomId: string, res: ServerResponse, onceId: string | undefined, answer: unknown): void {
+    this.remember(roomId, onceId, answer);
+    sendJson(res, 201, answer);
+  }
+
+  private remember(roomId: string, onceId: string | undefined, answer: unknown): void {
+    if (!onceId) return;
+    const { answered } = this.getRuntime(roomId);
+    answered.set(onceId, answer);
+    if (answered.size > 200) answered.delete(answered.keys().next().value!);
   }
 
   private emitArtifact(roomId: string): void {
@@ -1545,7 +1584,7 @@ export class RoomServer {
         afterSeq: Number.isFinite(afterSeq) ? afterSeq : undefined,
         limit: Number.isFinite(limit) ? limit : undefined
       });
-      sendJson(res, 200, snapshot);
+      sendJson(res, 200, { ...snapshot, lastEventId: String(this.getRuntime(roomId).eventSeq) });
       return;
     }
 
@@ -1583,11 +1622,15 @@ export class RoomServer {
     // POST /rooms/:id/join
     if (method === "POST" && sub === "join" && !subId) {
       const body = await readInput<JoinRoomRequest>(req);
+      const { answered } = this.getRuntime(roomId);
+      const before = body.onceId && answered.get(body.onceId);
+      if (typeof before === "string") body.participantId = before;
       const { participant, rejoined } = this.store.joinParticipant(
         roomId,
         body,
         access.role === "member" ? access.member : undefined
       );
+      this.remember(roomId, body.onceId, participant.id);
       this.emit(roomId, rejoined ? "participant.updated" : "participant.joined", participant);
       this.emitArtifact(roomId);
       // Tasks can be waiting for an AI by name before it is here.
@@ -1704,6 +1747,7 @@ export class RoomServer {
         throw new StoreError(404, `Participant not found in room: ${body.senderId}`);
       }
       this.mustBe(access, sender);
+      if (this.repeated(roomId, res, body.onceId)) return;
 
       const board = Boolean(body.board) && sender.kind === "agent";
       if (body.outOfTurn || board) {
@@ -1740,7 +1784,7 @@ export class RoomServer {
       this.emit(roomId, "message.created", message);
       if (sender.kind === "agent" && !body.outOfTurn && !board) this.settleTurn(roomId, sender.id);
       const turns = board ? this.scheduleBoardTurns(roomId, message, sender) : this.scheduleNextTurn(roomId, message, sender);
-      sendJson(res, 201, { message, assignedTurns: turns });
+      this.answerOnce(roomId, res, body.onceId, { message, assignedTurns: turns });
       return;
     }
 
@@ -1879,6 +1923,7 @@ export class RoomServer {
       if (access.role === "member" && sender.id !== tab.ownerId && sender.id !== tab.agentId) {
         throw new StoreError(403, "That chat belongs to someone else.");
       }
+      if (this.repeated(roomId, res, body.onceId)) return;
 
       const message = this.store.appendTabMessage(roomId, subId, {
         senderId: sender.id,
@@ -1921,7 +1966,7 @@ export class RoomServer {
         }
       }
 
-      sendJson(res, 201, { message, tabTurn });
+      this.answerOnce(roomId, res, body.onceId, { message, tabTurn });
       return;
     }
 
@@ -1974,7 +2019,7 @@ export class RoomServer {
   }
 
   private createHttpServer(): http.Server {
-    return http.createServer((req, res) => {
+    const server = http.createServer((req, res) => {
       this.handleRequest(req, res).catch((err: unknown) => {
         if (res.headersSent) {
           res.end();
@@ -1990,6 +2035,9 @@ export class RoomServer {
         }
       });
     });
+    // Closed any sooner, a connection can go just when cloudflared, which keeps them for 90 seconds, sends something.
+    server.keepAliveTimeout = 120_000;
+    return server;
   }
 
   async close(): Promise<void> {

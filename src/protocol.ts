@@ -53,6 +53,8 @@ export interface AccessInfo {
   watchToken?: string;
   /** Where teammates reach the project, if that differs from the address in use. */
   shareUrl?: string;
+  /** The address before that stopped working, so teammates need this one. */
+  newLink?: boolean;
   requests?: AccessRequest[];
   members?: Member[];
 }
@@ -295,6 +297,8 @@ export interface RoomSnapshot {
   artifact: ResponsibilityArtifact;
   messages: Message[];
   activeTurn: TurnAssignment | null;
+  /** Listen from here, so nothing that happens right after this is missed. */
+  lastEventId?: string;
 }
 
 export type RoomEventType =
@@ -363,6 +367,8 @@ export interface UpdateRoomRequest {
 }
 
 export interface JoinRoomRequest {
+  /** The same when it's sent again, so nobody is told that their own name is taken. */
+  onceId?: string;
   participantId?: string;
   name: string;
   kind: ParticipantKind;
@@ -417,6 +423,8 @@ export interface PostTabMessageRequest {
   threadId?: string;
   latencyMs?: number;
   error?: boolean;
+  /** Sent again with the same id, after the connection dropped, it still counts once. */
+  onceId?: string;
 }
 
 export interface JoinRoomResponse {
@@ -445,6 +453,8 @@ export interface PostMessageRequest {
   outOfTurn?: boolean;
   /** Said while working. Reaches everyone, but only wakes the AIs it names. */
   board?: boolean;
+  /** Sent again with the same id, after the connection dropped, it still counts once. */
+  onceId?: string;
 }
 
 export interface CreateClaimRequest {

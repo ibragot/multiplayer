@@ -11,6 +11,7 @@ import { connectToTeam } from "./join-main.js";
 import { LocalProject, ProjectError, createProject, expandHome, isFolder, listFolders, listProjects, projectAt } from "./projects.js";
 import { RoomMode, TurnPolicy, defaultRules } from "./protocol.js";
 import { RoomServer, SERVER_VERSION, TURN_BATCH } from "./server.js";
+import { saveFile } from "./save.js";
 import { StoreError } from "./store.js";
 import { checkT3, t3Problem } from "./t3-driver.js";
 import { detectT3Theme } from "./t3-theme.js";
@@ -93,6 +94,8 @@ export interface Invite {
   failed?: boolean;
 }
 
+/** How long to wait between tries for a new link after the last one stopped working. */
+const NEW_LINK_RETRY_MS = 30_000;
 /** After this long, clicking Invite again asks Cloudflare again. */
 const TUNNEL_RETRY_MS = 15_000;
 
@@ -177,7 +180,12 @@ export class MultiplayerApp {
   private remember(change: (memory: Memory) => void): void {
     change(this.memory);
     const { dataDir } = this.options;
-    if (dataDir && this.alone) fs.writeFileSync(memoryFile(dataDir), JSON.stringify(this.memory, null, 2), { mode: 0o600 });
+    if (!dataDir || !this.alone) return;
+    try {
+      saveFile(memoryFile(dataDir), JSON.stringify(this.memory, null, 2));
+    } catch (err) {
+      this.say(`Couldn't save your list of projects: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   /** The link to the app itself. */
@@ -199,14 +207,35 @@ export class MultiplayerApp {
       if (url) started.url = url;
       else started.failedAt = Date.now();
       this.openUp();
+      if (url) void started.gone?.then(() => this.replaceTunnel(started));
+      else if (this.lostLink) setTimeout(() => this.prepareInvites(), NEW_LINK_RETRY_MS).unref();
     });
   }
+
+  /** The link that worked is dead, so get another one before someone is sent it. */
+  private replaceTunnel(old: MultiplayerApp["tunnel"]): void {
+    if (this.closed || this.tunnel !== old) return;
+    this.tunnel = null;
+    if (this.server.shareUrl === old!.url) this.server.shareUrl = undefined;
+    if (this.shared) {
+      this.lostLink = true;
+      this.say("Cloudflare closed the link for your teammates. Getting a new one…");
+    }
+    this.prepareInvites();
+  }
+  private lostLink = false;
 
   /** Once someone is invited, teammates get the best address there is. */
   private openUp(): void {
     const { tunnel } = this;
-    if (this.shared && tunnel?.url) this.server.shareUrl = tunnel.url;
-    else if (this.shared && (!tunnel || tunnel.failedAt)) void this.shareOnWifi();
+    if (this.shared && tunnel?.url) {
+      this.server.shareUrl = tunnel.url;
+      if (this.lostLink) {
+        this.lostLink = false;
+        this.say("There's a new link. Click Invite and send it to your teammates, so they can get back in.");
+        for (const roomId of this.memory.shared) this.server.tellNewLink(roomId);
+      }
+    } else if (this.shared && (!tunnel || tunnel.failedAt)) void this.shareOnWifi();
   }
 
   private shareOnWifi(): Promise<Reach> {
@@ -576,7 +605,16 @@ function readMemory(dataDir?: string | null): Memory {
   const empty: Memory = { key: crypto.randomBytes(24).toString("base64url"), opened: {}, teams: [], shared: [] };
   if (!dataDir) return empty;
   try {
-    return { ...empty, ...(JSON.parse(fs.readFileSync(memoryFile(dataDir), "utf8")) as Partial<Memory>) };
+    const saved = JSON.parse(fs.readFileSync(memoryFile(dataDir), "utf8")) as Partial<Memory>;
+    const list = <T>(value: T[] | undefined, ok: (item: T) => boolean) => (Array.isArray(value) ? value.filter(ok) : []);
+    return {
+      key: typeof saved.key === "string" && saved.key.length >= 16 ? saved.key : empty.key,
+      userName: text(saved.userName) || undefined,
+      opened: saved.opened && typeof saved.opened === "object" && !Array.isArray(saved.opened) ? saved.opened : {},
+      teams: list(saved.teams, (t) => [t?.roomId, t?.serverUrl, t?.token, t?.folder, t?.title].every((v) => typeof v === "string")),
+      shared: list(saved.shared, (id) => typeof id === "string"),
+      wifi: saved.wifi === true || undefined
+    };
   } catch {
     return empty;
   }
