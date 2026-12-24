@@ -166,8 +166,8 @@ export class RoomClient {
   }
 
   /** Ask to be let in. The key works once the owner agrees. */
-  async requestAccess(roomId: string, name: string): Promise<{ key: string; name: string }> {
-    return this.request("POST", `/rooms/${encodeURIComponent(roomId)}/access`, { name });
+  async requestAccess(roomId: string, name: string, onceId?: string): Promise<{ key: string; name: string }> {
+    return this.request("POST", `/rooms/${encodeURIComponent(roomId)}/access`, { name, onceId });
   }
 
   /** Has the server show that it knows a key, so the key itself only goes where it came from. */

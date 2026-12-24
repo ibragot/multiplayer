@@ -92,7 +92,7 @@ export async function getIn(
   userName: string,
   { onWaiting, signal, pollMs = 1500 }: WaitOptions = {}
 ): Promise<{ client: RoomClient; key?: string; name: string; roomName: string }> {
-  const { role, name, roomName } = await getThrough(() => client.getAccess(roomId), { forMs: 3000 });
+  const { role, name, roomName } = await getThrough(() => client.getAccess(roomId), { forMs: 8000 });
   if (role === "watcher") throw new Error("this link is only for watching. Ask your teammate for the invite.");
   if (role !== "invited") return { client, name: name ?? userName, roomName };
 
@@ -100,15 +100,17 @@ export async function getIn(
   const saved = typeof found === "string" ? { key: found } : found;
   if (saved && (saved.from === client.serverUrl || (await isSameHost(client, roomId, saved.key)))) {
     const mine = client.withToken(saved.key);
-    const access = await getThrough(() => mine.getAccess(roomId), { forMs: 3000 }).catch(() => null);
+    const access = await getThrough(() => mine.getAccess(roomId), { forMs: 8000 }).catch(() => null);
     if (access?.role === "member") {
       saveKey(roomId, { key: saved.key, from: client.serverUrl });
       return { client: mine, key: saved.key, name: access.name ?? userName, roomName };
     }
   }
 
-  // One that got through without us hearing back is dropped, because nobody asks after it.
-  const ask = () => getThrough(() => client.requestAccess(roomId, userName), { forMs: 15_000 });
+  const ask = () => {
+    const onceId = crypto.randomUUID();
+    return getThrough(() => client.requestAccess(roomId, userName, onceId), { forMs: 15_000 });
+  };
   let { key } = await ask();
   onWaiting?.(userName);
   for (;;) {

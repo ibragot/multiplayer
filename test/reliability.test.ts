@@ -244,6 +244,63 @@ it("shares changes in any script without being too much for the host", async () 
   assert.ok(size > 300_000 && size < 900_000, String(size));
 });
 
+it("shows someone's own work next to downloads and huge files", async () => {
+  const project = tempDir();
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=a", "-c", "user.email=a@a", "-c", "commit.gpgsign=false", ...args], { cwd: project });
+  const write = (file: string, text: string) => {
+    fs.mkdirSync(path.dirname(path.join(project, file)), { recursive: true });
+    fs.writeFileSync(path.join(project, file), text);
+  };
+  git("init", "-q");
+  write("data.csv", "a,b,c,1234567890\n");
+  write("src/app.js", "old\n");
+  git("add", ".");
+  git("commit", "-qm", "Start");
+  // One line, so counting lines doesn't tell.
+  write("data.csv", "x".repeat(40 * 1024 * 1024));
+  write("src/app.js", "mine\n");
+  write("src/new.js", "mine too\n");
+  for (let i = 0; i < 400; i++) write(`web/node_modules/p${i}/index.js`, "theirs\n");
+  const changes = await readChanges(project);
+  assert.deepEqual(changes?.summary.files.map((f) => f.path), ["data.csv", "src/app.js", "src/new.js"]);
+  assert.deepEqual(Object.keys(changes.patches), ["src/app.js", "src/new.js"]);
+  assert.match(changes.patches["src/app.js"]!, /\+mine/);
+});
+
+it("gives an answer again only to who got it before, and nobody someone else's name", async () => {
+  const server = new RoomServer({ port: 0, dataDir: null });
+  const { url } = await server.listen();
+  try {
+    const { room, joinToken } = await new RoomClient({ serverUrl: url }).createRoom({ name: "A", task: "t", turnPolicy: "lead", mode: "code" });
+    const host = new RoomClient({ serverUrl: url, token: joinToken });
+    const letIn = async (name: string) => {
+      const { key } = await host.withToken(server.store.getRoom(room.id).inviteToken!).requestAccess(room.id, name);
+      await host.answerRequest(room.id, server.store.getRequests(room.id)[0]!.id, true);
+      const client = host.withToken(key);
+      return { client, id: (await client.joinRoom(room.id, { name, kind: "human" })).participant.id };
+    };
+    const invited = host.withToken(server.store.getRoom(room.id).inviteToken!);
+    const asked = await invited.requestAccess(room.id, "Omar", "0b7c4f1e-6a55-4c39-9d5e-8f1f2f1c9a10");
+    assert.deepEqual(await invited.requestAccess(room.id, "Omar", "0b7c4f1e-6a55-4c39-9d5e-8f1f2f1c9a10"), asked);
+    assert.notEqual((await invited.requestAccess(room.id, "Omar", "short")).key, (await invited.requestAccess(room.id, "Omar", "short")).key);
+    assert.equal(server.store.getRequests(room.id).length, 3);
+    for (const r of server.store.getRequests(room.id)) await host.answerRequest(room.id, r.id, false);
+
+    const omar = await letIn("Omar");
+    const eve = await letIn("Eve");
+    const first = await omar.client.postMessage(room.id, { senderId: omar.id, text: "from Omar", onceId: "same" });
+    const again = await omar.client.postMessage(room.id, { senderId: omar.id, text: "from Omar", onceId: "same" });
+    assert.equal(again.message.id, first.message.id);
+    assert.equal((await eve.client.postMessage(room.id, { senderId: eve.id, text: "from Eve", onceId: "same" })).message.text, "from Eve");
+
+    await omar.client.joinRoom(room.id, { name: "Omar's AI", kind: "agent" });
+    const mine = (await eve.client.joinRoom(room.id, { name: "Eve's AI", kind: "agent" })).participant;
+    await assert.rejects(eve.client.joinRoom(room.id, { participantId: mine.id, name: "omar's ai", kind: "agent" }), /Someone else here is called/);
+  } finally {
+    await server.close();
+  }
+});
+
 for (const lost of ["the question", "the answer"]) {
   it(`joins even if ${lost} gets lost on the way, and only once`, async () => {
     const server = new RoomServer({ port: 0, dataDir: null });

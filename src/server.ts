@@ -100,7 +100,7 @@ const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_EVENT_LOG = 500;
 /** Tools rewrite these, so two people changing them is normal. */
 const GENERATED_FILE = /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|[^/]+\.lockb?|pnpm-lock\.yaml|go\.sum|\.DS_Store)$/;
-export const SERVER_VERSION = "0.4.5"; // same as package.json
+export const SERVER_VERSION = "0.4.6"; // same as package.json
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -529,9 +529,11 @@ export class RoomServer {
     return event;
   }
 
-  /** Sends the first answer again if this was sent before. */
-  private repeated(roomId: string, res: ServerResponse, onceId: string | undefined): boolean {
-    const answer = onceId && this.getRuntime(roomId).answered.get(onceId);
+  /** Sends the first answer again if the same person sent this before. */
+  private repeated(roomId: string, res: ServerResponse, access: Access, body: { onceId?: string }): boolean {
+    // Someone else with the same one mustn't get to see that answer.
+    if (body.onceId) body.onceId = `${access.role === "member" ? access.member.id : access.role}:${body.onceId}`;
+    const answer = body.onceId && this.getRuntime(roomId).answered.get(body.onceId);
     if (answer) sendJson(res, 200, answer);
     return Boolean(answer);
   }
@@ -1532,9 +1534,16 @@ export class RoomServer {
       // POST /rooms/:id/access -> ask to be let in
       if (method === "POST" && !subId) {
         if (access.role !== "invited") throw new StoreError(409, "You already asked, or you're already in.");
-        const { key, request } = this.store.requestAccess(roomId, (await readInput<{ name?: string }>(req)).name);
+        const body = await readInput<{ name?: string; onceId?: string }>(req);
+        // Sent again because our answer got lost, so the host shouldn't see them twice. Too short, and others could guess it.
+        const onceId = body.onceId && body.onceId.length >= 32 ? `ask:${body.onceId}` : undefined;
+        const before = onceId && this.getRuntime(roomId).answered.get(onceId);
+        if (before) return sendJson(res, 200, before);
+        const { key, request } = this.store.requestAccess(roomId, body.name);
+        const answer = { key, name: request.name };
+        this.remember(roomId, onceId, answer);
         this.emitAccess(roomId);
-        sendJson(res, 201, { key, name: request.name });
+        sendJson(res, 201, answer);
         return;
       }
       // POST /rooms/:id/access/proof -> show a member that this is where their key is from, before they send it
@@ -1622,15 +1631,16 @@ export class RoomServer {
     // POST /rooms/:id/join
     if (method === "POST" && sub === "join" && !subId) {
       const body = await readInput<JoinRoomRequest>(req);
-      const { answered } = this.getRuntime(roomId);
-      const before = body.onceId && answered.get(body.onceId);
+      // Heard before, so it's the same one again.
+      const onceId = body.onceId && `join:${access.role === "member" ? access.member.id : access.role}:${body.onceId}`;
+      const before = onceId && this.getRuntime(roomId).answered.get(onceId);
       if (typeof before === "string") body.participantId = before;
       const { participant, rejoined } = this.store.joinParticipant(
         roomId,
         body,
         access.role === "member" ? access.member : undefined
       );
-      this.remember(roomId, body.onceId, participant.id);
+      this.remember(roomId, onceId, participant.id);
       this.emit(roomId, rejoined ? "participant.updated" : "participant.joined", participant);
       this.emitArtifact(roomId);
       // Tasks can be waiting for an AI by name before it is here.
@@ -1747,7 +1757,7 @@ export class RoomServer {
         throw new StoreError(404, `Participant not found in room: ${body.senderId}`);
       }
       this.mustBe(access, sender);
-      if (this.repeated(roomId, res, body.onceId)) return;
+      if (this.repeated(roomId, res, access, body)) return;
 
       const board = Boolean(body.board) && sender.kind === "agent";
       if (body.outOfTurn || board) {
@@ -1923,7 +1933,7 @@ export class RoomServer {
       if (access.role === "member" && sender.id !== tab.ownerId && sender.id !== tab.agentId) {
         throw new StoreError(403, "That chat belongs to someone else.");
       }
-      if (this.repeated(roomId, res, body.onceId)) return;
+      if (this.repeated(roomId, res, access, body)) return;
 
       const message = this.store.appendTabMessage(roomId, subId, {
         senderId: sender.id,

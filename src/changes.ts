@@ -15,6 +15,12 @@ const MAX_FILES = 300;
 const MAX_PATCH = 30_000;
 /** In bytes as they are sent, well under what the host takes. */
 const MAX_TOTAL = 600_000;
+/** When everything at once is too much, such as with a changed dataset, this many files are read one by one. */
+const MAX_ONE_BY_ONE = 40;
+/** Downloaded or generated, never someone's work. Without a .gitignore there are thousands, and nothing else would fit. */
+const NOT_WORK = ["node_modules", "bower_components", ".venv", "venv", "__pycache__", "site-packages", ".next", ".nuxt", ".svelte-kit", ".turbo", ".cache", ".parcel-cache", ".expo", ".gradle", "Pods", "DerivedData"]
+  .map((dir) => `:(exclude,glob)**/${dir}/**`)
+  .concat(":(exclude,glob)**/.DS_Store");
 /** Listed by name only: their contents never leave the machine. */
 const PRIVATE_FILE = new RegExp(
   [
@@ -81,24 +87,27 @@ export async function readChanges(project: string): Promise<LocalChanges | null>
   };
 
   const diff = ["diff", "--no-color", "--no-ext-diff", "--no-renames", "--relative"];
-  const numstat = (await git(project, [...diff, "--numstat", "-z", base.commit, "--"])) ?? "";
-  const whole = (await git(project, [...diff, "--src-prefix=a/", "--dst-prefix=b/", base.commit, "--"])) ?? "";
+  const numstat = (await git(project, [...diff, "--numstat", "-z", base.commit, "--", ".", ...NOT_WORK])) ?? "";
+  const patch = (...what: string[]) => git(project, [...diff, "--src-prefix=a/", "--dst-prefix=b/", base.commit, "--", ...what]);
+  const whole = await patch(".", ...NOT_WORK);
   const byFile = new Map<string, string>();
-  for (const part of whole.split(/^(?=diff --git )/m)) {
+  for (const part of (whole ?? "").split(/^(?=diff --git )/m)) {
     // Without renames both sides name the same file: "diff --git a/x b/x".
     const names = part.slice("diff --git a/".length, part.indexOf("\n"));
     byFile.set(names.slice(0, (names.length - " b/".length) / 2), part);
   }
+  let oneByOne = whole === null ? MAX_ONE_BY_ONE : 0;
   for (const row of numstat.split("\0")) {
     const match = row.match(/^(\d+|-)\t(\d+|-)\t([\s\S]+)$/);
     if (!match || files.length >= MAX_FILES) continue;
     const [, added, removed, file] = match as unknown as [string, string, string, string];
     files.push({ path: file, added: Number(added) || 0, removed: Number(removed) || 0 });
     if (added === "-" || PRIVATE_FILE.test(file)) continue;
-    keep(file, byFile.get(file));
+    if (Number(added) + Number(removed) > MAX_PATCH) continue;
+    keep(file, oneByOne-- > 0 ? ((await patch(`:(literal)${file}`)) ?? undefined) : byFile.get(file));
   }
 
-  const untracked = (await git(project, ["ls-files", "--others", "--exclude-standard", "-z"])) ?? "";
+  const untracked = (await git(project, ["ls-files", "--others", "--exclude-standard", "-z", "--", ".", ...NOT_WORK])) ?? "";
   for (const file of untracked.split("\0")) {
     if (!file || files.length >= MAX_FILES) continue;
     const entry: ChangedFile = { path: file, added: 0, removed: 0, isNew: true };

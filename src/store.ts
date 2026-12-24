@@ -677,6 +677,11 @@ export class RoomStore {
       ? record.participants.find((p) => p.id === input.participantId && (!member || p.memberId === member.id))
       : undefined;
 
+    // Coming back under someone else's name would make two of them.
+    if (existingById && record.participants.some((p) => p !== existingById && p.name.toLowerCase() === name.toLowerCase())) {
+      throw new StoreError(409, `Someone else here is called ${name}.`);
+    }
+
     const existing =
       existingById ?? record.participants.find((p) => p.name.toLowerCase() === name.toLowerCase());
     // The same person in a second browser is still the same person.
