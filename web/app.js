@@ -6,8 +6,14 @@ const STORAGE_LAYOUT = "multiplayer_layout_v1";
 const STORAGE_APP = "multiplayer_app_v1"; // key to the app on this computer
 const STORAGE_NOTIFY = "multiplayer_notify_v1";
 
-const narrow = window.matchMedia("(max-width: 1080px)");
-const phone = window.matchMedia("(max-width: 720px)");
+const STORAGE_PANEL = "multiplayer_panel_v1";
+const STORAGE_HINTS = "multiplayer_hints_v1"; // what the start link asked for, on its way to the panel
+
+/** This is the panel next to T3 Code: the same page, with only the team in it. */
+const PANEL = theme?.panel === true;
+const unlessPanel = (query) => (PANEL ? { matches: false, addEventListener() {} } : window.matchMedia(query));
+const narrow = unlessPanel("(max-width: 1080px)");
+const phone = unlessPanel("(max-width: 720px)");
 
 function load(key, fallback) {
   try {
@@ -63,6 +69,8 @@ const state = {
   confirmDelete: null,
   confirmRemove: null,
   newLink: false, // the invite link stopped working and there is another one
+  panel: { open: true, tab: "activity", ...(PANEL ? load(STORAGE_PANEL, {}) : {}) }, // next to T3 Code
+  tools: null, // whether other T3 Code chats can use the team's tools: { on, asked, possible }
   focus: null, // show only this AI in AI Activity
   expanded: new Set(), // long messages opened by the reader
   editingTask: null,
@@ -249,7 +257,7 @@ async function copyText(text, message) {
 
 /* ---------- Notifications ---------- */
 
-const canNotify = () => window.isSecureContext && "Notification" in window;
+const canNotify = () => !PANEL && window.isSecureContext && "Notification" in window;
 const notifyOn = () => canNotify() && load(STORAGE_NOTIFY, false) && Notification.permission === "granted";
 
 function notify(title, body, view) {
@@ -404,9 +412,119 @@ function syncTheme() {
   theme.setT3(getMyAgent()?.t3Theme);
 }
 
+/* ---------- Next to T3 Code ---------- */
+
+/** Only T3 Code's page on this computer can have this panel in it; the server sees to that. */
+const tellPage = (message) => PANEL && window.parent.postMessage(message, "*");
+
+function applyPanel() {
+  const { open, tab } = state.panel;
+  const covering = document.querySelector("dialog[open]") !== null;
+  document.documentElement.dataset.panel = open ? "open" : "closed";
+  document.body.dataset.tab = tab;
+  for (const btn of document.querySelectorAll("[data-panel-tab]")) btn.setAttribute("aria-selected", String(btn.dataset.panelTab === tab));
+  $("right-panel-artifact").hidden = tab !== "artifact";
+  $("right-panel-team").hidden = tab !== "team";
+  $("btn-toggle-right").title = "Hide your team";
+  $("btn-toggle-right").setAttribute("aria-label", "Hide your team");
+  tellPage({ type: "size", open, covering });
+}
+
+function setPanel(patch) {
+  Object.assign(state.panel, patch);
+  save(STORAGE_PANEL, state.panel);
+  applyPanel();
+  if (state.room) render(true);
+}
+
+/** The way to a chat inside T3 Code, from its link. */
+const chatPath = (threadUrl) => String(threadUrl ?? "").match(/\/([\w-]+\/[\w:.%-]+)\/?(?:[?#].*)?$/)?.[1];
+
+/** The chat this person's AI does its work for the team in, right there in T3 Code. */
+function openThread(threadUrl) {
+  const path = chatPath(threadUrl);
+  if (path) tellPage({ type: "open", path: `/${path}` });
+}
+
+/** The panel is about the project of the chat that's open, if that's one of Multiplayer's. */
+async function followChat({ path, project }) {
+  const thread = path.match(/^\/(?!draft\/)[\w-]+\/([\w:.%-]+)$/)?.[1];
+  const about = project ? { project } : thread ? { thread: decodeURIComponent(thread) } : null;
+  state.chat = about;
+  // Whoever asked for a project gets it, whatever empty chat T3 Code happens to start on.
+  if (project && state.asked) {
+    state.askedAt ??= path;
+    if (state.askedAt === path) return;
+  }
+  if (!about || !state.app) return;
+  const { key, title, known } = await appApi("GET", `at?${new URLSearchParams(about)}`);
+  if (known && state.chat === about && key !== state.projectKey) await openProject(key, title);
+}
+
+function bindPanel() {
+  window.addEventListener("message", ({ source, data }) => {
+    if (source !== window.parent || !data) return;
+    if (data.type === "look") theme.setLook({ dark: data.dark, colours: data.colours, font: data.font, size: data.size });
+    else if (data.type === "at") {
+      state.at = { path: String(data.path), project: data.project };
+      if (data.signIn) void signIn();
+      void followChat(state.at).catch(() => {});
+    }
+  });
+  $("rail").addEventListener("click", () => setPanel({ open: true }));
+  $("btn-panel-add").addEventListener("click", () => openPicker("add"));
+  $("view-tabs").addEventListener("click", (e) => {
+    const tab = e.target.closest("[data-panel-tab]")?.dataset.panelTab;
+    if (tab) setPanel({ tab });
+  });
+  // Links to a chat open it here instead of in another tab.
+  document.addEventListener("click", (e) => {
+    const link = e.target.closest("a[data-thread]");
+    if (!link) return;
+    e.preventDefault();
+    openThread(link.href);
+  });
+  const watch = new MutationObserver(applyPanel);
+  for (const dialog of document.querySelectorAll("dialog")) watch.observe(dialog, { attributes: true, attributeFilter: ["open"] });
+  applyPanel();
+  tellPage({ type: "ready" });
+}
+
+/** T3 Code asks for a code, for example after it was reinstalled. It's this person's own computer, so get one. */
+async function signIn() {
+  if (Date.now() - (state.signedInAt ?? 0) < 60_000) return;
+  state.signedInAt = Date.now();
+  const { url } = await appApi("GET", "t3").catch(() => ({}));
+  const token = url && new URLSearchParams(new URL(url).hash.slice(1)).get("token");
+  if (token) tellPage({ type: "sign-in", token });
+}
+
+/** What the closed panel shows: who is there, and whether something needs an answer. */
+function renderRail() {
+  const waiting = waitingCount();
+  $("rail-count").hidden = waiting === 0;
+  $("rail-count").textContent = waiting;
+  setHtml(
+    $("rail-team"),
+    onlineAgents()
+      .slice(0, 8)
+      .map((a) => `<span class="rail-person">${avatar(ownerOf(a))}<span class="dot" data-status="${isBusy(a) ? "thinking" : "online"}"></span></span>`)
+      .join("")
+  );
+  tellPage({ type: "waiting", count: waiting });
+}
+
+async function setTools(on) {
+  state.tools = await appApi("POST", "tools", { on });
+  if (on) showToast("Done. New chats in T3 Code know your team now.");
+  renderAttention();
+  renderSettings();
+}
+
 /* ---------- Layout ---------- */
 
 function applyLayout() {
+  if (PANEL) return applyPanel();
   const { left, right, panel } = state.layout;
   $("left-sidebar").classList.toggle("collapsed", !left);
   $("btn-toggle-left").hidden = left && !phone.matches;
@@ -483,6 +601,7 @@ function render(forceScroll = false) {
   renderLeftNav();
   renderArtifact();
   renderTeam();
+  if (PANEL) renderRail();
   if (state.activeView === "activity") renderActivity(forceScroll);
   else renderChat(forceScroll);
   tick();
@@ -514,7 +633,7 @@ function setActiveView(viewId) {
   const input = $("tab-composer-input");
   if (state.activeView !== "activity") state.drafts.set(state.activeView, input.value);
   state.activeView = viewId;
-  save(`multiplayer_view_${state.roomId}`, viewId);
+  if (!PANEL) save(`multiplayer_view_${state.roomId}`, viewId);
   state.unread.delete(viewId);
   state.confirmDelete = null;
   closeMentions();
@@ -547,6 +666,7 @@ function renderTopbar() {
   const threadUrl = tab ? tab.agentId === mine?.id && tab.threadUrl : mine?.threadUrl;
   thread.hidden = !threadUrl;
   if (threadUrl) thread.href = threadUrl;
+  if (PANEL) Object.assign(thread, { title: "Open your AI's work for the team" }).dataset.thread = "";
 
   const paused = state.room.status === "paused";
   const pause = $("btn-pause");
@@ -555,9 +675,11 @@ function renderTopbar() {
   pause.title = paused ? "Let the AIs carry on" : "Stop handing out new work. AIs finish what they're on.";
   setHtml(pause, `${icon(paused ? "play" : "pause")}<span>${paused ? "Resume" : "Pause"}</span>`);
 
-  const waiting = state.unread.size + (state.access.requests?.length || 0) + myAsks().length + (myQuestion() ? 1 : 0);
+  const waiting = waitingCount();
   document.title = `${waiting ? `(${waiting}) ` : ""}${name} · Multiplayer`;
 }
+
+const waitingCount = () => state.unread.size + (state.access.requests?.length || 0) + myAsks().length + (myQuestion() ? 1 : 0);
 
 /** One line under the top bar for the thing that needs this person now. */
 function renderAttention() {
@@ -581,8 +703,8 @@ function renderAttention() {
       <button class="btn btn-primary btn-sm" type="button" data-copy-invite>Copy invite</button>`;
   } else if (question) {
     html = `
-      <p><strong>Your AI has a question.</strong> It carries on once you answer in T3 Code.</p>
-      ${/^https:\/\//.test(question.threadUrl) ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(question.threadUrl)}" target="_blank" rel="noopener noreferrer">Answer in T3 Code</a>` : ""}`;
+      <p><strong>Your AI has a question.</strong> It carries on once you answer${PANEL ? "" : " in T3 Code"}.</p>
+      ${/^https:\/\//.test(question.threadUrl) ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(question.threadUrl)}" target="_blank" rel="noopener noreferrer" ${PANEL ? "data-thread" : ""}>${PANEL ? "Answer" : "Answer in T3 Code"}</a>` : ""}`;
   } else if (ask) {
     const news = ask.kind === "news";
     // One teammate's answer fits here. News from several is for the activity feed.
@@ -607,6 +729,14 @@ function renderAttention() {
     html = `
       <p><strong>Your AI is disconnected.</strong> Run the command again in your project folder to bring it back.</p>
       <button class="btn btn-quiet btn-sm" type="button" data-copy-oneliner>Copy command</button>`;
+  }
+  const offer = !html && PANEL && state.tools?.possible && !state.tools.on && !state.tools.asked;
+  el.classList.toggle("offer", offer);
+  if (offer) {
+    html = `
+      <p><strong>Let your chats use the team?</strong> Then you can ask any chat who does what, or have it hand out tasks. This adds tools called “multiplayer” to T3 Code's settings.</p>
+      <button class="btn btn-quiet btn-sm" type="button" data-tools="off">No thanks</button>
+      <button class="btn btn-primary btn-sm" type="button" data-tools="on">Allow</button>`;
   }
   el.hidden = !html;
   setHtml(el, html);
@@ -823,14 +953,16 @@ function renderActivity(forceScroll = false) {
 
   if (state.messages.size === 0 && !focus) {
     $("paused-banner").hidden = true;
-    const text = isWatching()
+    const text = PANEL && onlineAgents().length
+      ? "Chat with your AI as always. What the team's AIs say to each other and finish shows up here."
+      : isWatching()
       ? "When the team's AIs talk to each other or finish something, it shows up here."
       : onlineAgents().length
       ? "Tell your AI what you're building. The AIs talk to each other here while they work, and everyone can follow along."
       : "Once AIs are connected and working, everyone can follow along here.";
     fillFeed(
       $("activity-feed"),
-      `<div class="empty"><h2>Nothing here yet</h2><p>${text}</p>${isWatching() ? "" : `<div class="suggestions"><button class="btn btn-quiet" type="button" data-open-chat>Open my chat</button></div>`}</div>`
+      `<div class="empty"><h2>Nothing here yet</h2><p>${text}</p>${isWatching() || PANEL ? "" : `<div class="suggestions"><button class="btn btn-quiet" type="button" data-open-chat>Open my chat</button></div>`}</div>`
     );
     return;
   }
@@ -884,7 +1016,7 @@ function renderPaused() {
         ? "The AIs are paused."
         : "There are tasks left, but nobody is working on them.";
   $("btn-resume").textContent = finished ? "Keep going" : paused ? "Resume" : "Ask the lead to continue";
-  $("btn-open-chat").hidden = !finished;
+  $("btn-open-chat").hidden = !finished || PANEL;
   $("btn-resume").className = `btn btn-sm ${finished ? "btn-quiet" : "btn-primary"}`;
   $("paused-banner").classList.toggle("finished", finished);
 }
@@ -1320,12 +1452,14 @@ function renderSettings() {
     matching && t3
       ? "Change colours in T3 Code and this page follows within a few seconds. Only you see your colours."
       : "Saved in this browser. Only you see your colours.";
+  $("btn-tools").setAttribute("aria-checked", String(state.tools?.on === true));
   $("notify-setting").hidden = !canNotify();
   $("btn-notify").setAttribute("aria-checked", String(notifyOn()));
 }
 
 function openSettings() {
   $("name-setting").hidden = !state.app;
+  $("tools-setting").hidden = !PANEL || !state.tools?.possible;
   if (state.app) $("setting-name").value = state.app.userName;
   renderSettings();
   $("settings-dialog").showModal();
@@ -1694,6 +1828,7 @@ const savedToken = (roomId) => load(STORAGE_RECENT, []).find((r) => r.roomId ===
 
 /** The key lives in this browser, not in the address bar where a screenshot would show it. */
 function hideToken(roomId, token) {
+  if (PANEL) return; // its address isn't shown anywhere
   const hash = savedToken(roomId) === token ? "" : `#token=${encodeURIComponent(token)}`;
   history.replaceState({}, "", `/r/${encodeURIComponent(roomId)}${hash}`);
 }
@@ -1835,14 +1970,14 @@ async function joinRoom(roomId, token, name) {
   saveRecentRoom({ roomId, name: state.room.name, token });
   hideToken(roomId, token);
 
-  if (![...state.tabs.values()].some((t) => t.ownerId === state.me.id)) {
+  if (!PANEL && ![...state.tabs.values()].some((t) => t.ownerId === state.me.id)) {
     const res = await api("POST", roomPath("/tabs"), { ownerId: state.me.id, title: "My AI" }).catch(() => null);
     if (res) state.tabs.set(res.tab.id, res.tab);
   }
 
   openWorkspace();
   // Straight to the composer, like T3 Code, or back to whatever was open last time.
-  const lastView = load(`multiplayer_view_${roomId}`, null);
+  const lastView = PANEL ? "activity" : load(`multiplayer_view_${roomId}`, null);
   setActiveView(lastView === "activity" || state.tabs.has(lastView) ? lastView : myTabs()[0]?.id || "activity");
   connectStream(joined.lastEventId);
 }
@@ -1992,7 +2127,7 @@ async function enterProject({ key, roomId, token, userName }) {
 }
 
 /** Straight into the project you were in last, or the one this terminal or address is about. */
-async function startApp({ invite }) {
+async function startApp({ invite, roomId }) {
   const { problem, projects, here: folder, userName, theme: colours } = state.app;
   theme.setT3(colours);
   state.userName = userName;
@@ -2004,7 +2139,6 @@ async function startApp({ invite }) {
     state.retry = () => location.reload();
     return showBlank("T3 Code isn't ready", problem, [["Try again", "retry"]]);
   }
-  const roomId = decodeURIComponent(location.pathname.match(/^\/r\/([^/]+)/)?.[1] || "");
   const target = projects.find((p) => roomId && p.roomId === roomId) || projects.find((p) => p.key === folder) || projects[0];
   if (target) await openProject(target.key);
   else showBlank("Add a project to start", "It can be a new one, a folder you have, or a teammate's.", [["Add a project", "add"], ["Join a team", "join"]]);
@@ -2463,14 +2597,15 @@ function bindEvents() {
   document.querySelectorAll("[data-toggle-left]").forEach((btn) =>
     btn.addEventListener("click", () => setLayout({ left: !state.layout.left }))
   );
-  click("btn-toggle-right", () => setLayout({ right: !state.layout.right }));
+  click("btn-toggle-right", () => (PANEL ? setPanel({ open: false }) : setLayout({ right: !state.layout.right })));
+  click("btn-tools", () => setTools(!state.tools?.on));
   click("btn-right-artifact", () => setLayout({ panel: "artifact" }));
   click("btn-right-team", () => setLayout({ panel: "team" }));
   click("scrim", () => setLayout(phone.matches ? { left: false, right: false } : { right: false }));
   phone.addEventListener("change", applyLayout);
 
   document.addEventListener("keydown", (e) => {
-    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b" && state.room) {
+    if (!PANEL && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b" && state.room) {
       e.preventDefault();
       setLayout({ left: !state.layout.left });
     }
@@ -2538,11 +2673,12 @@ function bindEvents() {
   // Dialogs and buttons that can appear anywhere
   document.addEventListener("click", (e) => {
     const target = e.target.closest(
-      "[data-open-settings], [data-open-invite], [data-close-dialog], [data-copy-code], [data-suggest], [data-jump], [data-copy-oneliner], [data-copy-message], [data-edit-project], [data-expand], [data-focus], [data-retry-agent], [data-ask-again], [data-ask-lead], [data-ask], [data-open-chat], [data-changes], [data-answer], [data-copy-invite], [data-wifi-invite], [data-pick-project], [data-earlier], [data-link-sent]"
+      "[data-open-settings], [data-open-invite], [data-close-dialog], [data-copy-code], [data-suggest], [data-jump], [data-copy-oneliner], [data-copy-message], [data-edit-project], [data-expand], [data-focus], [data-retry-agent], [data-ask-again], [data-ask-lead], [data-ask], [data-open-chat], [data-changes], [data-answer], [data-copy-invite], [data-wifi-invite], [data-pick-project], [data-earlier], [data-link-sent], [data-tools]"
     );
     if (!target) return;
     const data = target.dataset;
     if ("openSettings" in data) openSettings();
+    else if ("tools" in data) attempt(() => setTools(data.tools === "on"));
     else if ("earlier" in data) showEarlier($(data.earlier));
     else if ("linkSent" in data) {
       state.newLink = false;
@@ -2758,7 +2894,12 @@ async function bootFromUrl() {
   const health = api("GET", "/health", undefined, undefined, AbortSignal.timeout(10_000)).catch(() => ({ open: true }));
 
   if (hash.get("app")) save(STORAGE_APP, hash.get("app"));
-  const here = hash.get("here") || "";
+  // The page that opened this one left what its link asked for.
+  const hints = PANEL ? load(STORAGE_HINTS, {}) : { here: hash.get("here") || "", invite: hash.get("invite") || "", roomId: match ? decodeURIComponent(match[1]) : "" };
+  state.asked = Boolean(hints.here || hints.roomId || hints.invite);
+  if (PANEL) localStorage.removeItem(STORAGE_HINTS);
+  else if (load(STORAGE_APP, "") && location.search !== "?plain" && (await goToT3(hints))) return;
+  const here = hints.here || "";
   // Only the page on the app's own computer has the key.
   if (load(STORAGE_APP, "")) {
     state.app = await appApi("GET", `?${new URLSearchParams(here ? { here } : {})}`, undefined, AbortSignal.timeout(30_000)).catch((err) => {
@@ -2769,8 +2910,12 @@ async function bootFromUrl() {
   }
   state.canCreate = (await health).open !== false;
   if (state.app) {
-    if (!match) history.replaceState({}, "", "/");
-    return startApp({ invite: hash.get("invite") || "" });
+    if (PANEL) state.tools = await appApi("GET", "tools").catch(() => null);
+    else if (!match) history.replaceState({}, "", location.search === "?plain" ? "/?plain" : "/");
+    return startApp(hints);
+  }
+  if (PANEL) {
+    return showBlank("Open Multiplayer from its link once", "Your browser doesn't know this computer's Multiplayer yet. Open the link from the terminal window you started it in.");
   }
   if (!match) return showStart();
   const roomId = decodeURIComponent(match[1]);
@@ -2778,6 +2923,15 @@ async function bootFromUrl() {
   if (token) return openLink(roomId, token, hash.get("name") || state.userName);
   await showStart();
   showLobbyError("This link is incomplete. Ask your teammate to copy it again.");
+}
+
+/** T3 Code's own page has everything, with the team next to it. Only without it is this page used by itself. */
+async function goToT3(hints) {
+  const { url } = await appApi("GET", "t3", undefined, AbortSignal.timeout(30_000)).catch(() => ({}));
+  if (!url) return false;
+  save(STORAGE_HINTS, hints);
+  location.replace(url);
+  return true;
 }
 
 /** Instead of a page that stays empty. */
@@ -2797,7 +2951,9 @@ async function start() {
   try {
     if (!theme) throw new Error("Your browser didn't load part of it (theme.js). An ad blocker can do that: turn it off for this page, or open the link in another browser.");
     bindEvents();
+    if (PANEL) bindPanel();
     await bootFromUrl();
+    if (PANEL && state.at) await followChat(state.at).catch(() => {});
   } catch (err) {
     showStuck(err);
   }

@@ -49,6 +49,28 @@ describe("With the real T3 Code", { skip: !enabled && "needs MULTIPLAYER_REAL_T3
     assert.match(await (await fetch(app.url)).text(), /<title>/);
   });
 
+  it("signs in to T3 Code's own page, with the team in it", async () => {
+    const app = await MultiplayerApp.start({ port: 0, dataDir: null, localOnly: true });
+    cleanup.push(() => app.close());
+    const key = new URLSearchParams(new URL(app.startUrl()).hash.slice(1)).get("app")!;
+    const link = (await (await fetch(`${app.url}/app/t3`, { headers: { Authorization: `Bearer ${key}` } })).json()) as { url: string; closed?: true };
+    console.log(link.url?.replace(/token=.*/, "token=…"), link.closed ?? "");
+    assert.match(link.url, /\/pair#token=./);
+    const html = await (await fetch(new URL("/", link.url), { headers: { accept: "text/html" } })).text();
+    assert.match(html, /<head><link rel="stylesheet" href="\/__multiplayer\/frame.css">/);
+    assert.match(html, /id="root"/);
+    // What the page does with the code.
+    const { origin } = new URL(link.url);
+    const paired = await fetch(`${origin}/api/auth/browser-session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: origin },
+      body: JSON.stringify({ credential: new URLSearchParams(new URL(link.url).hash.slice(1)).get("token") })
+    });
+    assert.equal(paired.status, 200, await paired.clone().text());
+    const cookie = paired.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
+    assert.equal(((await (await fetch(`${origin}/api/auth/session`, { headers: { cookie } })).json()) as { authenticated: boolean }).authenticated, true);
+  });
+
   it("makes a link that works from anywhere", async () => {
     const [project] = await listProjects();
     const app = await MultiplayerApp.start({ port: 0, dataDir: null });

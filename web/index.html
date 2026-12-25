@@ -107,6 +107,12 @@
 
     <!-- Workspace -->
     <div id="workspace-view" class="workspace" hidden>
+      <!-- What's left of the panel next to T3 Code while it's closed -->
+      <button id="rail" class="rail" type="button" aria-label="Show your team" title="Show your team">
+        <svg class="i"><use href="#i-panel" /></svg>
+        <span id="rail-count" class="rail-count" hidden></span>
+        <span id="rail-team" class="rail-team"></span>
+      </button>
       <div id="scrim" class="scrim"></div>
 
       <aside id="left-sidebar" class="sidebar" aria-label="Chats">
@@ -169,6 +175,9 @@
             <svg class="i"><use href="#i-external" /></svg>
             <span>Open in T3 Code</span>
           </a>
+          <button id="btn-panel-add" class="icon-btn panel-only" type="button" aria-label="Add a project or join a team" title="Add a project or join a team">
+            <svg class="i"><use href="#i-plus" /></svg>
+          </button>
           <button id="btn-pause" class="needs-member btn btn-quiet" type="button" hidden></button>
           <button class="btn btn-quiet needs-member" type="button" data-open-invite title="Invite a teammate">
             <svg class="i"><use href="#i-invite" /></svg>
@@ -181,6 +190,15 @@
 
         <!-- Whatever needs this person right now -->
         <div id="attention" class="attention" role="status" hidden></div>
+
+        <div id="view-tabs" class="panel-tabs panel-only" role="tablist">
+          <button type="button" role="tab" data-panel-tab="activity">Activity</button>
+          <button type="button" role="tab" data-panel-tab="artifact">Tasks</button>
+          <button type="button" role="tab" data-panel-tab="team">Team</button>
+          <button class="icon-btn icon-btn-sm" type="button" data-open-settings aria-label="Settings" title="Settings">
+            <svg class="i"><use href="#i-settings" /></svg>
+          </button>
+        </div>
 
         <!-- Before there is a project to show -->
         <main id="view-blank" class="pane" hidden>
@@ -285,11 +303,22 @@
         <label class="field"><input id="setting-name" type="text" maxlength="40" autocomplete="given-name" spellcheck="false" aria-label="Your name" /></label>
         <p class="dialog-note name-note">What teammates call you in projects you open from now on.</p>
       </div>
+      <div id="tools-setting" hidden>
+        <h3>Your T3 Code chats</h3>
+        <button id="btn-tools" class="switch switch-row" type="button" role="switch">
+          <span class="switch-track" aria-hidden="true"></span>
+          <span>Let them see the team and hand out tasks</span>
+        </button>
+        <p class="dialog-note">Adds tools called “multiplayer” to T3 Code's settings. New chats have them.</p>
+      </div>
+      <div class="page-only">
       <h3>Colour theme</h3>
       <div id="theme-grid" class="theme-grid" role="radiogroup" aria-label="Colour theme"></div>
       <h3>Appearance</h3>
       <div id="mode-picker" class="segmented" role="radiogroup" aria-label="Appearance"></div>
       <p id="theme-note" class="dialog-note"></p>
+      </div>
+      <p class="dialog-note panel-only unofficial">Multiplayer is an unofficial companion for T3 Code. Not affiliated with, endorsed by, or maintained by T3 Tools, Inc.</p>
       <div id="notify-setting" hidden>
         <h3>Notifications</h3>
         <button id="btn-notify" class="switch switch-row" type="button" role="switch">

@@ -2448,3 +2448,277 @@ div > .file-head:not(summary) .file-name {
 .name-note {
   margin-top: 8px;
 }
+
+/* ---------- The panel next to T3 Code ----------
+   The same page in a narrow frame at the right edge of T3 Code's own. The frame covers the whole
+   window while a dialog is open, so everything here keeps its width instead of going by the window's. */
+.rail,
+:root:not([data-panel]) .panel-only,
+:root[data-panel] .page-only {
+  display: none;
+}
+
+:root[data-panel],
+:root[data-panel] body {
+  background: transparent;
+}
+
+:root[data-panel] {
+  --panel-w: 340px;
+  --radius: 12px;
+  --radius-md: 8px;
+  --radius-sm: 6px;
+}
+
+:root[data-panel] .workspace {
+  position: fixed;
+  inset: 0 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  width: var(--panel-w);
+  height: 100%;
+  border-left: 1px solid var(--border);
+  background: var(--canvas);
+  font-size: 13px;
+}
+
+:root[data-panel] :is(.sidebar, .scrim, #btn-toggle-left, .crumb-sep, .crumb-view, .topbar .btn span, #right-sidebar .panel-head, .jump) {
+  display: none;
+}
+
+:root[data-panel] .center {
+  flex: 1;
+  min-height: 0;
+}
+
+:root[data-panel] .topbar {
+  gap: 2px;
+  height: 52px;
+  padding: 0 8px 0 14px;
+  border-bottom: 0;
+}
+
+:root[data-panel] .topbar .btn {
+  width: 28px;
+  min-height: 28px;
+  height: 28px;
+  padding: 0;
+  box-shadow: none;
+  color: var(--text-muted);
+}
+
+:root[data-panel] .topbar .btn:hover {
+  color: var(--accent-surface-foreground);
+}
+
+:root[data-panel] .topbar .icon-btn {
+  width: 28px;
+  height: 28px;
+}
+
+:root[data-panel] .crumbs {
+  flex: 1;
+  min-width: 0;
+}
+
+:root[data-panel] .crumb-project {
+  display: block;
+  color: var(--text);
+  font-weight: 600;
+  overflow: hidden;
+  font-size: 14px;
+  text-overflow: ellipsis;
+}
+
+:root[data-panel] #view-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  padding: 0 8px 8px;
+}
+
+:root[data-panel] #view-tabs [role="tab"] {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+}
+
+:root[data-panel] #view-tabs [role="tab"]:hover,
+:root[data-panel] #view-tabs [aria-selected="true"] {
+  background: var(--accent-surface);
+  color: var(--accent-surface-foreground);
+}
+
+:root[data-panel] #view-tabs [role="tab"]:hover {
+  background: color-mix(in oklab, var(--accent-surface) 60%, transparent);
+}
+
+:root[data-panel] #view-tabs .icon-btn {
+  margin-left: auto;
+}
+
+:root[data-panel] .attention {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-height: 60vh;
+  margin: 0 10px 10px;
+  padding: 12px;
+  overflow-y: auto;
+  border: 1px solid color-mix(in oklab, var(--warning) 45%, var(--border));
+  border-radius: var(--radius-md);
+}
+
+:root[data-panel] .attention p {
+  display: block;
+  flex-basis: 100%;
+  overflow: visible;
+}
+
+:root[data-panel] .attention.offer {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+}
+
+:root[data-panel] .attention.offer :is(strong, .btn-quiet) {
+  color: var(--text);
+}
+
+:root[data-panel] .attention.offer .btn-quiet {
+  box-shadow: inset 0 0 0 1px var(--input);
+}
+
+:root[data-panel] .panel {
+  position: static;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  max-width: none;
+  background: none;
+  box-shadow: none;
+  visibility: visible;
+}
+
+:root[data-panel] .panel-inner {
+  width: 100%;
+  border: 0;
+}
+
+:root[data-panel] .panel-body {
+  padding: 6px 14px 20px;
+}
+
+/* One of the three at a time. */
+:root[data-panel] body:is([data-tab="activity"], [data-blank]) .panel,
+:root[data-panel] body:is([data-tab="artifact"], [data-tab="team"]):not([data-blank]) .center > .pane,
+:root[data-panel] body[data-blank] :is(#view-tabs, .monogram, .topbar .btn, #btn-panel-add) {
+  display: none;
+}
+
+:root[data-panel] body:is([data-tab="artifact"], [data-tab="team"]):not([data-blank]) .center {
+  flex: none;
+}
+
+/* Everyone's cards under each other, so nobody is out of sight. */
+:root[data-panel] .now {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 4px;
+  flex: none;
+  max-height: 40%;
+  padding: 0 10px 10px;
+  overflow: hidden auto;
+}
+
+:root[data-panel] .now-card {
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  padding: 8px 10px;
+}
+
+:root[data-panel] .feed {
+  padding: 12px 14px 20px;
+}
+
+:root[data-panel] .empty {
+  align-content: start;
+  padding: 20px 4px;
+}
+
+:root[data-panel] .empty h2 {
+  font-size: 15px;
+}
+
+:root[data-panel] .paused {
+  flex-wrap: wrap;
+  margin: 0 10px 10px;
+}
+
+:root[data-panel] .toast {
+  inset: auto 14px 18px auto;
+  width: max-content;
+  max-width: calc(var(--panel-w) - 28px);
+  margin: 0;
+  transform: none;
+  white-space: normal;
+}
+
+:root[data-panel] .unofficial {
+  margin-top: 22px;
+}
+
+:root[data-panel="closed"] .workspace {
+  width: 44px;
+}
+
+:root[data-panel="closed"] :is(.center, .panel) {
+  display: none;
+}
+
+:root[data-panel="closed"] .rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  height: 100%;
+  padding: 17px 0;
+  color: var(--text-muted);
+}
+
+.rail:hover {
+  background: var(--accent-surface);
+  color: var(--accent-surface-foreground);
+}
+
+.rail-count {
+  min-width: 20px;
+  padding: 0 6px;
+  border-radius: 99px;
+  background: var(--message-action);
+  color: var(--message-action-foreground);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.rail-team {
+  display: grid;
+  gap: 10px;
+}
+
+.rail-person {
+  position: relative;
+  display: grid;
+}
+
+.rail-person .dot {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 10px;
+  height: 10px;
+  border: 2px solid var(--canvas);
+}

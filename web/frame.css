@@ -1,0 +1,60 @@
+/* On T3 Code's own page: room for the team panel, and the name of what this is. */
+:root {
+  --multiplayer-width: 44px;
+}
+
+:root[data-multiplayer="open"] {
+  --multiplayer-width: 340px;
+}
+
+html body > #root {
+  position: relative;
+  width: calc(100% - var(--multiplayer-width)) !important;
+  height: 100dvh;
+  /* What T3 Code pins to the edge of the window goes to the edge of its part. */
+  contain: layout;
+}
+
+#multiplayer {
+  position: fixed;
+  z-index: 40;
+  inset: 0 0 0 auto;
+  width: var(--multiplayer-width);
+  height: 100%;
+  border: 0;
+  background: transparent;
+}
+
+/* While the panel shows a dialog, which needs more room than it has. */
+#multiplayer.covering {
+  z-index: 60;
+  width: 100%;
+}
+
+@media (max-width: 1100px) {
+  html body > #root {
+    width: calc(100% - 44px) !important;
+  }
+
+  :root[data-multiplayer="open"] #multiplayer {
+    box-shadow: 0 0 50px rgb(0 0 0 / 0.3);
+  }
+}
+
+a[href="/"]:has(svg[aria-label="T3"]) > * {
+  display: none;
+}
+
+a[href="/"]:has(svg[aria-label="T3"])::before {
+  content: "Multiplayer";
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+a[href="/"]:has(svg[aria-label="T3"])::after {
+  content: "unofficial";
+  margin-left: 6px;
+  font-size: 11px;
+  opacity: 0.6;
+}

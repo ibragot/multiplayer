@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { t3Home } from "./projects.js";
 import type { T3ThemeInfo, T3ThemeSlot } from "./protocol.js";
 
 export interface ReadT3ThemeDeps {
@@ -10,6 +11,8 @@ export interface ReadT3ThemeDeps {
   dirs: string[];
   /** What was found in each table before. T3 Code never changes a table once it is written. */
   seen?: Map<string, Array<[key: Buffer, seq: number, value: Buffer | null]>>;
+  /** Filled with the choices as T3 Code stored them, null for ones it has none for. Stays on this computer. */
+  stored?: Record<string, string | null>;
 }
 
 /** Where the T3 Code desktop app keeps its browser storage on each platform. */
@@ -259,6 +262,7 @@ export function readT3Theme(deps: ReadT3ThemeDeps): T3ThemeInfo | null {
     if (opened) break;
   }
   if (!opened) return null;
+  if (deps.stored) for (const name of NAMES) deps.stored[`t3code:${name}`] = text(name);
 
   // From here on, mirror how T3 Code itself resolves these settings.
   type Mode = "light" | "dark";
@@ -324,15 +328,29 @@ export function readT3Theme(deps: ReadT3ThemeDeps): T3ThemeInfo | null {
 const seen: NonNullable<ReadT3ThemeDeps["seen"]> = new Map();
 
 /** Theme of the T3 Code app on this machine, or null if it can't be read. */
-export function detectT3Theme(): T3ThemeInfo | null {
+export function detectT3Theme(stored?: Record<string, string | null>): T3ThemeInfo | null {
   try {
     return readT3Theme({
       fs,
       path,
       dirs: t3LocalStorageDirs(process.platform, os.homedir(), process.env, path.join),
-      seen
+      seen,
+      stored
     });
   } catch {
     return null;
   }
+}
+
+/** How this person set up their T3 Code app, by the name its page stores each part under, so its page here looks the same. */
+export function readT3Look(baseDir?: string): Record<string, string | null> {
+  const look: Record<string, string | null> = {};
+  detectT3Theme(look);
+  try {
+    const settings: unknown = JSON.parse(fs.readFileSync(path.join(t3Home(baseDir), "userdata", "client-settings.json"), "utf8"));
+    if (settings && typeof settings === "object" && !Array.isArray(settings)) look["t3code:client-settings:v1"] = JSON.stringify(settings);
+  } catch {
+    // Nothing was changed there yet.
+  }
+  return look;
 }

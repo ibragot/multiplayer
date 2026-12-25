@@ -13,6 +13,9 @@ export interface BoardActions {
   post(text: string): Promise<string>;
   take(targets: string[]): Promise<string>;
   release(targets: string[]): Promise<string>;
+  assign(teammate: string, task: string): Promise<string>;
+  complete(task: string): Promise<string>;
+  goal(goal: string): Promise<string>;
 }
 
 export interface Board {
@@ -42,7 +45,7 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
  * Gives the AI on this computer a command of its own for the team board. The command only reaches
  * this process, and can do nothing but what `actions` offers: the project's keys stay out of it.
  */
-export async function openBoard(dir: string, id: string, actions: BoardActions): Promise<Board> {
+export async function openBoard(dir: string, id: string, folder: string, actions: BoardActions): Promise<Board> {
   const key = crypto.randomBytes(24).toString("hex");
   const expected = Buffer.from(`Bearer ${key}`);
   const server = http.createServer((req, res) => {
@@ -62,6 +65,9 @@ export async function openBoard(dir: string, id: string, actions: BoardActions):
       if (action === "post") return actions.post(String(text));
       if (action === "take") return actions.take(targets.map(String));
       if (action === "release") return actions.release(targets.map(String));
+      if (action === "assign") return actions.assign(String(targets[0] ?? ""), String(text));
+      if (action === "complete") return actions.complete(String(text));
+      if (action === "goal") return actions.goal(String(text));
       throw new Error(`There is no "${action}".`);
     })().then(
       (text) => answer(200, text),
@@ -82,16 +88,21 @@ export async function openBoard(dir: string, id: string, actions: BoardActions):
   const start = windows ? "" : `#!/bin/sh\n":" //; exec ${inShell(process.execPath)} "$0" "$@"\n`;
   fs.writeFileSync(file, `${start}${boardCommand.toString()}\nvoid boardCommand(${port}, "${key}");\n`, { mode: 0o700 });
   fs.chmodSync(file, 0o700); // an older file keeps its mode otherwise
+  // For the tools of T3 Code's other chats, which find it by the folder they work in.
+  const about = path.join(dir, `${id}.json`);
+  fs.writeFileSync(about, JSON.stringify({ folder, port, key }), { mode: 0o600 });
 
   return {
     // Means the same in PowerShell, cmd and the bash some AIs use on Windows.
     command: windows ? `node "${file.replaceAll("\\", "/")}"` : inShell(file),
     async close() {
-      try {
-        // Another window may have taken over with a key of its own.
-        if (fs.readFileSync(file, "utf8").includes(key)) fs.rmSync(file);
-      } catch {
-        // gone already
+      for (const written of [file, about]) {
+        try {
+          // Another window may have taken over with a key of its own.
+          if (fs.readFileSync(written, "utf8").includes(key)) fs.rmSync(written);
+        } catch {
+          // gone already
+        }
       }
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));

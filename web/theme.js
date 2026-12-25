@@ -33,6 +33,8 @@
   const roles = Object.keys(THEMES[0].light);
   const listeners = new Set();
 
+  const panel = location.search === "?panel" && window.parent !== window;
+
   function load(key) {
     try {
       return JSON.parse(localStorage.getItem(key) || "null");
@@ -78,6 +80,7 @@
   }
 
   function apply() {
+    if (look) return applyLook();
     const { appearance, colors } = resolve();
     root.dataset.appearance = appearance;
     root.style.colorScheme = appearance;
@@ -86,6 +89,36 @@
     }
     document.querySelector('meta[name="theme-color"]')?.setAttribute("content", colors.sidebar);
     for (const fn of listeners) fn();
+  }
+
+  /* As the panel next to T3 Code: exactly the colours the page around it has right now. */
+  const FROM_PAGE = {
+    canvas: "background", toolbar: "background", "toolbar-foreground": "foreground", "toolbar-border": "border",
+    surface: "card", "surface-raised": "card", "surface-overlay": "popover", text: "foreground", "text-muted": "muted-foreground",
+    border: "border", input: "input", focus: "ring", accent: "primary", "accent-foreground": "primary-foreground",
+    secondary: "secondary", "secondary-foreground": "secondary-foreground", placeholder: "muted-foreground",
+    error: "destructive", "error-foreground": "destructive-foreground", warning: "warning", "warning-foreground": "warning-foreground",
+    "accent-surface": "accent", "accent-surface-foreground": "accent-foreground", "message-action": "primary",
+    "message-action-foreground": "primary-foreground", "message-action-hover": "primary", "code-background": "card",
+    "code-foreground": "foreground", sidebar: "sidebar", "sidebar-foreground": "sidebar-foreground",
+    "sidebar-muted-foreground": "sidebar-muted-foreground", "sidebar-border": "sidebar-border", success: "success"
+  };
+  const LOOK_KEY = "multiplayer_panel_look_v1";
+  let look = null;
+  function applyLook() {
+    if (!look) return;
+    const { appearance, colors } = { appearance: look.dark ? "dark" : "light", colors: THEMES[0][look.dark ? "dark" : "light"] };
+    root.dataset.appearance = appearance;
+    root.style.colorScheme = appearance;
+    for (const role of roles) root.style.setProperty(`--${role.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`, colors[role]);
+    for (const [ours, theirs] of Object.entries(FROM_PAGE)) {
+      if (look.colours[theirs]) root.style.setProperty(`--${ours}`, look.colours[theirs]);
+    }
+    if (look.font) root.style.setProperty("--sans", look.font);
+  }
+  if (panel) {
+    root.dataset.panel = "";
+    look = load(LOOK_KEY);
   }
 
   prefersDark.addEventListener("change", apply);
@@ -114,6 +147,13 @@
       Object.assign(settings, patch);
       save(SETTINGS_KEY, settings);
       apply();
+    },
+    /** Whether this is the panel next to T3 Code, rather than a page of its own. */
+    panel,
+    setLook(next) {
+      look = next;
+      save(LOOK_KEY, look);
+      applyLook();
     },
     onChange(fn) {
       listeners.add(fn);

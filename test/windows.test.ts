@@ -113,12 +113,15 @@ describe("The team board in every Windows shell", { skip: !windows && "only on W
     it(name, async () => {
       const posts: string[] = [];
       const taken: string[][] = [];
-      const board = await openBoard(tempDir(), "p_1", {
+      const board = await openBoard(tempDir(), "p_1", tempDir(), {
         read: () => "Nothing new",
         team: () => "",
         post: async (text) => (posts.push(text), "Posted"),
         take: async (targets) => (taken.push(targets), "Yours"),
-        release: async () => ""
+        release: async () => "",
+        assign: async () => "",
+        complete: async () => "",
+        goal: async () => ""
       });
       cleanup.push(() => board.close());
       const sh = (line: string) =>

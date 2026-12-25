@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import http from "node:http";
+import http, { IncomingHttpHeaders } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { AgentWorker, AgentWorkerOptions, OwnerConsent } from "./agent-worker.js";
@@ -8,13 +8,15 @@ import { boardDir } from "./board.js";
 import { readChanges } from "./changes.js";
 import { RoomClient } from "./client.js";
 import { connectToTeam } from "./join-main.js";
-import { LocalProject, ProjectError, createProject, expandHome, isFolder, listFolders, listProjects, projectAt } from "./projects.js";
+import { LocalProject, ProjectError, createProject, expandHome, isFolder, listFolders, listProjects, projectAt, projectFolder } from "./projects.js";
 import { RoomMode, TurnPolicy, defaultRules } from "./protocol.js";
 import { RoomServer, SERVER_VERSION, TURN_BATCH } from "./server.js";
 import { saveFile } from "./save.js";
 import { StoreError } from "./store.js";
 import { checkT3, t3Problem } from "./t3-driver.js";
+import { T3Page } from "./t3-page.js";
 import { detectT3Theme } from "./t3-theme.js";
+import { hasTeamTools, refreshTeamTools, setTeamTools } from "./t3-tools.js";
 import { Tunnel, detectLanIp, detectUserFirstName, startTunnel } from "./tunnel.js";
 
 /** How projects and AIs are started. Everything has a default. */
@@ -37,6 +39,8 @@ export interface AppOptions
   policy?: TurnPolicy;
   maxTurns?: number;
   hideChanges?: boolean;
+  /** Show the simple page of its own instead of T3 Code's with the team next to it. */
+  plain?: boolean;
   onStatus?: (line: string) => void;
 }
 
@@ -80,6 +84,8 @@ interface Memory {
   shared: string[];
   /** Some of those links were for the same Wi-Fi. */
   wifi?: boolean;
+  /** They don't want the team's tools in their other T3 Code chats. */
+  noTools?: boolean;
 }
 
 export type Reach = "anywhere" | "wifi" | "here";
@@ -138,6 +144,7 @@ export class MultiplayerApp {
   private joining: (JoinState & { abort: AbortController }) | null = null;
   /** Someone else is using the same saved projects, so leave those alone. */
   private readonly alone: boolean;
+  private page: T3Page | null = null;
 
   private constructor(server: RoomServer, key: string, alone: boolean, private readonly options: AppOptions) {
     this.server = server;
@@ -145,7 +152,7 @@ export class MultiplayerApp {
     this.alone = alone;
     this.memory = readMemory(options.dataDir);
     server.closed = () => !this.shared;
-    server.app = (method, route, input) => this.handle(method, route, input);
+    server.app = (method, route, input, headers) => this.handle(method, route, input, headers);
     server.onOwnAction = (roomId, method, route, body) => this.open.find((p) => p.roomId === roomId)?.consent?.saw(method, route, body);
     server.elsewhere = (roomId) => this.open.find((p) => p.roomId === roomId)?.serverUrl;
   }
@@ -163,7 +170,18 @@ export class MultiplayerApp {
       app = new MultiplayerApp(new RoomServer({ port: 0, dataDir, adminToken }), adminToken, alone, options);
       app.url = (await app.server.listen()).url;
     }
+    const { webDir } = app.server;
+    if (!options.plain && webDir) {
+      const panelOrigin = app.url;
+      app.page = await T3Page.start({ port: port && port + 1, panelOrigin, webDir, baseDir: options.baseDir }).catch(() => null);
+      app.server.panelOn = app.page?.url;
+    }
     if (dataDir) {
+      try {
+        refreshTeamTools(boardDir(dataDir)!, options.baseDir);
+      } catch {
+        // It's only for the next version of them.
+      }
       fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
       app.remember((m) => (m.key = adminToken));
       fs.writeFileSync(runningFile(dataDir), JSON.stringify({ url: app.url, key: adminToken, version: SERVER_VERSION }), { mode: 0o600 });
@@ -422,10 +440,28 @@ export class MultiplayerApp {
   }
 
   /** What the page asks for. The server has checked that it's really that page. */
-  private async handle(method: string, route: string, input: Record<string, unknown>): Promise<unknown> {
+  private async handle(method: string, route: string, input: Record<string, unknown>, headers: IncomingHttpHeaders): Promise<unknown> {
     switch (`${method} ${route}`) {
       case "GET ":
         return this.overview(text(input.here));
+      case "GET t3":
+        return this.pageLink(headers);
+      case "GET at": {
+        const folder = await projectFolder({ thread: text(input.thread), project: text(input.project) }, this.options.baseDir);
+        if (!folder) return {};
+        const key = this.usedLast(realPath(folder));
+        return { key, title: path.basename(folder), known: this.open.some((p) => p.key === key) || key in this.memory.opened };
+      }
+      case "GET tools":
+        return { on: hasTeamTools(this.options.baseDir), asked: this.memory.noTools === true, possible: Boolean(this.options.dataDir) };
+      case "POST tools": {
+        const on = input.on === true;
+        const dir = boardDir(this.options.dataDir);
+        if (!dir) throw new ProjectError("This needs a place to save things, and this copy of Multiplayer has none.");
+        if (on || hasTeamTools(this.options.baseDir)) setTeamTools(on, dir, this.options.baseDir);
+        this.remember((m) => (m.noTools = on ? undefined : true));
+        return { on, asked: !on, possible: true };
+      }
       case "GET projects":
         return { projects: await this.projects() };
       case "GET folders": {
@@ -463,6 +499,14 @@ export class MultiplayerApp {
       default:
         throw new StoreError(404, "Route not found.");
     }
+  }
+
+  /** Where to find T3 Code's page with the team in it, or why it has to be the simple one. */
+  private async pageLink(headers: IncomingHttpHeaders): Promise<unknown> {
+    if (!this.page) return { problem: "" };
+    const link = await this.page.link(headers);
+    const problem = "closed" in link ? await t3Problem() : null;
+    return problem ? { problem } : link;
   }
 
   /** Opens one of the projects in the list, whoever's computer it's on. */
@@ -561,6 +605,7 @@ export class MultiplayerApp {
     this.joining?.abort.abort();
     await Promise.all(this.open.splice(0).map((p) => p.worker.stop().catch(() => {})));
     await this.tunnel?.close().catch(() => {});
+    await this.page?.close().catch(() => {});
     await this.server.close().catch(() => {});
     const { dataDir } = this.options;
     if (dataDir && readRunning(dataDir)?.key === this.key) fs.rmSync(runningFile(dataDir), { force: true });
@@ -613,7 +658,8 @@ function readMemory(dataDir?: string | null): Memory {
       opened: saved.opened && typeof saved.opened === "object" && !Array.isArray(saved.opened) ? saved.opened : {},
       teams: list(saved.teams, (t) => [t?.roomId, t?.serverUrl, t?.token, t?.folder, t?.title].every((v) => typeof v === "string")),
       shared: list(saved.shared, (id) => typeof id === "string"),
-      wifi: saved.wifi === true || undefined
+      wifi: saved.wifi === true || undefined,
+      noTools: saved.noTools === true || undefined
     };
   } catch {
     return empty;

@@ -62,7 +62,7 @@ const VALUE_FLAGS = new Set([
   "room"
 ]);
 
-const SWITCHES = new Set(["help", "hide-changes", "interactive", "json", "local", "new", "no-open", "open-after", "trigger"]);
+const SWITCHES = new Set(["help", "hide-changes", "interactive", "json", "local", "new", "no-open", "open-after", "plain", "trigger"]);
 
 const unknownOption = (name: string) => new Error(`There's no option called --${name}. Run "npx t3-multiplayer --help" to see them all.`);
 
@@ -246,6 +246,7 @@ OPTIONS
   --as <name>         Your name (default: from git)
   --new               Start projects clean instead of picking up where they were left
   --local             Same Wi-Fi only, even if cloudflared is installed
+  --plain             A simple page of its own instead of T3 Code's page with your team in it
   --no-open           Don't open the browser
   --port <number>     Default 4317
 
@@ -289,7 +290,7 @@ async function cmdApp(parsed: ParsedArgs, invite?: string): Promise<void> {
   const running = await findRunningApp(dataDir);
   if (running) {
     if (folder) await running.open(path.resolve(folder), { fresh });
-    const url = running.startUrl(folder ? {} : hints);
+    const url = running.startUrl(folder ? { here: path.resolve(folder) } : hints);
     out();
     out("Multiplayer is already running in another terminal window. Opening it.");
     out(url);
@@ -303,6 +304,7 @@ async function cmdApp(parsed: ParsedArgs, invite?: string): Promise<void> {
     dataDir,
     localOnly: parsed.booleans.has("local"),
     hideChanges: parsed.booleans.has("hide-changes"),
+    plain: parsed.booleans.has("plain"),
     userName: getFlag(parsed, "as"),
     agentName: getFlag(parsed, "name"),
     roomName: getFlag(parsed, "room"),
@@ -337,7 +339,7 @@ async function cmdApp(parsed: ParsedArgs, invite?: string): Promise<void> {
   try {
     if (!invite) app.prepareInvites();
     if (folder) await app.openFolder(folder, fresh);
-    const url = app.startUrl(folder ? {} : hints);
+    const url = app.startUrl(folder ? { here: path.resolve(folder) } : hints);
     out();
     out("Multiplayer is open in your browser. If not, open this link. It's only for you:");
     out(url);

@@ -107,6 +107,19 @@ async function fromT3(home: string): Promise<LocalProject[] | null> {
   return null;
 }
 
+/** The folder of a project in T3 Code, by its own id or that of a chat in it. */
+export async function projectFolder({ thread, project }: { thread?: string; project?: string }, baseDir?: string): Promise<string | undefined> {
+  const id = project || thread || "";
+  if (!/^[\w:.-]{1,200}$/.test(id)) return undefined; // it goes into a query
+  for (const [name, threads] of [["statev2.sqlite", "orchestration_v2_projection_threads"], ["state.sqlite", "projection_threads"]] as const) {
+    const file = path.join(t3Home(baseDir), "userdata", name);
+    if (!fs.existsSync(file)) continue;
+    const rows = await query(file, `SELECT workspace_root AS path FROM projection_projects WHERE project_id = ${project ? `'${id}'` : `(SELECT project_id FROM ${threads} WHERE thread_id = '${id}')`}`);
+    if (rows?.[0]) return String(rows[0].path);
+  }
+  return undefined;
+}
+
 function subfolders(folder: string): LocalProject[] {
   try {
     return fs

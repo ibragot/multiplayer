@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import http, { IncomingMessage, ServerResponse } from "node:http";
+import http, { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:http";
 import { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -62,7 +62,7 @@ export interface RoomServerOptions {
 }
 
 /** Answers what the owner's own page asks of this computer. `path` is what comes after `/app/`. */
-export type AppHandler = (method: string, path: string, input: Record<string, unknown>) => Promise<unknown>;
+export type AppHandler = (method: string, path: string, input: Record<string, unknown>, headers: IncomingHttpHeaders) => Promise<unknown>;
 
 /** Whose events these are, by member id; `undefined` is the owner. Without an audience everyone gets them. */
 type Audience = Array<string | undefined>;
@@ -100,7 +100,7 @@ const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_EVENT_LOG = 500;
 /** Tools rewrite these, so two people changing them is normal. */
 const GENERATED_FILE = /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|[^/]+\.lockb?|pnpm-lock\.yaml|go\.sum|\.DS_Store)$/;
-export const SERVER_VERSION = "0.4.7"; // same as package.json
+export const SERVER_VERSION = "0.5.0"; // same as package.json
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -319,6 +319,8 @@ export class RoomServer {
   shareUrl?: string;
   /** Set when this server is part of the app on someone's computer, rather than running by itself. */
   app?: AppHandler;
+  /** The page on this computer that may show the team panel. No other page can show anything from here inside itself. */
+  panelOn?: string;
   /** While true, only this computer gets an answer, even if a way in from outside is there already. */
   closed?: () => boolean;
   /** Where a project on a teammate's computer is, so its owner here can use it from their own page. */
@@ -327,7 +329,7 @@ export class RoomServer {
   onOwnAction?: (roomId: string, method: string, path: string, body: unknown) => void;
   private readonly host: string;
   private readonly requestedPort: number;
-  private readonly webDir: string | null;
+  readonly webDir: string | null;
   private readonly adminToken?: string;
   private readonly pollHoldMs: number;
   private readonly presenceGraceMs?: number;
@@ -348,6 +350,13 @@ export class RoomServer {
     this.presenceGraceMs = options.presenceGraceMs;
     this.reportWindowMs = options.reportWindowMs ?? 1_500;
     this.store = new RoomStore(options.dataDir ?? null);
+  }
+
+  /** On its owner's computer the page can be the panel next to T3 Code. */
+  private allowPanel(req: IncomingMessage, res: ServerResponse, url: URL): void {
+    if (!this.panelOn || !isOwnPage(req, url)) return;
+    res.removeHeader("X-Frame-Options"); // it knows no exceptions; the policy says the same with one
+    res.setHeader("Content-Security-Policy", PAGE_POLICY.replace("frame-ancestors 'none'", `frame-ancestors ${this.panelOn}`));
   }
 
   private serveStaticFile(res: ServerResponse, filePath: string): boolean {
@@ -1366,7 +1375,7 @@ export class RoomServer {
     const input =
       method === "POST" ? await readJsonBody<Record<string, unknown>>(req) : Object.fromEntries(url.searchParams);
     try {
-      sendJson(res, 200, (await this.app(method, path, input)) ?? {});
+      sendJson(res, 200, (await this.app(method, path, input, req.headers)) ?? {});
     } catch (err) {
       throw err instanceof StoreError ? err : new StoreError(400, err instanceof Error ? err.message : String(err));
     }
@@ -1442,6 +1451,7 @@ export class RoomServer {
     // Companion Web App static routes (public HTML/CSS/JS; room API calls still require join token)
     if (method === "GET" && this.webDir) {
       if (pathname === "/" || pathname === "/r" || pathname.startsWith("/r/")) {
+        this.allowPanel(req, res, url);
         if (this.serveStaticFile(res, path.join(this.webDir, "index.html"))) {
           return;
         }

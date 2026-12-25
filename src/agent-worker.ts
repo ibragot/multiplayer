@@ -162,6 +162,9 @@ const DELIVER_FOR_MS = 30 * 60_000;
 /** And to join, once let in. */
 const JOIN_FOR_MS = 30_000;
 
+/** Brackets would end the line a task is written in. */
+const noBrackets = (text: string) => text.replaceAll("[", "(").replaceAll("]", ")");
+
 /** The project keeps a bit less than this, and refuses to even read something of megabytes. */
 const MAX_ANSWER = 120_000;
 
@@ -272,12 +275,15 @@ export class AgentWorker {
     await this.subscription.ready;
 
     if (this.opts.boardDir) {
-      this.board = await openBoard(this.opts.boardDir, this.participant.id, {
+      this.board = await openBoard(this.opts.boardDir, this.participant.id, path.resolve(this.opts.project), {
         read: () => this.readBoard(),
         team: () => this.describeTeam(),
         post: (text) => this.postToBoard(text),
         take: (targets) => this.takeFiles(targets),
-        release: (targets) => this.releaseFiles(targets)
+        release: (targets) => this.releaseFiles(targets),
+        assign: (teammate, task) => this.assignTask(teammate, task),
+        complete: (task) => this.completeTask(task),
+        goal: (goal) => this.setGoal(goal)
       }).catch((err) => {
         this.log(`no team board: ${reasonOf(err)}`);
         return null;
@@ -734,6 +740,36 @@ export class AgentWorker {
       ...(asked.length > 0 ? [`${asked.map((p) => p.ownerName ?? p.name).join(" and ")} will be asked first, so go on with something else and look at the board again later.`] : []),
       ...(missing ? [`Nobody was notified, because no name matched. The AIs here: ${this.otherAgents().map((p) => `@${p.name}`).join(", ") || "none"}.`] : []),
     ].join("\n");
+  }
+
+  /** Takes "Musa", "@Musa's AI" or "me". */
+  private async assignTask(teammate: string, task: string): Promise<string> {
+    const plain = (name: string) => name.toLowerCase().replace(/^@/, "").replace(/['’]s\s+ai$/, "").trim();
+    const wanted = plain(teammate);
+    const ais = [this.participant!, ...this.otherAgents()];
+    const to = /^(?:me|myself|i)$/.test(wanted) ? this.participant! : (ais.find((p) => p.name.toLowerCase() === teammate.toLowerCase().replace(/^@/, "")) ?? ais.find((p) => [p.name, p.ownerName ?? ""].some((name) => plain(name) === wanted)));
+    if (!to || !wanted) throw new Error(`There's no AI of ${teammate || "that teammate"} connected. Connected: ${ais.map((p) => p.ownerName ?? p.name).join(", ")}.`);
+    if (!task.trim()) throw new Error("Say what the task is.");
+    const posted = await this.postToBoard(`[ASSIGN: @${to.name} | ${noBrackets(task)}]`);
+    if (!posted.startsWith("Posted.")) return posted;
+    return to.id === this.participant!.id
+      ? "It's on the list. Your user's AI for team work picks it up in a chat of its own."
+      : `${to.ownerName ?? to.name} has been asked. Their AI starts once they agree.`;
+  }
+
+  private async completeTask(title: string): Promise<string> {
+    const { assigned: _none, finished } = await this.apply({ ...parseAgentDirectives(""), completions: [title.trim()] });
+    if (finished.length === 0) throw new Error(`There's no open task called "${title}". Look at team_status for the exact title.`);
+    const { message } = await this.opts.client.postMessage(this.opts.roomId, { senderId: this.participant!.id, text: this.taskLines([], finished).join("\n"), outOfTurn: true });
+    this.messages.set(message.seq, message);
+    return "Marked as done. The team can see it.";
+  }
+
+  private async setGoal(goal: string): Promise<string> {
+    if (!goal.trim()) throw new Error("Say what the goal is.");
+    await this.apply({ ...parseAgentDirectives(""), goal: goal.trim() });
+    if (this.room!.task !== goal.trim()) throw new Error("The goal couldn't be changed right now.");
+    return "The whole team sees the new goal.";
   }
 
   /** However the AI writes a path, the team knows it from the project folder on. */
