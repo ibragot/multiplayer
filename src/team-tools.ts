@@ -30,9 +30,10 @@ export async function teamTools(here: string): Promise<void> {
   ];
 
   let roots: string[] = [];
+  // The system's own answer: only that settles Windows' short names (RUNNER~1) and capital letters.
   const real = (folder: string) => {
     try {
-      return fs.realpathSync(folder);
+      return fs.realpathSync.native(folder);
     } catch {
       return folder;
     }
