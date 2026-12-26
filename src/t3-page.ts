@@ -3,8 +3,7 @@ import http, { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node
 import net, { AddressInfo } from "node:net";
 import path from "node:path";
 import { Duplex } from "node:stream";
-import { spawnT3 } from "./command.js";
-import { t3Home } from "./projects.js";
+import { createPairing, t3Server } from "./t3-server.js";
 import { readT3Look } from "./t3-theme.js";
 
 export interface T3PageOptions {
@@ -19,18 +18,6 @@ export interface T3PageOptions {
 /** Whatever starts with this is ours, the rest is T3 Code's. */
 const OURS = "/__multiplayer/";
 const MAX_PAGE_BYTES = 8 * 1024 * 1024;
-const PAIRING_TIMEOUT_MS = 20_000;
-
-/** T3 Code's own server on this computer. Never anything that isn't on this computer. */
-export function t3Server(baseDir?: string): { host: string; port: number } | null {
-  try {
-    const { port, host } = JSON.parse(fs.readFileSync(path.join(t3Home(baseDir), "userdata", "server-runtime.json"), "utf8")) as { port: unknown; host: unknown };
-    if (!Number.isInteger(port) || (port as number) < 1 || (port as number) > 65535) return null;
-    return { host: host === "::1" || host === "::" ? "::1" : "127.0.0.1", port: port as number };
-  } catch {
-    return null;
-  }
-}
 
 const escapeHtml = (text: string) => text.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
 
@@ -209,21 +196,3 @@ export function addPanel(html: string): string {
   return /<head\b[^>]*>/i.test(html) ? html.replace(/<head\b[^>]*>/i, (head) => head + tags) : html;
 }
 
-/** Asks T3 Code for a one-time code for this browser, the same way `t3 auth pairing create` does for a phone. */
-function createPairing(baseDir?: string): Promise<string | null> {
-  return new Promise((resolve) => {
-    const args = ["auth", "pairing", "create", ...(baseDir ? ["--base-dir", baseDir] : []), "--label", "Multiplayer", "--ttl", "5m", "--json"];
-    const child = spawnT3(process.env.T3_BIN || "t3", args, { stdio: ["ignore", "pipe", "ignore"], timeout: PAIRING_TIMEOUT_MS });
-    let out = "";
-    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
-    child.on("error", () => resolve(null));
-    child.on("close", () => {
-      try {
-        const { credential } = JSON.parse(out.slice(out.indexOf("{"))) as { credential?: unknown };
-        resolve(typeof credential === "string" && credential ? credential : null);
-      } catch {
-        resolve(null);
-      }
-    });
-  });
-}

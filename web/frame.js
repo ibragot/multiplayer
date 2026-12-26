@@ -51,7 +51,6 @@
 
   // T3 Code's colours, as they are right now.
   const COLOURS = ["background", "foreground", "card", "popover", "popover-foreground", "primary", "primary-foreground", "secondary", "secondary-foreground", "muted-foreground", "accent", "accent-foreground", "border", "input", "ring", "destructive", "destructive-foreground", "warning", "warning-foreground", "success", "sidebar", "sidebar-foreground", "sidebar-muted-foreground", "sidebar-border"];
-  let waiting = 0;
   let told = "";
   const tellColours = () => {
     const style = getComputedStyle(root);
@@ -94,20 +93,10 @@
     tell({ type: "at", path: pathname, project, signIn: pathname === "/pair" && !location.hash.includes("token=") });
   };
 
-  // T3 Code's name and logo are theirs, so this says what the page really is.
-  const relabel = () => {
-    const name = document.title.replace(/^\(\d+\) /, "").replace(/T3 Code(?: \([^)]*\))?/g, "Multiplayer") || "Multiplayer";
-    const title = waiting ? `(${waiting}) ${name}` : name;
-    if (document.title !== title) document.title = title;
-    for (const icon of document.querySelectorAll('link[rel~="icon"]')) {
-      if (!icon.href.endsWith("/__multiplayer/icon.svg")) icon.href = "/__multiplayer/icon.svg";
-    }
-  };
-
-  /* ---------- In T3 Code's top bar and sidebar ----------
-     Collaborate next to the project's name, Live chat above the chats once the project is shared, and
-     Join with a code below them. All of it is made here from fixed words: the panel only says which of
-     them to show. */
+  /* ---------- In T3 Code's page ----------
+     While the open project isn't shared, the only thing here is Collaborate in the top bar, and the page is
+     T3 Code's own in every other way. In a shared one, Live chat is above the chats and the panel is on the
+     right. All of it is made here from fixed words: the panel only says which of them to show. */
   const ICONS = {
     chat: "M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-5 4v-4H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z",
     people: "M10 11.500a3.500 3.500 0 1 0 0-7 3.500 3.500 0 0 0 0 7ZM3.500 20c.5-3.700 3-6 6.500-6 1.700 0 3.100.5 4.200 1.400M18.500 14v6M15.500 17h6",
@@ -128,26 +117,80 @@
     svg.append(path);
     return svg;
   };
-  const collaborate = (folder, title) => {
-    tellPlace(); // the chat may have been opened just now
-    tell({ type: "collaborate", folder, title });
-  };
   const button = (icon, label, onclick, props = {}) => make("button", { type: "button", onclick, ...props }, picture(icon), ...(label ? [make("span", { textContent: label })] : []));
-  const liveRow = button("chat", "Live chat", () => tell({ type: "live", open: true }), { className: "mp-row mp-live-row" });
-  liveRow.append(make("span", { className: "mp-live" }, make("i"), "Live"));
+
+  /** What the panel said last. Off is how it starts and what it goes back to. */
+  let now = { on: false, live: false, project: false, teams: false };
+
+  /* The menu under Collaborate */
+  const menu = make("div", { id: "multiplayer-menu", role: "menu", ariaLabel: "Collaborate", hidden: true });
+  let openedBy = null;
+  const closeMenu = () => {
+    menu.hidden = true;
+    openedBy?.setAttribute("aria-expanded", "false");
+    openedBy = null;
+  };
+  /** The panel may still be starting, or T3 Code may only just have opened this chat. */
+  let wanted = null;
+  const ask = (message) => {
+    closeMenu();
+    tellPlace();
+    if (ready) tell(message);
+    else wanted = message;
+  };
+  const choice = (icon, label, note, message) => {
+    const el = button(icon, label, () => ask(message), { role: "menuitem", tabIndex: -1 });
+    if (note) el.append(make("small", { textContent: note }));
+    return el;
+  };
+  const items = {
+    share: choice("people", "Share this project", "", { type: "share" }),
+    add: choice("people", "Add people", "", { type: "share" }),
+    none: choice("people", "Share this project", "Open a chat in it first", { type: "share" }),
+    join: choice("key", "Join with a code", "", { type: "join" }),
+    live: choice("chat", "Go to Live chat", "", { type: "live", open: true })
+  };
+  items.none.disabled = true;
+  menu.append(...Object.values(items));
+  const openMenu = (from) => {
+    if (openedBy) return closeMenu();
+    items.share.hidden = now.on || !now.project;
+    items.add.hidden = !now.on;
+    items.none.hidden = now.on || now.project;
+    items.live.hidden = now.on || !now.teams;
+    openedBy = from;
+    from.setAttribute("aria-expanded", "true");
+    menu.hidden = false;
+    const at = from.getBoundingClientRect();
+    const left = Math.max(8, Math.min(at.left, innerWidth - menu.offsetWidth - 8));
+    const below = at.bottom + 4 + menu.offsetHeight <= innerHeight;
+    Object.assign(menu.style, { left: `${left}px`, top: `${below ? at.bottom + 4 : at.top - 4 - menu.offsetHeight}px` });
+    [...menu.children].find((el) => !el.hidden && !el.disabled)?.focus();
+  };
+  menu.addEventListener("keydown", (e) => {
+    const all = [...menu.children].filter((el) => !el.hidden && !el.disabled);
+    const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+    if (step) all[(all.indexOf(document.activeElement) + step + all.length) % all.length]?.focus();
+    else if (e.key === "Escape" || e.key === "Tab") {
+      const from = openedBy;
+      closeMenu();
+      from?.focus();
+    } else return;
+    // Escape and the arrows do other things in T3 Code.
+    e.preventDefault();
+    e.stopPropagation();
+  });
+
   const WHY = "Work on this project with other people";
-  const share = button("people", "Collaborate", () => collaborate(), { id: "multiplayer-collaborate", title: WHY, ariaLabel: "Collaborate" });
-  share.hidden = true;
-  // Collaborate is in here too, but only shows while there is no top bar for it.
-  const section = make(
-    "div",
-    { id: "multiplayer-team" },
-    make("div", { className: "mp-line mp-shared" }, liveRow, button("people", "", () => collaborate(), { className: "mp-icon mp-instead", title: "Add people", ariaLabel: "Add people" })),
-    button("people", "Collaborate", () => collaborate(), { className: "mp-row mp-own mp-instead", title: WHY })
-  );
-  section.dataset.what = "none";
-  const join = button("key", "Join with a code", () => tell({ type: "join" }), { id: "multiplayer-join" });
-  let live = false;
+  const collaborate = (id, label) => {
+    const el = button("people", label, () => openMenu(el), { id, title: WHY, ariaLabel: "Collaborate", ariaHasPopup: "menu", ariaExpanded: "false" });
+    return el;
+  };
+  const share = collaborate("multiplayer-collaborate", "Collaborate");
+  /** Where there is no top bar, it's one more icon at the end of the sidebar. */
+  const small = collaborate("multiplayer-small", "");
+  const liveRow = button("chat", "Live chat", () => tell({ type: "live", open: true }), { id: "multiplayer-live" });
+  liveRow.append(make("span", { className: "mp-live" }, make("i"), "Live"));
 
   /** With less room than this in the top bar, its icon says enough. */
   const ROOM_FOR_WORDS = 520;
@@ -181,32 +224,54 @@
       }
       fit();
     }
-    section.classList.toggle("mp-no-bar", !there && Date.now() - barSeen >= NO_BAR_MS);
-  };
-
-  /** Above "Settled" at the end of the chats, or at the end of the sidebar while T3 Code shows something else there. */
-  const inEnd = (sidebar) => {
-    const settled = sidebar?.querySelector('[data-testid="sidebar-settled-header"]');
-    const before = settled ?? sidebar?.querySelector('[data-slot="sidebar-footer"]');
-    if (before && before.previousSibling !== join) before.before(join);
+    return there || Date.now() - barSeen < NO_BAR_MS;
   };
 
   /** T3 Code draws its page again now and then, so this looks whether everything is still there. */
   const inPlace = () => {
-    inTopBar();
     const sidebar = document.querySelector('[data-app-sidebar], [data-slot="sidebar-container"]');
-    inEnd(sidebar);
+    const icons = sidebar?.querySelector('[data-slot="sidebar-footer"] ul');
+    if (inTopBar()) {
+      if (small.isConnected) small.remove();
+    } else if (icons && small.parentElement !== icons) icons.append(small);
+    if (openedBy && !openedBy.isConnected) closeMenu();
+
     const header = sidebar?.querySelector('[data-slot="sidebar-group"]')?.parentElement;
-    if (header && section.parentElement !== header && !header.closest('[data-slot="scroll-area-viewport"]')) header.append(section);
-    for (const folder of sidebar?.querySelectorAll('[data-testid="sidebar-project-folder"]') ?? []) {
-      const row = folder.querySelector("[data-project-folder]");
-      if (!row || folder.querySelector(":scope > .mp-folder")) continue;
-      const title = () => row.querySelector("span")?.textContent.trim() ?? "";
-      folder.append(button("people", "", (e) => (e.stopPropagation(), collaborate(row.dataset.projectFolder, title())), { className: "mp-folder", title: "Collaborate", ariaLabel: "Collaborate on this project" }));
-    }
+    if (!now.on) {
+      if (liveRow.isConnected) liveRow.remove();
+    } else if (header && liveRow.parentElement !== header && !header.closest('[data-slot="scroll-area-viewport"]')) header.append(liveRow);
     // Live chat goes where the chats go: from the sidebar's edge on.
-    const box = sidebar?.getBoundingClientRect();
-    root.style.setProperty("--multiplayer-left", `${box && box.right > 0 && box.left <= 0 ? Math.round(box.right) : 0}px`);
+    const box = now.live && sidebar?.getBoundingClientRect();
+    if (box) root.style.setProperty("--multiplayer-left", `${box.right > 0 && box.left <= 0 ? Math.round(box.right) : 0}px`);
+    else if (root.style.getPropertyValue("--multiplayer-left")) root.style.removeProperty("--multiplayer-left");
+  };
+
+  /** Typing goes on where it was before the panel had something open, and T3 Code's shortcuts work again. */
+  let before = null;
+  const cover = (covering) => {
+    if (covering === frame.classList.contains("covering")) return;
+    frame.classList.toggle("covering", covering);
+    if (covering) {
+      before = document.activeElement === frame ? before : document.activeElement;
+      frame.focus();
+    } else if (document.activeElement === frame) {
+      frame.blur();
+      window.focus();
+      if (before?.isConnected && before !== document.body) before.focus();
+    }
+  };
+
+  const show = (said) => {
+    now = { on: said.on === true, live: said.on === true && said.live === true, project: said.project === true, teams: said.teams === true };
+    // With nothing here at all, it's T3 Code's page and nothing else.
+    if (now.on) root.dataset.multiplayer = said.open ? "open" : "closed";
+    else delete root.dataset.multiplayer;
+    cover(said.covering === true);
+    frame.classList.toggle("live", now.live);
+    liveRow.classList.toggle("mp-offline", said.online !== true);
+    liveRow.classList.toggle("mp-unseen", said.unseen === true);
+    liveRow.setAttribute("aria-current", String(now.live));
+    inPlace();
   };
 
   window.addEventListener("message", ({ source, origin, data }) => {
@@ -221,22 +286,10 @@
       told = at = "";
       tellColours();
       tellPlace();
-    } else if (data.type === "size") {
-      root.dataset.multiplayer = data.open ? "open" : "closed";
-      frame.classList.toggle("covering", data.covering === true);
-      frame.classList.toggle("live", data.live === true);
-    } else if (data.type === "team") {
-      live = data.live === true;
-      section.dataset.what = ["own", "shared"].includes(data.what) ? data.what : "none";
-      section.classList.toggle("mp-project", data.project === true);
-      share.hidden = data.project !== true;
-      section.classList.toggle("mp-offline", data.online !== true);
-      section.classList.toggle("mp-unseen", data.unseen === true);
-      liveRow.setAttribute("aria-current", String(live));
-    } else if (data.type === "waiting") {
-      waiting = Number(data.count) || 0;
-      relabel();
-    } else if (data.type === "open" && /^\/[\w-]+\/[\w:.%-]+$/.test(data.path)) {
+      if (wanted) tell(wanted);
+      wanted = null;
+    } else if (data.type === "show") show(data);
+    else if (data.type === "open" && /^\/[\w-]+\/[\w:.%-]+$/.test(data.path)) {
       // T3 Code's page listens for this, so it goes there without loading again.
       history.pushState({}, "", data.path);
       window.dispatchEvent(new PopStateEvent("popstate", { state: {} }));
@@ -246,19 +299,20 @@
     }
   });
 
-  root.dataset.multiplayer = "closed";
   document.addEventListener("DOMContentLoaded", () => {
     load();
-    document.body.append(frame);
+    document.body.append(frame, menu);
     inPlace();
     new MutationObserver(() => inPlace()).observe(document.body, { childList: true, subtree: true });
-    window.addEventListener("resize", inPlace);
+    window.addEventListener("resize", () => (closeMenu(), inPlace()));
+    window.addEventListener("blur", closeMenu); // into the panel, for example
+    document.addEventListener("pointerdown", (e) => {
+      if (openedBy && !menu.contains(e.target) && !openedBy.contains(e.target)) closeMenu();
+    }, true);
     // Clicking a chat goes back to the chats, also the one that was open before.
     document.addEventListener("click", (e) => {
-      if (live && e.target instanceof Element && e.target.closest("#root") && !e.target.closest('#multiplayer-team, #multiplayer-join, .mp-folder, [data-project-folder], [data-slot="sidebar-rail"], input')) tell({ type: "live", open: false });
+      if (now.live && e.target instanceof Element && e.target.closest("#root") && !e.target.closest('#multiplayer-live, #multiplayer-small, [data-slot="sidebar-rail"], input')) tell({ type: "live", open: false });
     }, true);
-    relabel();
-    new MutationObserver(relabel).observe(document.head, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["href"] });
     new MutationObserver(() => requestAnimationFrame(tellColours)).observe(root, { attributes: true, attributeFilter: ["class", "style", "data-theme"] });
     matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => requestAnimationFrame(tellColours));
     setInterval(() => {

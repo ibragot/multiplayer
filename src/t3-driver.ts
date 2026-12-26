@@ -2,6 +2,7 @@ import { spawnT3 } from "./command.js";
 import type { ModelChoice } from "./protocol.js";
 import { listProjects } from "./projects.js";
 import { T3Progress, T3TurnResult, createT3Runner } from "./t3-run.js";
+import { stopThread } from "./t3-stop.js";
 
 export interface StartThreadOptions {
   project: string;
@@ -15,6 +16,7 @@ export interface StartThreadOptions {
   baseDir?: string;
   timeoutMs?: number;
   onProgress?: (progress: T3Progress) => void;
+  signal?: AbortSignal;
 }
 
 export interface SendThreadOptions {
@@ -23,6 +25,7 @@ export interface SendThreadOptions {
   baseDir?: string;
   timeoutMs?: number;
   onProgress?: (progress: T3Progress) => void;
+  signal?: AbortSignal;
 }
 
 export type AgentTurnResult = T3TurnResult;
@@ -32,6 +35,8 @@ export interface AgentDriver {
   send(options: SendThreadOptions): Promise<AgentTurnResult>;
   models?(project: string, baseDir?: string): Promise<ModelChoice[]>;
   configure?(threadId: string, choice?: ModelChoice, baseDir?: string): Promise<ModelChoice | null>;
+  /** Stops whatever the AI is doing in a thread. */
+  halt?(threadId: string, baseDir?: string): Promise<unknown>;
 }
 
 export interface T3DriverConfig {
@@ -71,6 +76,10 @@ export class T3AgentDriver implements AgentDriver {
 
   configure(threadId: string, choice?: ModelChoice, baseDir?: string): Promise<ModelChoice | null> {
     return this.runner.configure(threadId, choice, baseDir);
+  }
+
+  halt(threadId: string, baseDir?: string): Promise<boolean> {
+    return stopThread(threadId, baseDir);
   }
 }
 

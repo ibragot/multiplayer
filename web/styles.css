@@ -1868,6 +1868,26 @@ div > .file-head:not(summary) .file-name {
   margin-left: auto;
 }
 
+#leave-dialog .dialog-actions,
+#notice-dialog .dialog-actions {
+  justify-content: flex-end;
+  margin-top: 18px;
+}
+
+#leave-dialog .btn-danger {
+  margin-left: 0;
+}
+
+#leave-dialog .btn-danger,
+#btn-leave-team {
+  color: var(--error-foreground);
+}
+
+#leave-text .dialog-note + .dialog-note,
+#btn-leave-team {
+  margin-top: 8px;
+}
+
 .switch-row {
   padding: 0;
   color: var(--text);
@@ -2631,11 +2651,16 @@ div > .file-head:not(summary) .file-name {
 
 :root[data-panel] .crumbs {
   flex: 1;
+  flex-wrap: wrap;
+  gap: 0 8px;
   min-width: 0;
 }
 
 :root[data-panel] .crumb-project {
   display: block;
+  flex: 1 1 0;
+  min-width: 0;
+  text-align: left;
   color: var(--text);
   font-weight: 600;
   overflow: hidden;
@@ -2732,7 +2757,7 @@ div > .file-head:not(summary) .file-name {
 /* One of the three at a time. */
 :root[data-panel] body:is([data-tab="activity"], [data-blank]) .panel,
 :root[data-panel] body:is([data-tab="artifact"], [data-tab="team"]):not([data-blank]) .center > .pane,
-:root[data-panel] body[data-blank] :is(#view-tabs, .monogram, .topbar .btn, #btn-panel-add) {
+:root[data-panel] body[data-blank] :is(#view-tabs, .monogram, .topbar .btn) {
   display: none;
 }
 
@@ -2787,6 +2812,22 @@ div > .file-head:not(summary) .file-name {
 
 :root[data-panel] .unofficial {
   margin-top: 22px;
+}
+
+/* The open chat isn't in a shared project: only dialogs are ever seen. */
+:root[data-panel="off"] .workspace {
+  display: none;
+}
+
+:root[data-panel] .panel-label {
+  display: block;
+  flex: 0 0 100%;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 :root[data-panel="closed"] .workspace {
@@ -2869,7 +2910,7 @@ div > .file-head:not(summary) .file-name {
   flex: 1;
 }
 
-:root[data-panel][data-live] :is(#view-tabs, #btn-panel-add, #link-open-thread),
+:root[data-panel][data-live] :is(#view-tabs, #link-open-thread),
 :root[data-panel][data-live][data-no-side] body:not([data-blank]) .panel {
   display: none;
 }
@@ -2885,6 +2926,7 @@ div > .file-head:not(summary) .file-name {
 
 :root[data-panel][data-live] .crumb-project {
   flex: 0 1 auto;
+  max-width: calc(100% - 120px);
 }
 
 :root[data-panel][data-live] body:not([data-blank]) .panel {

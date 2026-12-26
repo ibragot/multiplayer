@@ -263,7 +263,7 @@ function freeFolder(title: string, baseDir?: string, onlyOne = false): string {
 }
 
 /** If this doesn't work now, the first message to the AI adds it. */
-async function addToT3(title: string, folder: string, baseDir?: string): Promise<void> {
+export async function addToT3(title: string, folder: string, baseDir?: string): Promise<void> {
   const t3 = t3Command();
   await run(t3.file, [...t3.args, "project", "add", ...(baseDir ? ["--base-dir", baseDir] : []), "--title", title, folder], { env: t3.env });
 }

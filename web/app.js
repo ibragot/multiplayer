@@ -8,7 +8,6 @@ const STORAGE_LAYOUT = "multiplayer_layout_v1";
 const STORAGE_APP = "multiplayer_app_v1"; // key to the app on this computer
 const STORAGE_NOTIFY = "multiplayer_notify_v1";
 
-const STORAGE_SHARED = "multiplayer_shared_v1"; // own projects someone was sent a code for
 const STORAGE_PANEL = "multiplayer_panel_v1";
 
 /** This is the panel next to T3 Code: the same page, with only the team in it. */
@@ -74,7 +73,11 @@ const state = {
   newLink: false, // the invite link stopped working and there is another one
   panel: { open: true, tab: "activity", ...(PANEL ? load(STORAGE_PANEL, {}) : {}) }, // next to T3 Code
   chat: null, // the chat that's open in T3 Code: { thread } or { project }
-  chatHasProject: false, // and whether it's in a project on this computer
+  here: null, // the project it's in: { key, title, own, team }. `team` means it's shared, and only then is there anything to see
+  pinned: false, // or a project they went to from another chat
+  hasTeams: false,
+  sharing: null, // the project that's being shared right now: { title, error }
+  leaving: false,
   live: false, // whether Live chat fills the page next to T3 Code's sidebar
   unseen: false, // something was said on it since
   laneOf: null, // whose lane the dialog is about
@@ -425,16 +428,19 @@ function syncTheme() {
 /** Only T3 Code's page on this computer can have this panel in it; the server sees to that. */
 const tellPage = (message) => PANEL && window.parent.postMessage(message, "*");
 
+/** Whether there's anything to see in T3 Code: only while the open chat is in a shared project. */
+const isOn = () => Boolean(state.here?.team);
+const isLive = () => isOn() && state.live && Boolean(state.room);
+
 function applyPanel() {
   const { open } = state.panel;
-  const live = state.live && Boolean(state.room);
+  const live = isLive();
   // Live chat is in the middle then, so the side has the other two.
   const tab = live && state.panel.tab === "activity" ? "artifact" : state.panel.tab;
   document.documentElement.toggleAttribute("data-live", live);
   $("btn-right-artifact").setAttribute("aria-selected", String(tab === "artifact"));
   $("btn-right-team").setAttribute("aria-selected", String(tab === "team"));
-  const covering = document.querySelector("dialog[open]") !== null;
-  document.documentElement.dataset.panel = open || live ? "open" : "closed";
+  document.documentElement.dataset.panel = !isOn() ? "off" : open || live ? "open" : "closed";
   document.body.dataset.tab = tab;
   for (const btn of document.querySelectorAll("[data-panel-tab]")) btn.setAttribute("aria-selected", String(btn.dataset.panelTab === tab));
   $("right-panel-artifact").hidden = tab !== "artifact";
@@ -444,8 +450,22 @@ function applyPanel() {
   $("btn-toggle-right").title = does;
   $("btn-toggle-right").setAttribute("aria-label", does);
   $("btn-toggle-right").setAttribute("aria-expanded", String(open));
-  tellPage({ type: "size", open, covering, live });
-  tellTeam();
+  tellShow();
+}
+
+/** What T3 Code's page shows of this. Only ever yes or no, never text from anyone. */
+function tellShow() {
+  tellPage({
+    type: "show",
+    on: isOn(),
+    open: state.panel.open,
+    live: isLive(),
+    covering: document.querySelector("dialog[open]") !== null,
+    project: Boolean(state.here),
+    teams: state.hasTeams,
+    online: !state.lostSince,
+    unseen: state.unseen && !isLive()
+  });
 }
 
 function setPanel(patch) {
@@ -455,27 +475,6 @@ function setPanel(patch) {
   if (state.room) render(true);
 }
 
-/** Whether others are in this project, or were sent a code for it. */
-const isShared = () =>
-  state.role !== "owner" || Boolean(state.access.members?.length) || Boolean(load(STORAGE_SHARED, {})[state.roomId]) || agents().length > 1;
-
-/** What T3 Code's sidebar shows for this project. Only ever these few words, never text from anyone. */
-function tellTeam() {
-  if (!PANEL) return;
-  const what = !state.room ? "none" : isShared() ? "shared" : "own";
-  // Away from the chats, on T3 Code's list of issues for example, it's about the project in the panel.
-  const project = state.chat ? state.chatHasProject : Boolean(state.room);
-  $("invite-live").hidden = what !== "own";
-  tellPage({ type: "team", what, project, live: state.live && what === "shared", online: !state.lostSince, unseen: state.unseen && !state.live });
-}
-
-/** Someone is being sent a code or a link, so this project is a team's from now on. */
-function markShared() {
-  if (!state.roomId || state.role !== "owner" || isShared()) return;
-  save(STORAGE_SHARED, { ...load(STORAGE_SHARED, {}), [state.roomId]: true });
-  tellTeam();
-}
-
 /** Live chat in the middle, where a chat would be. */
 function setLive(live) {
   state.live = live;
@@ -483,23 +482,139 @@ function setLive(live) {
   if (live && state.focus) state.focus = null;
   applyPanel();
   if (state.room) render(true);
+  // It may have been about another project than the chat that's under it.
+  if (!live && state.pinned) void followChat(state.at).catch(() => {});
 }
 
-/**
- * Shows the code for a folder in T3 Code's sidebar, or for the project of the chat that's open. The panel
- * can still be on another project then, because it only follows chats of projects it knows.
- */
-async function collaborate(folder, title) {
-  const about = folder ? { folder, title } : state.chat;
-  if (about && state.app) {
-    const { key, title: name } = await appApi("GET", `at?${new URLSearchParams(about)}`);
-    if (!key) throw new Error(folder ? `Open a chat in ${title || "that project"} first, then click Collaborate again.` : "This chat isn't in a project on this computer. Open one that is, then click Collaborate again.");
-    if (key !== state.projectKey) await openProject(key, name);
-    while (state.switching === key) await new Promise((resolve) => setTimeout(resolve, 100)); // it was opening already
-    if (key !== state.projectKey) return; // it couldn't be opened, which the page says, or they went elsewhere
+/** Which project the open chat is in, if it's one on this computer. The panel follows it only into shared ones. */
+async function setHere(here) {
+  Object.assign(state, { here, pinned: false });
+  if (!isOn()) state.live = false;
+  applyPanel();
+  if (isOn() && here.key !== state.projectKey) await openProject(here.key, here.title);
+}
+
+const lookUp = async (about) => {
+  const { teams, ...found } = await appApi("GET", `at?${new URLSearchParams(about ?? {})}`);
+  state.hasTeams = teams;
+  return found;
+};
+
+/** Shares the project of the open chat, or gets the code for one that's shared already. */
+async function share() {
+  if (!state.app) return notConnected();
+  if (isOn()) {
+    while (state.switching) await new Promise((resolve) => setTimeout(resolve, 100)); // it was opening already
+    if (!state.room) throw new Error("The project isn't open yet. Try again in a moment.");
+    return openInvite();
   }
-  if (!state.room) return openPicker("all");
-  await openInvite();
+  const about = state.chat;
+  state.sharing = { title: state.here?.title ?? "this project" };
+  renderInvite();
+  $("invite-dialog").showModal();
+  try {
+    const found = await lookUp(about);
+    if (!found.key) throw new Error("This chat isn't in a project. Open one that is, then share it.");
+    const opened = await appApi("POST", found.team ? "open" : "share", { key: found.key, title: found.title }, AbortSignal.timeout(90_000));
+    Object.assign(state, { here: { ...found, team: true }, hasTeams: true });
+    await enterProject(opened);
+    state.sharing = null;
+    if ($("invite-dialog").open) await openInvite();
+  } catch (err) {
+    state.sharing = { ...state.sharing, error: err.message };
+    renderInvite();
+  }
+}
+
+/** Into Live chat of the team this person was in last, whatever chat is open. */
+async function goToLive() {
+  if (!isOn()) {
+    const [team] = (await appApi("GET", "teams")).teams;
+    if (!team) return;
+    await setHere({ ...team, team: true });
+    state.pinned = true;
+  }
+  if (state.room) setLive(true);
+}
+
+/** This browser has no key to the app yet, or the app didn't answer. */
+function notConnected() {
+  if (state.broken) return notice("Multiplayer couldn't start", state.broken, "Try again", () => location.reload());
+  notice("Multiplayer isn't connected here yet", "Click Connect. If that doesn't work, run npx t3-multiplayer again: it opens this page the right way.", "Connect", () => window.open("/", "_top")); // that page has the key, and comes back here with it
+}
+
+function notice(title, text, label = "OK", run) {
+  $("notice-title").textContent = title;
+  $("notice-text").textContent = text;
+  $("btn-notice").textContent = label;
+  state.noticed = run;
+  if (!$("notice-dialog").open) $("notice-dialog").showModal();
+}
+
+/** The project says this person isn't in it any more. If that's so, T3 Code goes back to normal. */
+async function checkOver() {
+  if (state.leaving || state.checkingOver || !state.projectKey) return;
+  state.checkingOver = true;
+  try {
+    const { projectKey: key, room } = state;
+    const seen = isOn() && state.here.key === key;
+    const { over } = await appApi("POST", "over", { key });
+    if (!over || state.projectKey !== key) return;
+    leaveRoom();
+    await followChat(state.at);
+    if (seen && room) notice(`${room.name} has ended`, "Its host ended it, or took you off the team. Your code, branches and chats are as you left them.");
+  } catch {
+    // The app is closed as well, so there's no telling yet.
+  } finally {
+    state.checkingOver = false;
+  }
+}
+
+/** Whether leaving ends it for the others too, because the project is on this computer. */
+const isHost = () => (state.here ? state.here.own === true : state.role === "owner");
+
+function openLeave() {
+  const name = state.room?.name ?? state.here?.title ?? "this project";
+  const host = isHost();
+  $("leave-title").textContent = host ? `End ${name} for everyone?` : `Leave ${name}?`;
+  setHtml(
+    $("leave-text"),
+    (host
+      ? ["The project runs on your computer, so it ends for the whole team. Everyone's AI stops, Live chat, lanes and tasks close, and everyone's T3 Code goes back to normal.", "If you share it again, it starts fresh with a new code."]
+      : ["Your AI stops, your lane ends, and tasks you didn't finish go back to the lead. The team sees on Live chat that you left.", "To come back you need a code, and the host has to let you in again."]
+    )
+      .concat(host ? "Nobody's code, branches, uncommitted changes or chats are touched." : "Your code, branches, uncommitted changes and chats stay as they are.")
+      .map((line) => `<p class="dialog-note">${line}</p>`)
+      .join("")
+  );
+  $("btn-leave").textContent = host ? "End for everyone" : "Leave team";
+  $("leave-error").hidden = true;
+  $("leave-dialog").showModal();
+}
+
+async function leaveTeam() {
+  if (state.leaving) return;
+  const name = state.room?.name ?? state.here?.title ?? "the project";
+  state.leaving = true;
+  $("btn-leave").disabled = true;
+  try {
+    const { reached } = await appApi("POST", "leave", { key: state.here?.key ?? state.projectKey });
+    leaveRoom();
+    state.here = null;
+    $("leave-dialog").close();
+    if (PANEL) await followChat(state.at);
+    else {
+      showBlank(`You left ${name}`, "", [["Open another project", "all"]]);
+      void refreshProjects();
+    }
+    if (!reached) notice(`You left ${name}`, "The host's computer couldn't be reached, so they still see you on the team. Ask them to remove you there.");
+  } catch (err) {
+    $("leave-error").textContent = err.message;
+    $("leave-error").hidden = false;
+  } finally {
+    state.leaving = false;
+    $("btn-leave").disabled = false;
+  }
 }
 
 /** The way to a chat inside T3 Code, from its link. */
@@ -511,26 +626,18 @@ function openThread(threadUrl) {
   if (path) tellPage({ type: "open", path: `/${path}` });
 }
 
-/** The panel is about the project of the chat that's open, if that's one of Multiplayer's. */
-async function followChat({ path, project }) {
+async function followChat({ path = "", project } = {}) {
   const thread = path.match(/^\/(?!(?:draft|settings|projects)\/)[\w-]+\/([\w:.%-]+)$/)?.[1];
   const about = project ? { project } : thread ? { thread: decodeURIComponent(thread) } : null;
   state.chat = about;
-  if (project && state.asked) state.askedAt ??= path;
-  if (!about || !state.app) return tellTeam();
-  let found = await appApi("GET", `at?${new URLSearchParams(about)}`);
+  if (!state.app) return;
+  let found = await lookUp(about);
   // T3 Code takes a moment to save a chat that was only just started.
-  for (let i = 0; i < 5 && !found.key && !found.noProject && state.chat === about; i++) {
+  for (let i = 0; about && i < 5 && !found.key && !found.noProject && state.chat === about; i++) {
     await new Promise((resolve) => setTimeout(resolve, 1000));
-    found = await appApi("GET", `at?${new URLSearchParams(about)}`);
+    found = await lookUp(about);
   }
-  if (state.chat !== about) return;
-  const { key, title, known } = found;
-  state.chatHasProject = Boolean(key);
-  tellTeam();
-  // Whoever asked for a project gets it, whatever empty chat T3 Code happens to start on.
-  if (project && state.asked && state.askedAt === path) return;
-  if (known && key !== state.projectKey) await openProject(key, title);
+  if (state.chat === about) await setHere(found.key ? found : null);
 }
 
 function bindPanel() {
@@ -542,13 +649,17 @@ function bindPanel() {
       state.at = { path: String(data.path), project: data.project };
       if (data.signIn) void signIn();
       void followChat(state.at).catch(() => {});
-    } else if (data.type === "live") setLive(data.open === true && Boolean(state.room));
-    else if (data.type === "collaborate") attempt(() => collaborate(data.folder && String(data.folder), String(data.title ?? "")));
-    else if (data.type === "join") openPicker("join");
+    } else if (data.type === "live") {
+      if (data.open === true) attempt(goToLive);
+      else setLive(false);
+    } else if (data.type === "share") attempt(share);
+    else if (data.type === "join") {
+      if (state.app) openPicker("join");
+      else notConnected();
+    }
   });
   $("btn-close-live").addEventListener("click", () => setLive(false));
   $("rail").addEventListener("click", () => setPanel({ open: true }));
-  $("btn-panel-add").addEventListener("click", () => openPicker("add"));
   $("view-tabs").addEventListener("click", (e) => {
     const tab = e.target.closest("[data-panel-tab]")?.dataset.panelTab;
     if (tab) setPanel({ tab });
@@ -562,7 +673,7 @@ function bindPanel() {
   });
   const watch = new MutationObserver(applyPanel);
   for (const dialog of document.querySelectorAll("dialog")) watch.observe(dialog, { attributes: true, attributeFilter: ["open"] });
-  showBlank("Connecting to your team…"); // from the start, so it can always be closed
+  showBlank("Opening…");
   tellPage({ type: "ready" });
 }
 
@@ -587,7 +698,6 @@ function renderRail() {
       .map((a) => `<span class="rail-person">${avatar(ownerOf(a))}<span class="dot" data-status="${isBusy(a) ? "thinking" : "online"}"></span></span>`)
       .join("")
   );
-  tellPage({ type: "waiting", count: waiting });
 }
 
 async function setTools(on) {
@@ -677,8 +787,10 @@ function render(forceScroll = false) {
   renderLeftNav();
   renderArtifact();
   renderTeam();
-  if (PANEL) renderRail();
-  tellTeam();
+  if (PANEL) {
+    renderRail();
+    tellShow();
+  }
   if (state.activeView === "activity") renderActivity(forceScroll);
   else renderChat(forceScroll);
   tick();
@@ -1481,6 +1593,9 @@ function renderTeam() {
       a.joinedAt.localeCompare(b.joinedAt)
   );
   const removable = new Set(state.role === "owner" ? list.map((p) => p.memberId).filter(Boolean) : []);
+  // Leaving is for whoever's computer keeps the project, or their part of it, connected.
+  $("btn-leave-team").hidden = !state.app || isWatching() || (!PANEL && isHost() && !state.access.members?.length);
+  $("btn-leave-team").textContent = isHost() ? "End for everyone" : "Leave team";
   setHtml(
     $("team-list"),
     list
@@ -1652,7 +1767,7 @@ const shareOrigin = () => state.access.shareUrl || location.origin;
 const buildInvite = () => inviteLink(shareOrigin(), state.access.inviteToken);
 const inviteCode = () => encodeInvite({ serverUrl: shareOrigin(), roomId: state.roomId, token: state.access.inviteToken });
 const inviteMessage = () =>
-  `Join ${state.room.name} on Multiplayer. Run this in a terminal, then click "Join with a code" and paste the code:\n\nnpx t3-multiplayer\n\n${inviteCode()}`;
+  `Join ${state.room.name} on Multiplayer. Run this in a terminal, then click Collaborate, "Join with a code" and paste the code:\n\nnpx t3-multiplayer\n\n${inviteCode()}`;
 
 async function openInvite() {
   const { roomId } = state;
@@ -1683,6 +1798,17 @@ async function getInvite(roomId, wifi = false) {
 }
 
 function renderInvite() {
+  const { sharing } = state;
+  if (sharing) {
+    $("invite-title").textContent = `Collaborate on ${sharing.title}`;
+    $("invite-link").textContent = sharing.error ? "Not shared" : "Connecting your AI…";
+    for (const button of $("invite-dialog").querySelectorAll("[data-copy-invite], [data-copy-message-invite]")) button.disabled = true;
+    for (const id of ["invite-watch", "invite-repository"]) $(id).hidden = true;
+    $("invite-warning").hidden = !sharing.error;
+    $("invite-warning").className = "dialog-warning";
+    setHtml($("invite-warning"), escapeHtml(sharing.error));
+    return;
+  }
   const own = state.app && state.role === "owner";
   const ready = !own || Boolean(state.reach);
   $("invite-title").textContent = `Collaborate on ${state.room.name}`;
@@ -1774,6 +1900,7 @@ async function catchUp() {
     else render();
   } catch (err) {
     if (err.status !== 401 && err.status !== 403 && err.status !== 404) return;
+    if (PANEL) return checkOver();
     if (state.app) {
       leaveRoom();
       void refreshProjects();
@@ -1923,7 +2050,10 @@ function eventHandlers() {
     syncTheme();
   };
 
-  bind("room.updated", (room) => (state.room = room));
+  bind("room.updated", (room) => {
+    state.room = room;
+    if (PANEL && room.status === "closed") void checkOver(); // ended from another window
+  });
   bind("participant.joined", setParticipant);
   bind("participant.updated", setParticipant);
   bind("participant.left", setParticipant);
@@ -2202,7 +2332,7 @@ function leaveRoom() {
     void api("POST", roomPath("/leave"), { participantId: state.me.id }).catch(() => {});
   }
   // Someone may be pasting an invite while their last project is still opening.
-  for (const dialog of document.querySelectorAll("dialog[open]:not(#picker)")) dialog.close();
+  for (const dialog of document.querySelectorAll("dialog[open]:not(#picker)")) if (!(state.sharing && dialog.id === "invite-dialog")) dialog.close();
   Object.assign(state, { live: false, unseen: false, laneOf: null, roomId: null, token: null, role: null, access: {}, newLink: false, me: null, room: null, pendingInvite: null, projectKey: null });
   document.title = "Multiplayer — Companion for T3 Code";
 }
@@ -2284,6 +2414,7 @@ async function openProject(key, title) {
   const current = () => state.openRun === run;
   const row = state.projects.find((p) => p.key === key);
   title ||= row?.title || "project";
+  if (PANEL && state.room) leaveRoom(); // it's about another project than the chat now
   if (state.room) renderProjects();
   else showBlank(`Opening ${title}…`);
   try {
@@ -2293,12 +2424,22 @@ async function openProject(key, title) {
     if (!current()) return;
     state.switching = null;
     if (state.room) return showToast(err.message);
+    if (PANEL) return waitForProject(key, title, err.message);
     showBlank(`${title} couldn't be opened`, err.message, [["Try again", "retry"], row?.team ? ["Paste a new code", "join"] : ["Open another project", "all"]]);
     state.retry = () => openProject(key, title);
   } finally {
     if (current()) state.switching = null;
     void refreshProjects();
   }
+}
+
+/** A teammate's computer may be off. It opens by itself once they're back, unless it's over. */
+async function waitForProject(key, title, why) {
+  const { over } = await appApi("POST", "over", { key }).catch(() => ({}));
+  if (over) return followChat(state.at);
+  state.retry = () => openProject(key, title);
+  showBlank(`${title} couldn't be opened`, why, [["Try again", "retry"], ...(state.here?.own ? [] : [["Paste a new code", "join"]]), [isHost() ? "End for everyone" : "Leave team", "leave"]]);
+  setTimeout(() => state.here?.key === key && !state.room && !state.leaving && !document.querySelector("dialog[open]") && void openProject(key, title), 20_000);
 }
 
 /** Stays where they are after all. */
@@ -2320,6 +2461,8 @@ async function startApp({ invite, roomId }) {
   theme.setT3(colours);
   state.userName = userName;
   setProjects(projects);
+  // Nothing opens by itself here: the panel follows the chats into shared projects.
+  if (PANEL) return invite && openPicker("join", invite);
   $("projects-label").hidden = false;
   $("chats-label").hidden = true;
   $("btn-back-lobby").hidden = true;
@@ -2342,7 +2485,7 @@ const PICKER = {
   new: { hint: "Project name", back: "add" },
   clone: { hint: "https://github.com/you/project", back: "add" },
   folder: { hint: "~/", back: "add" },
-  join: { hint: "Paste the code your teammate sent", back: "add" },
+  join: { hint: "Paste the code your teammate sent", back: PANEL ? "" : "add" },
   copy: { hint: "Search projects, or name a new one", back: "join" },
   waiting: { hint: "" }
 };
@@ -2354,6 +2497,7 @@ function openPicker(mode, text = "") {
     $("picker").showModal();
   }
   Object.assign(picker, { mode, at: 0 });
+  if (PANEL && mode === "copy") void refreshProjects().then(renderPicker);
   $("picker-input").value = text;
   $("picker-error").hidden = true;
   $("picker-input").focus();
@@ -2368,7 +2512,7 @@ function pickerError(message) {
 const act = (icon, title, sub, run) => ({ icon, title, sub, run });
 const baseName = (path) => path.split(/[\\/]/).filter(Boolean).pop() || path;
 
-const HOW_TO_INVITE = "Ask your teammate to click Collaborate, then Copy code, and send you all of it.";
+const HOW_TO_INVITE = "Ask your teammate to click Collaborate, then Add people, and send you the whole code.";
 
 /** Why this isn't an invite, for text that looks like it was meant to be one. */
 function inviteProblem(text, mode) {
@@ -2559,13 +2703,14 @@ async function join(path) {
     if (now.state === "failed") throw new Error(now.error);
     picker.joining = null;
     letIn = true;
+    if (PANEL) Object.assign(state, { here: { key: now.project.key, team: true }, pinned: true, hasTeams: true });
     $("picker").close();
     await enterProject(now.project);
     if (PANEL) setLive(true); // the board is what they came for
     void refreshProjects();
   } catch (err) {
     if (!letIn && picker.joining !== run) return; // they stopped waiting
-    if (letIn && !state.room) return showBlank("Couldn't open the project", err.message, [["Try the code again", "join"], ["Open another project", "all"]]);
+    if (letIn && !state.room) return showBlank("Couldn't open the project", err.message, [["Try the code again", "join"], ...(PANEL ? [] : [["Open another project", "all"]])]);
     picker.joining = null;
     const { invite } = picker;
     if (!$("picker").open) return showToast(err.message);
@@ -2744,7 +2889,7 @@ function bindEvents() {
   on("blank-actions", "click", (e) => {
     const action = e.target.closest("[data-blank-action]")?.dataset.blankAction;
     if (action === "retry") state.retry?.();
-    else if (action === "connect") window.open("/", "_top"); // that page has the key, and comes back here with it
+    else if (action === "leave") openLeave();
     else if (action) openPicker(action);
   });
   on("setting-name", "change", () =>
@@ -2755,7 +2900,7 @@ function bindEvents() {
     })
   );
   setInterval(() => {
-    if (state.app && !document.hidden && !state.switching) void refreshProjects();
+    if (state.app && !PANEL && !document.hidden && !state.switching) void refreshProjects();
   }, 5000);
   // Projects added in T3 Code meanwhile.
   window.addEventListener("focus", () => void refreshProjects());
@@ -2882,7 +3027,6 @@ function bindEvents() {
     else if ("stopLeading" in data) attempt(async () => { await endLane(getMyAgent().id, "lead"); showToast("You're asked about each report again"); });
     else if ("copyMessageInvite" in data) {
       void copyText(inviteMessage(), "Copied. Send it to your teammates.");
-      markShared();
     }
     else if ("tools" in data) attempt(() => setTools(data.tools === "on"));
     else if ("earlier" in data) showEarlier($(data.earlier));
@@ -2897,7 +3041,6 @@ function bindEvents() {
     else if ("wifiInvite" in data) attempt(() => getInvite(state.roomId, true));
     else if ("copyInvite" in data) {
       void copyText(inviteCode(), "Code copied. Send it to your teammates.");
-      markShared();
     }
     else if ("answer" in data) {
       if (justChanged(e)) return;
@@ -2981,14 +3124,18 @@ function bindEvents() {
 
   // Copying
   click("btn-copy-chat-link", () => {
-    markShared();
     return copyText(`${shareOrigin()}/r/${encodeURIComponent(state.roomId)}#token=${encodeURIComponent(state.access.watchToken)}`, "Link copied");
   });
-  on("invite-link", "copy", () => markShared()); // selected by hand
   click("btn-reset-links", async () => {
     state.access = await api("DELETE", roomPath("/access/links"));
     renderInvite();
     showToast("Old links stopped working. Your team stays in.");
+  });
+  click("btn-leave-team", openLeave);
+  click("btn-leave", leaveTeam);
+  click("btn-notice", () => {
+    $("notice-dialog").close();
+    state.noticed?.();
   });
   click("btn-copy-artifact", () => copyText(artifactToMarkdown(), "Copied as Markdown"));
 
@@ -3119,7 +3266,6 @@ async function bootFromUrl() {
 
   if (hash.get("app")) save(STORAGE_APP, (state.appKey = hash.get("app")));
   const hints = { here: hash.get("here") || "", invite: hash.get("invite") || "", roomId: match ? decodeURIComponent(match[1]) : hash.get("room") || "" };
-  state.asked = Boolean(hints.here || hints.roomId || hints.invite);
   if (PANEL) history.replaceState({}, "", location.search);
   else if (appKey() && location.search !== "?plain" && (await goToT3(hints))) return;
   const here = hints.here || "";
@@ -3137,9 +3283,7 @@ async function bootFromUrl() {
     else if (!match) history.replaceState({}, "", location.search === "?plain" ? "/?plain" : "/");
     return startApp(hints);
   }
-  if (PANEL) {
-    return showBlank("Your team isn't connected here yet", "Click Connect. If that doesn't bring your team back, run npx t3-multiplayer again: it opens this page the right way.", [["Connect", "connect"]]);
-  }
+  if (PANEL) return; // it's T3 Code as usual, and Collaborate says how to connect
   if (!match) return showStart();
   const roomId = decodeURIComponent(match[1]);
   const token = hash.get("token") || savedToken(roomId);
@@ -3167,10 +3311,7 @@ async function goToT3(hints) {
 /** Instead of a page that stays empty. */
 function showStuck(err) {
   console.error(err);
-  if (PANEL) {
-    state.retry = () => location.reload();
-    return showBlank("Your team couldn't be opened", err.message, [["Try again", "retry"]]);
-  }
+  if (PANEL) return void (state.broken = err.message);
   showWorkspace(false);
   showBusy();
   $("lobby-forms").hidden = true;

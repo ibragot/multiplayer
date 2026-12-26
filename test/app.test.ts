@@ -424,8 +424,8 @@ describe("Choosing a project in the app", () => {
       assert.equal(reopened.body.token, joined.token, reopened.body.error);
     }
     await ask(again.app, again.key, "POST", "open", { key: copy });
-    assert.equal(await at(), fs.realpathSync(copy), "unless it was used by itself since");
-    await ask(again.app, again.key, "POST", "leave", { roomId: project.roomId });
+    assert.equal(await at(), project.roomId, "also when it was used by itself since");
+    await ask(again.app, again.key, "POST", "leave", { key: project.roomId });
     assert.equal((await ask(again.app, again.key, "GET", "projects")).body.projects.some((p: any) => p.team), false);
   });
 
@@ -526,8 +526,12 @@ describe("Choosing a project in the app", () => {
     const { app, key } = await startApp({ dataDir });
     const running = await findRunningApp(dataDir);
     assert.equal(running!.startUrl(), app.startUrl());
+    // T3 Code gets to know the folder. Nothing of ours starts in it.
     await running!.open(folderIn(dir, "shop"));
-    assert.equal((await ask(app, key, "GET")).body.projects[0].key, path.join(dir, "shop"));
+    const added = fs.readFileSync(path.join(shared, "calls"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
+    assert.ok(added.some((args) => args[0] === "project" && args.at(-1) === path.join(dir, "shop")));
+    assert.equal(app.server.store.listRooms().length, 0);
+    assert.deepEqual((await ask(app, key, "GET", "teams")).body, { teams: [] });
     if (process.platform !== "win32") {
       for (const file of ["running.json", "app.json"]) assert.equal(fs.statSync(path.join(dataDir, file)).mode & 0o777, 0o600);
     }

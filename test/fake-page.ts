@@ -14,8 +14,20 @@ export class FakeElement {
   src = "";
   href = "";
   width = 800;
-  style: Record<string, unknown> = { setProperty() {} };
+  style: Record<string, any> = {
+    setProperty(name: string, value: string) {
+      this[name] = value;
+    },
+    getPropertyValue(name: string) {
+      return this[name] ?? "";
+    },
+    removeProperty(name: string) {
+      delete this[name];
+    }
+  };
+  disabled = false;
   onclick?: (event: unknown) => void;
+  private readonly heard: Record<string, (event: unknown) => void> = {};
   contentWindow?: unknown;
 
   constructor(readonly tag: string) {}
@@ -23,7 +35,8 @@ export class FakeElement {
   /** `data-project-folder` is `dataset.projectFolder`, as in a browser. */
   readonly dataset: Record<string, string> = new Proxy({} as Record<string, string>, {
     get: (_, key) => this.attributes[dataName(String(key))],
-    set: (_, key, value) => ((this.attributes[dataName(String(key))] = String(value)), true)
+    set: (_, key, value) => ((this.attributes[dataName(String(key))] = String(value)), true),
+    deleteProperty: (_, key) => delete this.attributes[dataName(String(key))]
   });
 
   readonly classList = {
@@ -36,6 +49,15 @@ export class FakeElement {
 
   get parentElement(): FakeElement | null {
     return this.parent;
+  }
+  get isConnected(): boolean {
+    return this.parent !== null;
+  }
+  get offsetWidth(): number {
+    return 200;
+  }
+  get offsetHeight(): number {
+    return 100;
   }
   get clientWidth(): number {
     return this.width;
@@ -54,6 +76,17 @@ export class FakeElement {
   setAttribute(name: string, value: string): void {
     this.attributes[name] = value;
   }
+  addEventListener(name: string, run: (event: unknown) => void): void {
+    this.heard[name] = run;
+  }
+  hear(name: string, event: object): void {
+    this.heard[name]!({ preventDefault() {}, stopPropagation() {}, ...event });
+  }
+  contains(other: FakeElement): boolean {
+    return other === this || this.all().includes(other);
+  }
+  focus(): void {}
+  blur(): void {}
   append(...nodes: Array<FakeElement | string>): void {
     for (const node of nodes) {
       if (typeof node === "string") this.textContent += node;
@@ -78,7 +111,7 @@ export class FakeElement {
     this.parent = null;
   }
   getBoundingClientRect() {
-    return { left: 0, right: this.width, width: this.width };
+    return { left: 0, right: this.width, width: this.width, top: 0, bottom: 40 };
   }
 
   /** Everything inside, in order. */

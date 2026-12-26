@@ -521,9 +521,12 @@ export class RoomServer {
     for (const listener of [...this.getRuntime(roomId).listeners]) if (whom(listener.access)) listener.answer();
   }
 
-  private removeMember(roomId: string, memberId: string): void {
+  /** Someone goes, or is taken off the team. Their key stops working, and what they had left to do is the lead's to give out again. */
+  private removeMember(roomId: string, memberId: string, how: "left" | "removed"): void {
     for (const p of this.store.getParticipants(roomId)) {
-      if (p.memberId === memberId && p.status !== "offline") this.removeParticipant(roomId, p.id);
+      if (p.memberId !== memberId || p.status === "offline") continue;
+      this.getRuntime(roomId).busy.delete(p.id); // the lead hears about what's unfinished below
+      this.removeParticipant(roomId, p.id);
     }
     const { member, participants, tasks } = this.store.removeMember(roomId, memberId);
     this.disconnect(roomId, (access) => scopeOf(access) === memberId);
@@ -535,7 +538,36 @@ export class RoomServer {
     this.emit(roomId, "room.updated", stripJoinToken(this.store.getRoom(roomId)));
     this.emitArtifact(roomId);
     this.emitAccess(roomId);
-    this.postSystemMessage(roomId, `${member.name} was removed from the project.`, "system", { aside: true });
+    const lanes = participants.flatMap((p) => (p.lane ? [p.lane.name] : []));
+    const titles = tasks.map((t) => headline(t.title)).join("; ");
+    const said = [
+      how === "left" ? `${member.name} left the team.` : `${member.name} was removed from the project.`,
+      ...(lanes.length > 0 ? [`The lane ${lanes.join(", ")} is free again.`] : []),
+      ...(tasks.length > 0 ? [`Not finished, so someone else has to take over: ${titles}`] : [])
+    ];
+    const { seq } = this.postSystemMessage(roomId, said.join(" "), "system", { aside: true });
+    const agent = participants.find((p) => p.kind === "agent");
+    if (agent && tasks.length > 0) this.reportToLead(roomId, seq, agent, `${member.name} left with unfinished tasks`, `. Give them to someone else: ${titles}`);
+  }
+
+  /** The host ends it for everyone. Teammates' next request is refused, which tells their computers that it's over. */
+  endProject(roomId: string, by: string): void {
+    if (!this.store.has(roomId) || this.store.getRoom(roomId).status === "closed") return;
+    this.clearTurns(roomId);
+    this.postSystemMessage(roomId, `${by} ended this project for everyone.`, "system", { aside: true });
+    this.store.closeRoom(roomId);
+    this.emit(roomId, "room.updated", stripJoinToken(this.store.getRoom(roomId)));
+    this.disconnect(roomId, (access) => access.role !== "owner");
+  }
+
+  /** Back to answering only this computer. */
+  async stopListeningOutside(): Promise<void> {
+    await Promise.all(
+      this.extraServers.splice(0).map((server) => {
+        server.closeAllConnections();
+        return new Promise<void>((resolve) => server.close(() => resolve()));
+      })
+    );
   }
 
   private emit<T>(roomId: string, type: RoomEventType, data: T, audience?: Audience): RoomEvent<T> {
@@ -1778,6 +1810,13 @@ export class RoomServer {
         sendJson(res, 200, { proof });
         return;
       }
+      // DELETE /rooms/:id/access/me -> leave the team
+      if (method === "DELETE" && subId === "me") {
+        if (access.role !== "member") throw new StoreError(409, "You're not on this team.");
+        this.removeMember(roomId, access.member.id, "left");
+        sendJson(res, 200, {});
+        return;
+      }
       ownerOnly(access);
       // POST /rooms/:id/access/:id { allow } -> let someone in, or don't
       if (method === "POST" && subId) {
@@ -1796,7 +1835,7 @@ export class RoomServer {
       }
       // DELETE /rooms/:id/access/:id -> remove someone
       if (method === "DELETE" && subId) {
-        this.removeMember(roomId, subId);
+        this.removeMember(roomId, subId, "removed");
         sendJson(res, 200, this.accessInfo(roomId, access));
         return;
       }

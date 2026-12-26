@@ -66,6 +66,17 @@ function saveKey(roomId: string, saved: SavedKey): void {
   }
 }
 
+/** After leaving, coming back takes a click from the host again. */
+export function forgetKey(roomId: string): void {
+  const { [roomId]: gone, ...others } = savedKeys();
+  if (!gone) return;
+  try {
+    saveFile(KEYS_FILE(), JSON.stringify(others, null, 2));
+  } catch {
+    // The host took it back as well.
+  }
+}
+
 const sha256 = (text: string) => crypto.createHash("sha256").update(text).digest("base64url");
 
 /**

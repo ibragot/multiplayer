@@ -1,6 +1,13 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import type { ModelChoice } from "./protocol.js";
 
+/** The project was closed while the AI's owner still had a question to answer. */
+export class StoppedWaiting extends Error {
+  constructor() {
+    super("Nobody waits for this answer any more.");
+  }
+}
+
 export interface T3Progress {
   threadId: string;
   /** Opens the thread in T3 Code. */
@@ -25,6 +32,8 @@ export interface T3TurnRequest {
   baseDir?: string;
   timeoutMs?: number;
   onProgress?: (progress: T3Progress) => void;
+  /** Nobody waits for the reply any more. */
+  signal?: AbortSignal;
 }
 
 export interface T3TurnResult {
@@ -206,16 +215,21 @@ export function createT3Runner(deps: T3RunnerDeps) {
     };
   };
 
-  /** The AI asked its owner a question in T3 Code: wait for the answer, then for the reply. */
+  /**
+   * The AI asked its owner a question in T3 Code: wait for the answer, then for the reply. The owner may
+   * take as long as they like; only the AI's own time counts.
+   */
   const waitForAnswer = async (threadId: string, deadline: number, req: T3TurnRequest): Promise<string | null> => {
     let misses = 0;
-    while (Date.now() < deadline && misses < 5) {
+    let lookedAt = Date.now();
+    while (Date.now() < deadline && misses < 5 && !req.signal?.aborted) {
       const snapshot = await show(threadId, req.baseDir);
       if (!snapshot) {
         misses++;
       } else {
         misses = 0;
         const needsInput = snapshot.thread.pendingRequestCount > 0;
+        if (needsInput) deadline += Date.now() - lookedAt;
         if (!needsInput && !snapshot.thread.activeRunId) return lastReply(snapshot, snapshot.thread.latestRunId);
         if (req.onProgress) {
           req.onProgress({
@@ -226,9 +240,24 @@ export function createT3Runner(deps: T3RunnerDeps) {
           });
         }
       }
+      lookedAt = Date.now();
       await sleep(Math.max(deps.pollMs, 250));
     }
     return null;
+  };
+
+  /**
+   * T3 Code takes whatever is sent to a thread with an open question for the answer to it. So news from the
+   * team waits until its owner has answered.
+   */
+  const untilAnswered = async (threadId: string, req: T3TurnRequest): Promise<void> => {
+    while (!req.signal?.aborted) {
+      const snapshot = await show(threadId, req.baseDir);
+      if (!snapshot || !(snapshot.thread.pendingRequestCount > 0)) return;
+      req.onProgress?.({ threadId, url: snapshot.thread.link, text: lastReply(snapshot, snapshot.thread.activeRunId), needsInput: true });
+      await sleep(Math.max(deps.pollMs, 250));
+    }
+    throw new StoppedWaiting();
   };
 
   /**
@@ -292,6 +321,7 @@ export function createT3Runner(deps: T3RunnerDeps) {
 
   const turn = async (req: T3TurnRequest): Promise<T3TurnResult> => {
     const timeoutMs = req.timeoutMs || deps.timeoutMs;
+    if (req.threadId) await untilAnswered(req.threadId, req);
     const deadline = Date.now() + timeoutMs;
     const progress = watch(req.onProgress, req.baseDir);
     try {
@@ -337,7 +367,7 @@ export function createT3Runner(deps: T3RunnerDeps) {
         if (reply !== null) {
           result.text = reply;
           result.waitingForInput = false;
-        }
+        } else if (req.signal?.aborted) throw new StoppedWaiting();
       }
       return result;
     } finally {

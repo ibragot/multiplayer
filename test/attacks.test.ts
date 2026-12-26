@@ -211,7 +211,7 @@ describe("A fake invite", () => {
   it("can't pass for a project on this computer", async () => {
     const { app } = await startApp();
     const project = await app.openProject(folder());
-    await (app as any).leave(project);
+    await (app as any).drop(project.roomId).worker.stop();
     await assert.rejects(app.joinTeam(`http://127.0.0.1:1/r/${project.roomId}#token=x`, folder()), /your own project/);
   });
 });

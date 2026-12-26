@@ -403,7 +403,16 @@ describe("The public link when the app stops", { skip: process.platform === "win
         }
       };
       try {
-        await until(() => /Press Ctrl\+C/.test(out) && fs.existsSync(pidFile) && running());
+        await until(() => /Press Ctrl\+C/.test(out));
+        assert.equal(fs.existsSync(pidFile), false); // nothing is shared yet
+        const link = new URL(out.match(/http\S+#app=\S+/)![0]);
+        const shared = await fetch(`${link.origin}/app/share`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${link.hash.slice("#app=".length)}` },
+          body: JSON.stringify({ key: home })
+        });
+        assert.equal(shared.status, 200, await shared.text());
+        await until(() => fs.existsSync(pidFile) && running());
         for (const signal of signals) {
           app.kill(signal);
           await sleep(100);

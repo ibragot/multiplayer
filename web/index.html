@@ -173,15 +173,13 @@
             <span id="top-active-view" class="crumb-view"></span>
             <span class="live-pill live-only"><i></i>Live</span>
             <span class="watching-tag">Watching</span>
+            <small class="panel-label panel-only">Multiplayer, unofficial</small>
           </div>
           <a id="link-open-thread" class="btn btn-quiet" target="_blank" rel="noopener noreferrer" title="Open this AI's thread in T3 Code" hidden>
             <svg class="i"><use href="#i-external" /></svg>
             <span>Open in T3 Code</span>
           </a>
           <button id="btn-close-live" class="btn btn-quiet live-only" type="button">Back to my chats</button>
-          <button id="btn-panel-add" class="icon-btn panel-only" type="button" aria-label="Add a project or join a team" title="Add a project or join a team">
-            <svg class="i"><use href="#i-plus" /></svg>
-          </button>
           <button id="btn-pause" class="needs-member btn btn-quiet" type="button" hidden></button>
           <button class="btn btn-quiet needs-member" type="button" data-open-invite title="Collaborate: add people">
             <svg class="i"><use href="#i-invite" /></svg>
@@ -281,6 +279,7 @@
               <svg class="i"><use href="#i-invite" /></svg>
               <span>Add people</span>
             </button>
+            <button id="btn-leave-team" class="btn btn-quiet btn-danger btn-block" type="button">Leave team</button>
           </div>
         </div>
       </aside>
@@ -418,7 +417,7 @@
         <h2 id="invite-title">Collaborate</h2>
         <button class="icon-btn" type="button" data-close-dialog aria-label="Close"><svg class="i"><use href="#i-close" /></svg></button>
       </header>
-      <p class="dialog-note">Send this code to your teammates. They start Multiplayer, click <strong>Join with a code</strong> and paste it. You let each person in when they show up here.<span id="invite-live" hidden> Live chat will appear in your sidebar.</span></p>
+      <p class="dialog-note">Send this code to your teammates. They start Multiplayer, click <strong>Collaborate</strong>, then <strong>Join with a code</strong>, and paste it. You let each person in when they show up here.</p>
       <div class="copy-box">
         <code id="invite-link"></code>
         <div class="copy-actions">
@@ -433,6 +432,30 @@
         <p class="dialog-note">For judges and friends. They see what each AI is doing and who does what, but no chats or code, and they can't change anything.</p>
         <button id="btn-copy-chat-link" class="btn btn-quiet" type="button">Copy watch link</button>
         <p class="dialog-note">Sent a link to the wrong person? <button id="btn-reset-links" class="link-btn" type="button">Make new links</button></p>
+      </div>
+    </dialog>
+
+    <!-- Leave, or end it for everyone -->
+    <dialog id="leave-dialog" class="dialog" aria-labelledby="leave-title">
+      <header>
+        <h2 id="leave-title"></h2>
+      </header>
+      <div id="leave-text"></div>
+      <p id="leave-error" class="form-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="btn btn-quiet" type="button" data-close-dialog autofocus>Cancel</button>
+        <button id="btn-leave" class="btn btn-quiet btn-danger" type="button"></button>
+      </div>
+    </dialog>
+
+    <!-- Something to know, such as that the host ended the project -->
+    <dialog id="notice-dialog" class="dialog" aria-labelledby="notice-title">
+      <header>
+        <h2 id="notice-title"></h2>
+      </header>
+      <p id="notice-text" class="dialog-note"></p>
+      <div class="dialog-actions">
+        <button id="btn-notice" class="btn btn-primary" type="button" autofocus></button>
       </div>
     </dialog>
 

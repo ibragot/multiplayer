@@ -36,7 +36,7 @@ import {
   sameOwner
 } from "./protocol.js";
 import { AgentDriver, T3AgentDriver, explainT3Error } from "./t3-driver.js";
-import type { T3Progress } from "./t3-run.js";
+import { StoppedWaiting, T3Progress } from "./t3-run.js";
 
 export interface AgentWorkerOptions {
   client: RoomClient;
@@ -164,6 +164,8 @@ interface Work {
   /** The model it runs on, as far as we know. */
   model?: string;
   queue: Promise<void>;
+  /** The AI is on it right now. */
+  busy?: boolean;
 }
 
 interface Ask {
@@ -211,6 +213,11 @@ const DELIVER_FOR_MS = 30 * 60_000;
 /** And to join, once let in. */
 const JOIN_FOR_MS = 30_000;
 
+/** T3 Code only shows that an AI needs its owner when it asks with its own tool. Text in a reply looks finished. */
+const ASK_YOUR_OWNER =
+  "When you need your owner, for an answer, a decision, a sign-in or anything only they can do, ask them right here with your question tool (such as AskUserQuestion or request_user_input) and wait. T3 Code then shows them that you need them. They miss a question that is only in your reply or on the team board. For a sign-in, say in the question where and how, with an answer like \"Done\" to pick. Don't ask what you can find out or decide yourself; what a teammate knows, ask on the board.";
+const ASK_REMINDER = "If you need your owner, ask with your question tool in this chat, not in your reply.";
+
 /** Brackets would end the line a task is written in. */
 const noBrackets = (text: string) => text.replaceAll("[", "(").replaceAll("]", ")");
 
@@ -256,6 +263,9 @@ export class AgentWorker {
   private readonly announced = new Set<string>();
   private handledTurnIds = new Set<string>();
   private stopped = false;
+  /** Left for good, so what its AI is doing for the team doesn't count any more. */
+  private left = false;
+  private over = new AbortController();
 
   constructor(options: AgentWorkerOptions) {
     this.opts = options;
@@ -282,6 +292,7 @@ export class AgentWorker {
 
   async start(): Promise<Participant> {
     this.stopped = false;
+    this.over = new AbortController();
 
     const theme = this.opts.readTheme?.() ?? null;
     this.lastTheme = JSON.stringify(theme);
@@ -433,15 +444,27 @@ export class AgentWorker {
     await this.opts.client.updateParticipant(this.opts.roomId, this.participant!.id, { models }).catch(() => {});
   }
 
+  /** Leaves the team for good, so the AI stops too, whatever it's in the middle of. Its chats stay as they are. */
+  async quit(): Promise<void> {
+    this.left = true;
+    const chats = [...this.chats.values()].filter((work) => work.busy);
+    await Promise.all([this.stop(), ...[this.team, ...chats].map((work) => this.halt(work.threadId))]);
+  }
+
+  private async halt(threadId: string | undefined): Promise<void> {
+    if (threadId) await this.driver.halt?.(threadId, this.opts.baseDir).catch(() => {});
+  }
+
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    this.over.abort();
     for (const timer of this.timers.splice(0)) clearInterval(timer);
     this.subscription?.close();
     this.subscription = null;
     await this.board?.close();
     this.board = null;
-    if (this.participant) {
+    if (this.participant && !this.left) {
       await this.opts.client.leaveRoom(this.opts.roomId, this.participant.id).catch(() => {});
     }
   }
@@ -548,9 +571,11 @@ export class AgentWorker {
   /** Asks T3 Code for a reply in one thread and reports what the AI is doing meanwhile. */
   private async askT3(work: Work, ask: Ask): Promise<string> {
     this.running++;
+    work.busy = true;
     try {
       return await this.runT3(work, ask);
     } finally {
+      work.busy = false;
       this.running--;
     }
   }
@@ -564,6 +589,8 @@ export class AgentWorker {
     let lastSeen = "";
     let asked = false;
     const onProgress = (progress: T3Progress) => {
+      // Its thread was only just being made when they left.
+      if (this.left && !work.threadId) void this.halt((work.threadId = progress.threadId));
       if (this.stopped) return;
       work.threadId = progress.threadId;
       if (progress.needsInput && !asked) this.say("Your AI has a question. Answer it in T3 Code.");
@@ -585,7 +612,7 @@ export class AgentWorker {
     };
 
     const { baseDir } = this.opts;
-    const common = { baseDir, timeoutMs: this.opts.turnTimeoutMs, onProgress };
+    const common = { baseDir, timeoutMs: this.opts.turnTimeoutMs, onProgress, signal: this.over.signal };
     const start = async () => {
       const res = await this.driver.start({
         ...common,
@@ -1030,6 +1057,7 @@ export class AgentWorker {
       });
       Object.assign(work, { introduced: true, rules, goal: task, others });
     } catch (err) {
+      if (this.left || err instanceof StoppedWaiting) return;
       this.log(`tab driver failed: ${reasonOf(err)}`);
       const text = explainT3Error(err);
       this.say(`Problem: ${text}`);
@@ -1038,6 +1066,7 @@ export class AgentWorker {
       return;
     }
 
+    if (this.left) return;
     const model = await this.findModel(work);
     if (work.threadId !== before || model) {
       await client.updateTab(roomId, tabId, { threadId: work.threadId, ...(model ? { model } : {}) }).catch(() => {});
@@ -1287,6 +1316,7 @@ export class AgentWorker {
       ...(leadLine ? [leadLine] : []),
       this.myLane(),
       `Rules: ${room.rules}`,
+      ASK_YOUR_OWNER,
       ...(room.mode === "code" ? this.boardGuide() : []),
       "",
       `Shared Task:`,
@@ -1340,7 +1370,8 @@ export class AgentWorker {
     if (leadLine) lines.push("", leadLine);
     lines.push(
       "",
-      `It is your turn (${turn.reason}). Respond to the room (or reply [PASS] if you have nothing to add, or include [DONE] if complete).`
+      `It is your turn (${turn.reason}). Respond to the room (or reply [PASS] if you have nothing to add, or include [DONE] if complete).`,
+      ASK_REMINDER
     );
     return lines.join("\n");
   }
@@ -1384,6 +1415,7 @@ export class AgentWorker {
       Object.assign(work, { introduced: true, rules, goal: task });
       this.lastTeamTurnAt = turn.assignedAt;
     } catch (err) {
+      if (this.left || err instanceof StoppedWaiting) return;
       this.log(`driver failed: ${reasonOf(err)}`);
       const why = explainT3Error(err);
       this.say(`Problem: ${why}`);
@@ -1395,6 +1427,7 @@ export class AgentWorker {
       this.onTeamWork = false;
     }
 
+    if (this.left) return;
     const latencyMs = Date.now() - startedAt;
     this.lastDeliveredSeq = Math.max(this.lastDeliveredSeq, latestSeqBeforeTurn);
     void this.syncChanges();

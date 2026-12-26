@@ -11,6 +11,8 @@ const MODULES = [
   "changes",
   "projects",
   "t3-run",
+  "t3-server",
+  "t3-stop",
   "t3-driver",
   "t3-theme",
   "tunnel",

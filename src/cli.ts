@@ -238,9 +238,9 @@ function printHelp(): void {
 An unofficial companion for T3 Code.
 
 USAGE
-  npx t3-multiplayer                    Opens the app on your latest project. Switch or join a team there.
+  npx t3-multiplayer                    Opens T3 Code with a Collaborate button to share a project or join one
   npx t3-multiplayer <code>             The same, with a teammate's code already filled in
-  npx t3-multiplayer <project-folder>   Goes straight into that project
+  npx t3-multiplayer <project-folder>   The same, and adds that folder to T3 Code
 
 OPTIONS
   --hide-changes      Don't show teammates what changes in your project folder
@@ -249,7 +249,7 @@ OPTIONS
   --only-tagged       Your team's AIs only read posts that name them (uses less of everyone's AI plan)
   --max-turns <n>     Pause a new project after this many AI turns (default 60, 0 for never)
   --local             Same Wi-Fi only, even if cloudflared is installed
-  --plain             A simple page of its own instead of T3 Code's page with your team in it
+  --plain             A simple page of its own instead of T3 Code's, straight in your latest project
   --no-open           Don't open the browser
   --port <number>     Default 4317
 
@@ -341,7 +341,7 @@ async function cmdApp(parsed: ParsedArgs, invite?: string): Promise<void> {
   });
 
   try {
-    if (!invite) app.prepareInvites();
+    app.resume();
     if (folder) await app.openFolder(folder, fresh);
     const url = app.startUrl(folder ? { here: path.resolve(folder) } : hints);
     out();

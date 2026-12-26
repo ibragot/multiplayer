@@ -10,7 +10,8 @@ import { afterEach, describe, it } from "node:test";
 import vm from "node:vm";
 import { AppOptions, MultiplayerApp } from "../src/app.js";
 import { projectFolder } from "../src/projects.js";
-import { addPanel, t3Server } from "../src/t3-page.js";
+import { addPanel } from "../src/t3-page.js";
+import { t3Server } from "../src/t3-server.js";
 import { hasTeamTools, refreshTeamTools, setTeamTools } from "../src/t3-tools.js";
 import { fakeT3 } from "./fake-t3.js";
 import { removeDir } from "./remove-dir.js";
@@ -230,7 +231,7 @@ describe("T3 Code's page with the team next to it", () => {
       const url = new URL(address);
       const listeners: Record<string, (event: unknown) => void> = {};
       const on = (name: string, run: (event: unknown) => void) => (listeners[name] = run);
-      const element = (): any => ({ dataset: {}, style: { setProperty() {} }, classList: { toggle() {}, contains: () => false }, contentWindow: { postMessage() {} }, append() {}, remove() {}, setAttribute() {}, querySelectorAll: () => [], getBoundingClientRect: () => ({}) });
+      const element = (): any => ({ dataset: {}, style: { setProperty() {}, getPropertyValue: () => "" }, classList: { toggle() {}, contains: () => false }, addEventListener() {}, contentWindow: { postMessage() {} }, append() {}, remove() {}, setAttribute() {}, querySelectorAll: () => [], getBoundingClientRect: () => ({}) });
       const frame = element();
       const storage = { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v), removeItem: (k: string) => void kept.delete(k) };
       const document = { title: "", documentElement: element(), head: element(), body: element(), createElement: (tag: string) => (tag === "iframe" ? frame : element()), createElementNS: element, querySelector: () => null, querySelectorAll: () => [], addEventListener: on };
@@ -290,9 +291,9 @@ describe("T3 Code's page with the team next to it", () => {
     ]);
     const { app, key } = await startApp({ baseDir: home });
     const at = async (project: string) => (await fetch(`${app.url}/app/at?project=${project}`, { headers: { Authorization: `Bearer ${key}` } })).json();
-    assert.deepEqual(await at("p1"), { key: shop, title: "My Shop", known: false });
-    assert.deepEqual(await at("p2"), { noProject: true });
-    assert.deepEqual(await at("p3"), {}); // not saved yet, or on another computer
+    assert.deepEqual(await at("p1"), { key: shop, title: "My Shop", own: true, team: false, teams: false });
+    assert.deepEqual(await at("p2"), { teams: false, noProject: true });
+    assert.deepEqual(await at("p3"), { teams: false }); // not saved yet, or on another computer
   });
 });
 

@@ -197,6 +197,11 @@ export class RoomClient {
     return this.request("DELETE", `/rooms/${encodeURIComponent(roomId)}/access/${encodeURIComponent(memberId)}`);
   }
 
+  /** Gives up this person's own key. Their AI, its lane and its unfinished tasks go with it. */
+  async leaveTeam(roomId: string, signal?: AbortSignal): Promise<void> {
+    await this.request("DELETE", `/rooms/${encodeURIComponent(roomId)}/access/me`, undefined, signal);
+  }
+
   /** Replaces the invite and watch links. */
   async resetLinks(roomId: string): Promise<AccessInfo> {
     return this.request("DELETE", `/rooms/${encodeURIComponent(roomId)}/access/links`);

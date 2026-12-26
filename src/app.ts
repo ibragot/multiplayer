@@ -6,9 +6,9 @@ import path from "node:path";
 import { AgentWorker, AgentWorkerOptions, OwnerConsent } from "./agent-worker.js";
 import { boardDir } from "./board.js";
 import { changesIn } from "./changes.js";
-import { RoomClient } from "./client.js";
-import { connectToTeam } from "./join-main.js";
-import { LocalProject, NoCopyError, ProjectError, copyOf, createProject, expandHome, isFolder, listFolders, listProjects, projectAt, projectFolder, repositoryOf, t3Home } from "./projects.js";
+import { ClientError, RoomClient } from "./client.js";
+import { connectToTeam, forgetKey } from "./join-main.js";
+import { LocalProject, NoCopyError, ProjectError, addToT3, copyOf, createProject, expandHome, isFolder, listFolders, listProjects, projectAt, projectFolder, repositoryOf, t3Home } from "./projects.js";
 import { decodeInvite, encodeInvite, looksLikeCode } from "./invite-code.js";
 import { RoomMode, Standing, TurnPolicy, defaultRules } from "./protocol.js";
 import { RoomServer, SERVER_VERSION, TURN_BATCH } from "./server.js";
@@ -83,7 +83,7 @@ interface Memory {
   /** When each project was last opened, by key. */
   opened: Record<string, string>;
   teams: Team[];
-  /** Projects someone was invited to: their links have to keep working. */
+  /** Own projects that are shared, by the id of their room. Only these and `teams` are ever connected by themselves. */
   shared: string[];
   /** Some of those links were for the same Wi-Fi. */
   wifi?: boolean;
@@ -113,6 +113,12 @@ export interface Invite {
 const NEW_LINK_RETRY_MS = 30_000;
 /** After this long, clicking Invite again asks Cloudflare again. */
 const TUNNEL_RETRY_MS = 15_000;
+/** How long the way in from outside stays open after the last project ended, so teammates' computers get to hear it. */
+const CLOSE_AFTER_MS = 15_000;
+/** How long leaving waits for the host. Their computer may be off, and then it goes on without. */
+const GOODBYE_MS = 5000;
+/** Between tries to get back to a teammate's project whose host isn't there. */
+const RETURN_RETRY_MS = [15_000, 30_000, 60_000, 120_000, 300_000];
 
 /**
  * `copying`: let in, and getting the project. `copy`: let in, but the project couldn't be had, so they
@@ -161,12 +167,16 @@ export class MultiplayerApp {
   /** Someone else is using the same saved projects, so leave those alone. */
   private readonly alone: boolean;
   private page: T3Page | null = null;
+  /** Teams this person left while the app was still connecting to them. */
+  private readonly left = new Set<string>();
 
   private constructor(server: RoomServer, key: string, alone: boolean, private readonly options: AppOptions) {
     this.server = server;
     this.key = key;
     this.alone = alone;
     this.memory = readMemory(options.dataDir);
+    // From the start, or a teammate who asks in the first seconds would hear that it's over.
+    this.shared = alone && this.sharedRooms().length > 0;
     server.closed = () => !this.shared;
     server.app = (method, route, input, headers) => this.handle(method, route, input, headers);
     server.onOwnAction = (roomId, method, route, body) => this.open.find((p) => p.roomId === roomId)?.consent?.saw(method, route, body);
@@ -201,6 +211,7 @@ export class MultiplayerApp {
       }
       fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
       app.remember((m) => (m.key = adminToken));
+      app.tidyUp();
       fs.writeFileSync(runningFile(dataDir), JSON.stringify({ url: app.url, key: adminToken, version: SERVER_VERSION }), { mode: 0o600 });
     }
     return app;
@@ -228,9 +239,136 @@ export class MultiplayerApp {
     return startUrl(this.url, this.key, hints);
   }
 
+  /** The own projects that are shared right now. */
+  private sharedRooms() {
+    const { shared } = this.memory;
+    return this.server.store.listRooms().filter((room) => shared.includes(room.id) && room.status !== "closed" && Boolean(room.folder));
+  }
+
+  /** Whether a project is shared or a teammate's. Multiplayer only shows up in T3 Code for those. */
+  private isTeam(key: string): boolean {
+    return this.memory.teams.some((t) => t.roomId === key) || this.sharedRooms().some((room) => room.folder === key);
+  }
+
+  /** Connects this person's AI to their teams again after a restart. Without a team, nothing starts. */
+  resume(): void {
+    if (!this.alone) return;
+    const rooms = this.sharedRooms();
+    if (rooms.length > 0) this.shareAgain();
+    for (const { folder, name } of rooms) {
+      if (isFolder(folder!)) void this.openProject(folder!).catch((err: unknown) => this.say(`${name} couldn't be opened: ${reasonOf(err)}`));
+    }
+    for (const { roomId } of this.memory.teams) void this.returnTo(roomId);
+  }
+
+  /** Back to a teammate's project. Their computer may be off, so this keeps looking, less and less often. */
+  private async returnTo(roomId: string, tries = 0): Promise<void> {
+    const team = () => this.memory.teams.find((t) => t.roomId === roomId);
+    if (this.closed || !team() || !isFolder(team()!.folder)) return;
+    try {
+      await this.openAny(roomId, {});
+    } catch (err) {
+      const now = team();
+      if (this.closed || !now || (await this.checkOver(roomId))) return;
+      if (tries === 0) this.say(`${now.title} isn't reachable. Still trying. (${reasonOf(err)})`);
+      setTimeout(() => void this.returnTo(roomId, tries + 1), RETURN_RETRY_MS[Math.min(tries, RETURN_RETRY_MS.length - 1)]).unref();
+    }
+  }
+
   /**
-   * Asks for a link that works from anywhere before anyone needs it, because Cloudflare can take minutes.
-   * The server answers nobody who comes in that way until someone is invited.
+   * Whether a teammate's project is over for this person: the host ended it or took them off the team.
+   * If so it's forgotten here too. A host that can't be reached may be back, so that isn't it.
+   */
+  private async checkOver(key: string): Promise<boolean> {
+    const team = this.memory.teams.find((t) => t.roomId === key);
+    if (!team) return !this.isTeam(key);
+    try {
+      const client = new RoomClient({ serverUrl: team.serverUrl, token: team.token });
+      if ((await client.getAccess(key)).role === "member") return false;
+    } catch (err) {
+      if (!(err instanceof ClientError && [401, 403, 404].includes(err.statusCode))) return false;
+    }
+    await this.over(key);
+    return true;
+  }
+
+  private async over(roomId: string): Promise<void> {
+    const title = this.memory.teams.find((t) => t.roomId === roomId)?.title;
+    if (title) this.say(`${title} is over. Your code and your chats are as you left them.`);
+    const project = this.forget(roomId);
+    await project?.worker.quit().catch(() => {});
+  }
+
+  /** Nothing on this computer leads to the project any more. Folders, branches and chats are none of its business. */
+  private forget(roomId: string): OpenProject | undefined {
+    const project = this.drop(roomId);
+    this.left.add(roomId);
+    this.remember((m) => {
+      m.teams = m.teams.filter((t) => t.roomId !== roomId);
+      m.shared = m.shared.filter((id) => id !== roomId);
+      delete m.lanes[roomId];
+    });
+    forgetKey(roomId);
+    this.tidyUp();
+    return project;
+  }
+
+  /** Without a team left, T3 Code goes back to how it was, and nobody outside gets in. */
+  private tidyUp(): void {
+    if (!this.alone) return;
+    const { dataDir, baseDir } = this.options;
+    if (this.sharedRooms().length === 0) {
+      this.shared = false;
+      if (this.memory.wifi) this.remember((m) => delete m.wifi);
+      if (this.tunnel || this.wifi) setTimeout(() => void this.closeUp(), CLOSE_AFTER_MS).unref();
+      if (this.memory.teams.length === 0 && dataDir) {
+        try {
+          if (hasTeamTools(baseDir)) setTeamTools(false, boardDir(dataDir)!, baseDir);
+        } catch (err) {
+          this.say(`Couldn't take the team's tools out of T3 Code's settings: ${reasonOf(err)}`);
+        }
+      }
+    }
+  }
+
+  private async closeUp(): Promise<void> {
+    if (this.shared || this.closed) return; // shared again meanwhile
+    const { tunnel } = this;
+    this.tunnel = this.wifi = null;
+    this.lostLink = false;
+    this.server.shareUrl = undefined;
+    await Promise.all([tunnel?.close().catch(() => {}), this.server.stopListeningOutside()]);
+  }
+
+  /**
+   * Leaves a teammate's project, or ends an own one for everyone. It always works on this computer.
+   * `reached` says whether the host heard it, who otherwise still has this person on the team.
+   */
+  private async leaveTeam(key: string): Promise<{ reached: boolean }> {
+    const team = this.memory.teams.find((t) => t.roomId === key);
+    if (!team) {
+      const room = this.sharedRooms().find((r) => r.folder === key || r.id === key);
+      if (room) {
+        this.server.endProject(room.id, this.userName);
+        this.say(`${room.name} has ended for everyone.`);
+        await this.forget(room.id)?.worker.quit().catch(() => {});
+      }
+      return { reached: true };
+    }
+    const project = this.forget(key);
+    const goodbye = new RoomClient({ serverUrl: team.serverUrl, token: team.token }).leaveTeam(key, AbortSignal.timeout(GOODBYE_MS)).then(
+      () => true,
+      // Someone who isn't on the team any more has nothing left to tell.
+      (err: unknown) => err instanceof ClientError && [401, 404].includes(err.statusCode)
+    );
+    const [reached] = await Promise.all([goodbye, project?.worker.quit().catch(() => {})]);
+    this.say(`You left ${team.title}.${reached ? "" : " The host couldn't be reached, so they still see you on the team."}`);
+    return { reached };
+  }
+
+  /**
+   * Gets a link that works from anywhere, which can take Cloudflare minutes. The server answers nobody who
+   * comes in that way while nothing is shared.
    */
   prepareInvites(): void {
     if (this.options.localOnly || this.closed) return;
@@ -296,8 +434,8 @@ export class MultiplayerApp {
    */
   async invite(roomId: string, wifi = false): Promise<Invite> {
     const { inviteToken, folder } = this.server.store.getRoom(roomId);
-    this.shared = true;
     if (!this.memory.shared.includes(roomId)) this.remember((m) => m.shared.push(roomId));
+    this.shared = true;
     if (wifi && !this.memory.wifi) this.remember((m) => (m.wifi = true));
     this.prepareInvites();
     const { tunnel } = this;
@@ -315,8 +453,25 @@ export class MultiplayerApp {
     const project = realFolder(folder);
     const already = this.open.find((p) => p.key === project);
     if (already && !input.fresh) return already;
-    if (already) await this.leave(already);
+    if (input.fresh) await this.startClean(project);
     return this.once(project, () => this.host(project, input));
+  }
+
+  /** What was going on in a folder ends, for its teammates too. It stays on disk, but the folder no longer leads to it. */
+  private async startClean(project: string): Promise<void> {
+    const open = this.open.find((p) => p.key === project);
+    if (this.sharedRooms().some((room) => room.folder === project)) await this.leaveTeam(project);
+    else if (open) await this.disconnect(open);
+    for (const old of this.server.store.listRooms()) if (old.folder === project) this.server.store.setFolder(old.id, "");
+  }
+
+  /** Shares a project: only from here on is this person's AI connected, and only from here on is there anything to see. */
+  async shareProject(folder: string, title?: string): Promise<OpenProject> {
+    const project = await this.openProject(folder, { title });
+    this.left.delete(project.roomId);
+    this.remember((m) => m.shared.includes(project.roomId) || m.shared.push(project.roomId));
+    this.shareAgain();
+    return project;
   }
 
   /** Two pages can ask for the same project at the same moment. Its AI connects only once. */
@@ -338,8 +493,6 @@ export class MultiplayerApp {
     const known = async () => (await listProjects(options.baseDir)).find((p) => realPath(p.path) === project)?.title;
     const roomName = options.roomName ?? (input.title || (await known()) || path.basename(project) || "Multiplayer");
     const mode = options.mode ?? "code";
-    // Starting clean: the old one stays on disk, but this folder no longer leads to it.
-    if (input.fresh) for (const old of server.store.listRooms()) if (old.folder === project) server.store.setFolder(old.id, "");
     const room = this.alone && !input.fresh ? this.savedRoom(project, roomName) : undefined;
     if (room) {
       // Built-in rules follow the current version; ones the user wrote stay.
@@ -425,7 +578,9 @@ export class MultiplayerApp {
       throw new ProjectError("This is an invite to your own project. Send it to a teammate, or open the project from your list.");
     }
     // The host started again on another address.
-    if (already) await this.leave(already);
+    if (already) await this.disconnect(already);
+    const known = this.memory.teams.some((t) => t.roomId === link.roomId);
+    this.left.delete(link.roomId);
 
     const consent = new OwnerConsent(this.memory.lanes[link.roomId], (standing) =>
       this.remember((m) => {
@@ -449,13 +604,15 @@ export class MultiplayerApp {
             return (project = realFolder(copy.path));
           }
         }),
-        onGone: () => {
-          this.drop(link.roomId);
-          this.say(`${joined?.roomName ?? "The project"} is no longer available.`);
-        }
+        onGone: () => void this.over(link.roomId)
       }
     );
     const { roomName: title, token, worker } = joined;
+    if (this.left.has(link.roomId)) {
+      // They left while this was still connecting, which it only did because they were on the team before.
+      await worker.quit().catch(() => {});
+      throw new ProjectError(known ? `You left ${title}.` : `${title} ended.`);
+    }
     const opened: OpenProject = { ...link, key: link.roomId, title, folder: project, token, userName: joined.userName, resumed: false, worker, consent };
     this.open.unshift(opened);
     this.remember((m) => {
@@ -466,14 +623,15 @@ export class MultiplayerApp {
     return opened;
   }
 
-  private async leave(project: OpenProject): Promise<void> {
+  /** For a moment, to connect again some other way. */
+  private async disconnect(project: OpenProject): Promise<void> {
     this.drop(project.roomId);
     await project.worker.stop().catch(() => {});
   }
 
-  private drop(roomId: string): void {
+  private drop(roomId: string): OpenProject | undefined {
     const at = this.open.findIndex((p) => p.roomId === roomId);
-    if (at >= 0) this.open.splice(at, 1);
+    return at >= 0 ? this.open.splice(at, 1)[0] : undefined;
   }
 
   private say(line: string): void {
@@ -488,15 +646,14 @@ export class MultiplayerApp {
       case "GET t3":
         return this.pageLink(headers);
       case "GET at": {
-        const folder = input.folder
-          ? await this.folderInSidebar(text(input.folder), text(input.title))
-          : await projectFolder({ thread: text(input.thread), project: text(input.project) }, this.options.baseDir);
-        if (!folder) return {};
+        const folder = await projectFolder({ thread: text(input.thread), project: text(input.project) }, this.options.baseDir);
+        const teams = this.teams().length > 0;
+        if (!folder) return { teams };
         // T3 Code keeps chats without a project in a folder of its own.
-        if (realPath(folder) === realPath(path.join(t3Home(this.options.baseDir), "scratch"))) return { noProject: true };
+        if (realPath(folder) === realPath(path.join(t3Home(this.options.baseDir), "scratch"))) return { teams, noProject: true };
         const key = this.usedLast(realPath(folder));
         const title = (await listProjects(this.options.baseDir)).find((p) => p.path === folder)?.title;
-        return { key, title: title || path.basename(folder), known: this.open.some((p) => p.key === key) || key in this.memory.opened };
+        return { key, title: title || path.basename(folder), own: path.isAbsolute(key), team: this.isTeam(key), teams };
       }
       case "GET tools":
         return { on: hasTeamTools(this.options.baseDir), asked: this.memory.noTools === true, possible: Boolean(this.options.dataDir) };
@@ -518,6 +675,13 @@ export class MultiplayerApp {
         return createProject(text(input.name), this.options.baseDir);
       case "POST open":
         return this.show(await this.openAny(text(input.key), { title: text(input.title), fresh: input.fresh === true }));
+      case "POST share":
+        return this.show(await this.shareProject(text(input.key), text(input.title)));
+      case "GET teams":
+        return { teams: this.teams() };
+      case "POST folder":
+        await this.openFolder(text(input.key), input.fresh === true);
+        return {};
       case "POST invite":
         return this.invite(text(input.roomId), input.wifi === true);
       case "POST name": {
@@ -535,28 +699,21 @@ export class MultiplayerApp {
         this.joining?.abort.abort();
         this.joining = null;
         return {};
-      case "POST leave": {
-        const roomId = text(input.roomId);
-        const team = this.open.find((p) => p.roomId === roomId && p.serverUrl);
-        if (team) await this.leave(team);
-        this.remember((m) => {
-          m.teams = m.teams.filter((t) => t.roomId !== roomId);
-          delete m.lanes[roomId];
-        });
-        return {};
-      }
+      case "POST leave":
+        return this.leaveTeam(text(input.key));
+      case "POST over":
+        return { over: await this.checkOver(text(input.key)) };
       default:
         throw new StoreError(404, "Route not found.");
     }
   }
 
-  /** T3 Code's sidebar knows a project by its computer and folder, or by its repository. */
-  private async folderInSidebar(key: string, title: string): Promise<string | undefined> {
-    const known = await listProjects(this.options.baseDir);
-    const plain = (p: string) => p.replaceAll("\\", "/").toLowerCase();
-    const byPath = known.filter((p) => plain(key).endsWith(`:${plain(p.path)}`));
-    const byTitle = known.filter((p) => p.title === title);
-    return (byPath[0] ?? (byTitle.length === 1 ? byTitle[0] : undefined))?.path;
+  /** This person's teams, the one they were in last first. */
+  private teams(): Array<{ key: string; title: string; own: boolean }> {
+    const { teams, opened } = this.memory;
+    return [...this.sharedRooms().map((room) => ({ key: room.folder!, title: room.name, own: true })), ...teams.map((t) => ({ key: t.roomId, title: t.title, own: false }))].sort((a, b) =>
+      (opened[b.key] ?? "").localeCompare(opened[a.key] ?? "")
+    );
   }
 
   /** Where to find T3 Code's page with the team in it, or why it has to be the simple one. */
@@ -578,9 +735,13 @@ export class MultiplayerApp {
     return this.once(key, () => this.joinTeam(link, team.folder));
   }
 
-  /** Makes this the project the page opens on. */
+  /** For a folder named in the terminal. T3 Code gets to know it if it doesn't yet, and nothing starts. The simple page goes straight in. */
   async openFolder(folder: string, fresh = false): Promise<void> {
-    this.show(await this.openProject(folder, { fresh }));
+    if (!this.page) return void this.show(await this.openProject(folder, { fresh }));
+    const project = realFolder(folder);
+    if (fresh) await this.startClean(project);
+    const { baseDir } = this.options;
+    if (!(await listProjects(baseDir)).some((p) => realPath(p.path) === project)) await addToT3(path.basename(project), project, baseDir);
   }
 
   private show({ key, roomId, token, userName }: OpenProject): OpenedInfo {
@@ -630,10 +791,11 @@ export class MultiplayerApp {
     return { userName: this.userName, theme: detectT3Theme(), problem, projects, here: current && this.usedLast(realPath(current.path)) };
   }
 
-  /** A folder can be a project of its own and the copy for a teammate's. Whichever was open last is meant. */
+  /** A folder can be shared and be the copy for a teammate's project too. Whichever was open last is meant. */
   private usedLast(folder: string): string {
     const { opened, teams } = this.memory;
-    const keys = [...teams.filter((t) => t.folder === folder).map((t) => t.roomId), folder];
+    const joined = teams.filter((t) => t.folder === folder).map((t) => t.roomId);
+    const keys = joined.length > 0 && !this.isTeam(folder) ? joined : [...joined, folder];
     return keys.reduce((a, b) => ((opened[b] ?? "") > (opened[a] ?? "") ? b : a));
   }
 
@@ -674,6 +836,8 @@ export class MultiplayerApp {
 function ownAgents(server: RoomServer, roomId: string) {
   return server.store.getParticipants(roomId).filter((p) => p.kind === "agent" && !p.memberId);
 }
+
+const reasonOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 function realPath(folder: string): string {
   try {
@@ -780,6 +944,6 @@ export async function findRunningApp(dataDir: string | null): Promise<RunningApp
   }
   return {
     startUrl: (hints = {}) => startUrl(saved.url, saved.key, hints),
-    open: async (folder, input = {}) => void (await call("POST", "open", { key: folder, ...input }))
+    open: async (folder, input = {}) => void (await call("POST", "folder", { key: folder, ...input }))
   };
 }

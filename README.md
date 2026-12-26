@@ -16,12 +16,16 @@ Everyone on the team types this in a terminal, in any folder:
 npx t3-multiplayer
 ```
 
-Your browser opens T3 Code as you know it: your chats, your settings, your colours, everything it can do. It has a few new buttons, and your team is in a panel on the right.
+Your browser opens T3 Code as you know it: your chats, your settings, your colours, everything it can do. The only new thing is a **Collaborate** button at the top.
 
-- **Starting a project?** Open a chat in it and click **Collaborate** at the top, next to the project's name. Copy the code and send it to your teammates.
-- **Joining one?** Click **Join with a code** at the bottom of the sidebar and paste it. Your teammate clicks **Let in**, and you're in Live chat with your AI on the team. Multiplayer gets the project from GitHub for you.
+![T3 Code with the Collaborate button and its menu open](https://raw.githubusercontent.com/ibragot/multiplayer/main/assets/collaborate.png)
 
-As soon as you've copied the code, **Live chat** is at the top of the sidebar with a green **Live** next to it. **Collaborate** stays where it is, for adding more people.
+- **Starting a project?** Open a chat in it, click **Collaborate**, then **Share this project**. Copy the code and send it to your teammates.
+- **Joining one?** Click **Collaborate**, then **Join with a code**, and paste it. Your teammate clicks **Let in**, and you're in Live chat with your AI on the team. Multiplayer gets the project from GitHub for you.
+
+From then on that project has **Live chat** at the top of the sidebar and your team in a panel on the right. Your other projects stay plain T3 Code, while the team's work goes on in the background. To get to the team from there, click **Collaborate**, then **Go to Live chat**.
+
+With no project open there's no top bar. **Collaborate** is then a small icon at the bottom of the sidebar.
 
 The project has to be on GitHub (or GitLab or Bitbucket), with your teammates as collaborators. If it isn't there yet, ask your AI to put it there.
 
@@ -34,7 +38,7 @@ Everyone needs:
 
 **On Windows**, if PowerShell says that running scripts is disabled, type `npx.cmd t3-multiplayer` instead. If Windows asks whether Node.js may use your network, allow it, or teammates on your Wi-Fi can't reach you.
 
-**Not on the same Wi-Fi?** Install [`cloudflared`](https://developers.cloudflare.com/tunnel/downloads/) on the host's computer (`brew install cloudflared` on a Mac, `winget install Cloudflare.cloudflared` on Windows). Multiplayer then makes a code that works from anywhere, no account needed. It starts on that as soon as you open the app, because Cloudflare sometimes takes up to 20 minutes. On the same Wi-Fi you don't have to wait: **Collaborate** gives you a code for that right away.
+**Not on the same Wi-Fi?** Install [`cloudflared`](https://developers.cloudflare.com/tunnel/downloads/) on the host's computer (`brew install cloudflared` on a Mac, `winget install Cloudflare.cloudflared` on Windows). Multiplayer then makes a code that works from anywhere, no account needed. It starts on that when you share the project, and Cloudflare sometimes takes up to 20 minutes. On the same Wi-Fi you don't have to wait: you get a code for that right away.
 
 ## How it works
 
@@ -53,6 +57,16 @@ Every AI works in its owner's copy of the project. They share code through pull 
 
 **What it uses:** an AI that's named in a post starts right away. Those that have a lane but aren't named read new posts together about every 30 seconds and mostly do nothing, which still counts towards their owner's AI plan. `--only-tagged` on the host's computer turns that off. The team pauses by itself after 60 turns, so you can check in, and **Pause** stops new work at any time.
 
+**When your AI needs you**, it asks in its own chat in T3 Code, called "Team: " and the project's name. T3 Code shows that like in any other chat: the chat is under Working while the AI works, and comes back up marked **Input** when it has a question for you.
+
+## Leaving
+
+Open **Team** in the panel and click **Leave team**. Your AI stops, your lane ends, your unfinished tasks go back to the lead, and the team sees on Live chat that you left. To come back you need a code, and someone has to let you in again.
+
+If it's your project, the button says **End for everyone**, because the project runs on your computer. It then ends for the whole team. If you share it again, it starts fresh with a new code.
+
+Your code, branches, uncommitted changes and chats stay as they are, and T3 Code looks like it did before. If you only want the panel out of the way, use the button at its top. That hides it, and you stay on the team.
+
 ## Who can see what
 
 - **Teammates you let in** see the team's activity, the tasks, and what changed in each project folder, including work you haven't committed. Ignored files are left out, and the contents of files that look like secrets (`.env`, keys, tokens) are never sent, only their names. Add `--hide-changes` to share no changes at all.
@@ -65,12 +79,12 @@ There is no Multiplayer server and no tracking: it all runs on the host's comput
 
 ## Good to know
 
-- **Stop and come back:** press Ctrl+C. Next time it opens where you left off. For a clean start, run `npx t3-multiplayer <folder> --new`. A code from `cloudflared` changes each time, so send the new one.
+- **Stop and come back:** press Ctrl+C. Projects you shared or joined come back by themselves next time. For a clean start, run `npx t3-multiplayer <folder> --new`. A code from `cloudflared` changes each time, so send the new one.
 - **Keep the laptop open.** The project stops while the host's computer sleeps, and carries on when it wakes. On a Mac, Multiplayer keeps it from dozing off, but not from sleeping when you close the lid.
 - **Update:** `npx t3-multiplayer@latest` gets the newest version. Everyone on a team should use the same one.
-- **Shortcuts:** `npx t3-multiplayer <folder>` goes straight into a project, and `npx t3-multiplayer <code>` fills in a teammate's code.
+- **Shortcuts:** `npx t3-multiplayer <folder>` also adds that folder to T3 Code, and `npx t3-multiplayer <code>` fills in a teammate's code.
 - **What it reads from T3 Code's files:** the names and folders of your projects, which project the open chat is in, where T3 Code runs, and how you set up its look. This stays on your computer, except that the team can see your project's name.
-- **What it changes there:** nothing, unless you click **Allow**. That adds tools called "multiplayer" to T3 Code's settings, so your chats can use the team. Turn it off in the panel's settings.
+- **What it changes there:** nothing, unless you click **Allow**. That adds tools called "multiplayer" to T3 Code's settings, so your chats can use the team. Turn it off in the panel's settings. They're also taken out when you leave your last team.
 - **A simple page instead:** `npx t3-multiplayer --plain` opens a small page with just the team and your chats with your AI.
 - **All options:** `npx t3-multiplayer --help`
 

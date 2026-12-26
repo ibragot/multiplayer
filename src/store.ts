@@ -574,6 +574,17 @@ export class RoomStore {
     return record.room;
   }
 
+  /** Over for everyone. What was written stays on the host's disk, but no key or link opens it any more. */
+  closeRoom(roomId: string): void {
+    const record = this.requireRecord(roomId);
+    record.members = [];
+    record.claims = [];
+    record.activeTurn = null;
+    Object.assign(record.room, { status: "closed", folder: "", leadParticipantId: null, updatedAt: nowIso() });
+    for (const p of record.participants) Object.assign(p, { status: "offline", lane: undefined, leads: undefined, asks: undefined });
+    this.resetLinks(roomId);
+  }
+
   setFolder(roomId: string, folder: string): void {
     const record = this.requireRecord(roomId);
     record.room.folder = folder;
