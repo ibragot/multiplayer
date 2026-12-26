@@ -2723,6 +2723,12 @@ div > .file-head:not(summary) .file-name {
   padding: 6px 14px 20px;
 }
 
+/* The way to close it is there whatever it shows. */
+:root[data-panel] #btn-toggle-right {
+  display: grid;
+  margin-left: auto;
+}
+
 /* One of the three at a time. */
 :root[data-panel] body:is([data-tab="activity"], [data-blank]) .panel,
 :root[data-panel] body:is([data-tab="artifact"], [data-tab="team"]):not([data-blank]) .center > .pane,
@@ -2863,7 +2869,8 @@ div > .file-head:not(summary) .file-name {
   flex: 1;
 }
 
-:root[data-panel][data-live] :is(#view-tabs, #btn-panel-add, #link-open-thread, #btn-toggle-right) {
+:root[data-panel][data-live] :is(#view-tabs, #btn-panel-add, #link-open-thread),
+:root[data-panel][data-live][data-no-side] body:not([data-blank]) .panel {
   display: none;
 }
 
@@ -2924,7 +2931,7 @@ div > .file-head:not(summary) .file-name {
 }
 
 @media (max-width: 900px) {
-  :root[data-panel][data-live] body:not([data-blank]) .panel {
+  :root[data-panel][data-live] :is(body:not([data-blank]) .panel, #btn-toggle-right) {
     display: none;
   }
 }

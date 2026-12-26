@@ -118,7 +118,7 @@ const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_EVENT_LOG = 500;
 /** Tools rewrite these, so two people changing them is normal. */
 const GENERATED_FILE = /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|[^/]+\.lockb?|pnpm-lock\.yaml|go\.sum|\.DS_Store)$/;
-export const SERVER_VERSION = "0.6.0"; // same as package.json
+export const SERVER_VERSION = "0.6.1"; // same as package.json
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",

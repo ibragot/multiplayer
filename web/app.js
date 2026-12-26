@@ -10,7 +10,6 @@ const STORAGE_NOTIFY = "multiplayer_notify_v1";
 
 const STORAGE_SHARED = "multiplayer_shared_v1"; // own projects someone was sent a code for
 const STORAGE_PANEL = "multiplayer_panel_v1";
-const STORAGE_HINTS = "multiplayer_hints_v1"; // what the start link asked for, on its way to the panel
 
 /** This is the panel next to T3 Code: the same page, with only the team in it. */
 const PANEL = theme?.panel === true;
@@ -47,6 +46,7 @@ const state = {
   token: null,
   role: null, // "owner" | "member" | "watcher"
   access: {}, // what the owner needs to know: links, who is asking to join, who is in
+  appKey: "", // from the link, also for a browser that doesn't remember it
   app: null, // set on a person's own computer, where the page can open projects: { userName, problem }
   projects: [], // what the sidebar lists there
   projectKey: null, // the one that's open
@@ -437,8 +437,11 @@ function applyPanel() {
   for (const btn of document.querySelectorAll("[data-panel-tab]")) btn.setAttribute("aria-selected", String(btn.dataset.panelTab === tab));
   $("right-panel-artifact").hidden = tab !== "artifact";
   $("right-panel-team").hidden = tab !== "team";
-  $("btn-toggle-right").title = "Hide your team";
-  $("btn-toggle-right").setAttribute("aria-label", "Hide your team");
+  document.documentElement.toggleAttribute("data-no-side", live && !open);
+  const does = !live ? "Hide your team" : open ? "Hide tasks and team" : "Show tasks and team";
+  $("btn-toggle-right").title = does;
+  $("btn-toggle-right").setAttribute("aria-label", does);
+  $("btn-toggle-right").setAttribute("aria-expanded", String(open));
   tellPage({ type: "size", open, covering, live });
   tellTeam();
 }
@@ -534,7 +537,7 @@ function bindPanel() {
   });
   const watch = new MutationObserver(applyPanel);
   for (const dialog of document.querySelectorAll("dialog")) watch.observe(dialog, { attributes: true, attributeFilter: ["open"] });
-  applyPanel();
+  showBlank("Connecting to your team…"); // from the start, so it can always be closed
   tellPage({ type: "ready" });
 }
 
@@ -2200,7 +2203,8 @@ async function showStart() {
 
 /* ---------- Projects, on a person's own computer ---------- */
 
-const appApi = (method, path, body, signal) => api(method, `/app/${path}`, body, load(STORAGE_APP, ""), signal);
+const appKey = () => state.appKey || load(STORAGE_APP, "");
+const appApi = (method, path, body, signal) => api(method, `/app/${path}`, body, appKey(), signal);
 
 /** Rows keep their place while the page is open, so nothing moves under the pointer. */
 function setProjects(rows) {
@@ -2696,6 +2700,7 @@ function bindEvents() {
   on("blank-actions", "click", (e) => {
     const action = e.target.closest("[data-blank-action]")?.dataset.blankAction;
     if (action === "retry") state.retry?.();
+    else if (action === "connect") window.open("/", "_top"); // that page has the key, and comes back here with it
     else if (action) openPicker(action);
   });
   on("setting-name", "change", () =>
@@ -2748,7 +2753,7 @@ function bindEvents() {
   document.querySelectorAll("[data-toggle-left]").forEach((btn) =>
     btn.addEventListener("click", () => setLayout({ left: !state.layout.left }))
   );
-  click("btn-toggle-right", () => (PANEL ? setPanel({ open: false }) : setLayout({ right: !state.layout.right })));
+  click("btn-toggle-right", () => (PANEL ? setPanel({ open: state.live && !state.panel.open }) : setLayout({ right: !state.layout.right })));
   click("btn-tools", () => setTools(!state.tools?.on));
   click("btn-right-artifact", () => (PANEL ? setPanel({ tab: "artifact" }) : setLayout({ panel: "artifact" })));
   click("btn-right-team", () => (PANEL ? setPanel({ tab: "team" }) : setLayout({ panel: "team" })));
@@ -3060,15 +3065,14 @@ async function bootFromUrl() {
   const hash = new URLSearchParams(location.hash.slice(1));
   const health = api("GET", "/health", undefined, undefined, AbortSignal.timeout(10_000)).catch(() => ({ open: true }));
 
-  if (hash.get("app")) save(STORAGE_APP, hash.get("app"));
-  // The page that opened this one left what its link asked for.
-  const hints = PANEL ? load(STORAGE_HINTS, {}) : { here: hash.get("here") || "", invite: hash.get("invite") || "", roomId: match ? decodeURIComponent(match[1]) : "" };
+  if (hash.get("app")) save(STORAGE_APP, (state.appKey = hash.get("app")));
+  const hints = { here: hash.get("here") || "", invite: hash.get("invite") || "", roomId: match ? decodeURIComponent(match[1]) : hash.get("room") || "" };
   state.asked = Boolean(hints.here || hints.roomId || hints.invite);
-  if (PANEL) localStorage.removeItem(STORAGE_HINTS);
-  else if (load(STORAGE_APP, "") && location.search !== "?plain" && (await goToT3(hints))) return;
+  if (PANEL) history.replaceState({}, "", location.search);
+  else if (appKey() && location.search !== "?plain" && (await goToT3(hints))) return;
   const here = hints.here || "";
   // Only the page on the app's own computer has the key.
-  if (load(STORAGE_APP, "")) {
+  if (appKey()) {
     state.app = await appApi("GET", `?${new URLSearchParams(here ? { here } : {})}`, undefined, AbortSignal.timeout(30_000)).catch((err) => {
       if ([401, 403, 404].includes(err.status)) return null; // a key from before, or for another page
       if (err.status) throw err;
@@ -3082,7 +3086,7 @@ async function bootFromUrl() {
     return startApp(hints);
   }
   if (PANEL) {
-    return showBlank("Open Multiplayer from its link once", "Your browser doesn't know this computer's Multiplayer yet. Open the link from the terminal window you started it in.");
+    return showBlank("Your team isn't connected here yet", "Click Connect. If that doesn't bring your team back, run npx t3-multiplayer again: it opens this page the right way.", [["Connect", "connect"]]);
   }
   if (!match) return showStart();
   const roomId = decodeURIComponent(match[1]);
@@ -3096,14 +3100,25 @@ async function bootFromUrl() {
 async function goToT3(hints) {
   const { url } = await appApi("GET", "t3", undefined, AbortSignal.timeout(30_000)).catch(() => ({}));
   if (!url) return false;
-  save(STORAGE_HINTS, hints);
-  location.replace(url);
+  // Safari keeps what the panel saves apart from what this page saves, so the key goes along in the
+  // address. frame.js takes it out again before T3 Code's page starts.
+  const next = new URL(url);
+  const start = new URLSearchParams({ app: appKey() });
+  for (const [name, value] of Object.entries({ here: hints.here, invite: hints.invite, room: hints.roomId })) if (value) start.set(name, value);
+  const hash = new URLSearchParams(next.hash.slice(1));
+  hash.set("multiplayer", start);
+  next.hash = hash;
+  location.replace(next.href);
   return true;
 }
 
 /** Instead of a page that stays empty. */
 function showStuck(err) {
   console.error(err);
+  if (PANEL) {
+    state.retry = () => location.reload();
+    return showBlank("Your team couldn't be opened", err.message, [["Try again", "retry"]]);
+  }
   showWorkspace(false);
   showBusy();
   $("lobby-forms").hidden = true;

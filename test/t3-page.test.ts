@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { afterEach, describe, it } from "node:test";
+import vm from "node:vm";
 import { AppOptions, MultiplayerApp } from "../src/app.js";
 import { projectFolder } from "../src/projects.js";
 import { addPanel, t3Server } from "../src/t3-page.js";
@@ -204,7 +205,7 @@ describe("T3 Code's page with the team next to it", () => {
     assert.deepEqual(JSON.parse((await get(`${app.url}/app/t3`, { authorization: `Bearer ${key}` })).text), { url: `${page}/`, closed: true });
     const waiting = await get(`${page}/`, HTML);
     assert.equal(waiting.status, 502);
-    assert.match(waiting.text, /http-equiv="refresh".*Open T3 Code/s);
+    assert.match(waiting.text, /location\.reload\(\).*Open T3 Code/s);
     assert.ok(waiting.text.includes(`${app.url}/?plain`));
   });
 
@@ -218,6 +219,40 @@ describe("T3 Code's page with the team next to it", () => {
     assert.match(String(outside.headers["content-security-policy"]), /frame-ancestors 'none'/);
     assert.equal(outside.headers["x-frame-options"], "DENY");
     assert.equal((await get(`${app.url}/health`)).headers["x-frame-options"], "DENY");
+  });
+
+  it("hands the key to the panel without the browser sharing what it saved, and T3 Code never sees it", () => {
+    // Safari gives the panel storage of its own, so what the link's page saved isn't there.
+    const source = fs.readFileSync(path.join(process.cwd(), "web", "frame.js"), "utf8").replace("__CONFIG__", '{"panel":"http://127.0.0.1:1","look":{}}');
+    const start = new URLSearchParams({ app: "the key", here: "/my shop", invite: "a&b=c#d" });
+    const kept = new Map<string, string>();
+    const open = (address: string) => {
+      const url = new URL(address);
+      const listeners: Record<string, (event: unknown) => void> = {};
+      const on = (name: string, run: (event: unknown) => void) => (listeners[name] = run);
+      const element = (): any => new Proxy({ dataset: {}, style: { setProperty() {} }, classList: { toggle() {}, contains: () => false }, contentWindow: { postMessage() {} }, append() {}, remove() {}, setAttribute() {}, querySelectorAll: () => [], getBoundingClientRect: () => ({}) }, {});
+      const frame = element();
+      const storage = { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v), removeItem: (k: string) => void kept.delete(k) };
+      const document = { title: "", documentElement: element(), head: element(), body: element(), createElement: (tag: string) => (tag === "iframe" ? frame : element()), createElementNS: element, querySelector: () => null, querySelectorAll: () => [], addEventListener: on };
+      const window: any = { addEventListener: on, opener: null };
+      window.top = window;
+      const matchMedia = () => ({ matches: false, addEventListener() {} });
+      const getComputedStyle = () => ({ getPropertyValue: () => "", colorScheme: "dark" });
+      const history = { state: null, replaceState: (_: unknown, __: string, to: string) => (url.href = new URL(to, url).href) };
+      vm.runInNewContext(source, { window, document, location: url, history, sessionStorage: storage, localStorage: storage, matchMedia, getComputedStyle, URLSearchParams, MutationObserver: class { observe() {} }, setInterval() {}, requestAnimationFrame() {} });
+      listeners.DOMContentLoaded!({});
+      return { address: url.href, panel: frame.src as string | undefined, ready: () => listeners.message!({ source: frame.contentWindow, origin: "http://127.0.0.1:1", data: { type: "ready" } }) };
+    };
+    const hash = new URLSearchParams({ token: "ONE-TIME", multiplayer: String(start) });
+    const signingIn = open(`http://127.0.0.1:2/pair#${hash}`);
+    assert.equal(signingIn.address, "http://127.0.0.1:2/pair#token=ONE-TIME");
+    assert.equal(signingIn.panel, undefined); // T3 Code loads its page again first
+    const signedIn = open("http://127.0.0.1:2/");
+    assert.equal(signedIn.panel, `http://127.0.0.1:1/?panel#${start}`);
+    signedIn.ready();
+    assert.equal(kept.size, 0);
+    assert.equal(open("http://127.0.0.1:2/").panel, "http://127.0.0.1:1/?panel");
+    assert.equal(open(`http://127.0.0.1:2/#${new URLSearchParams({ multiplayer: String(start) })}`).address, "http://127.0.0.1:2/");
   });
 
   it("isn't there with --plain", async () => {
