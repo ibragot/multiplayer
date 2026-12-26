@@ -34,7 +34,8 @@ export function t3Server(baseDir?: string): { host: string; port: number } | nul
 
 const escapeHtml = (text: string) => text.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
 
-const waitingPage = (panel: string) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="3"><title>Multiplayer</title>
+/** It loads itself again by script: "refresh" does nothing at an address with something behind a #. */
+const waitingPage = (panel: string) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><noscript><meta http-equiv="refresh" content="3"></noscript><script>setTimeout(() => location.reload(), 3000)</script><title>Multiplayer</title>
 <style>:root{color-scheme:light dark}body{margin:0;height:100vh;display:grid;place-content:center;text-align:center;font:15px/1.5 system-ui,sans-serif}h1{font-size:20px;margin:0 0 6px}p{margin:0;opacity:.7}a{color:inherit}</style></head>
 <body><main><h1>Open T3 Code</h1><p>This page goes on by itself once it's running.</p><p style="margin-top:14px"><a href="${escapeHtml(panel)}/?plain">Go on without it</a></p></main></body></html>`;
 

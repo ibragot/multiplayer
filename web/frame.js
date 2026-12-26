@@ -19,6 +19,24 @@
     // Without storage T3 Code uses its own defaults.
   }
 
+  // The key and what the start link asked for are for the panel, so they leave the address before T3 Code
+  // reads it. They wait in this tab until the panel has them, because signing in loads the page again.
+  const START = "multiplayer:start";
+  let start = "";
+  const given = new URLSearchParams(location.hash.slice(1));
+  if (given.has("multiplayer")) {
+    start = given.get("multiplayer");
+    given.delete("multiplayer");
+    const rest = String(given);
+    history.replaceState(history.state, "", `${location.pathname}${location.search}${rest && `#${rest}`}`);
+  }
+  try {
+    if (start) sessionStorage.setItem(START, start);
+    else start = sessionStorage.getItem(START) ?? "";
+  } catch {
+    // Then only signing in again loses it, and the panel offers to connect.
+  }
+
   const root = document.documentElement;
   const frame = document.createElement("iframe");
   Object.assign(frame, { id: "multiplayer", title: "Your team, by Multiplayer", allow: "clipboard-write" });
@@ -28,7 +46,7 @@
   const signingIn = location.pathname === "/pair" && location.hash.includes("token=");
   const started = Date.now();
   const load = () => {
-    if (!frame.src && (!signingIn || location.pathname !== "/pair" || Date.now() - started > 10_000)) frame.src = `${panel}/?panel`;
+    if (!frame.src && (!signingIn || location.pathname !== "/pair" || Date.now() - started > 10_000)) frame.src = `${panel}/?panel${start && `#${start}`}`;
   };
 
   // T3 Code's colours, as they are right now.
@@ -143,6 +161,11 @@
     if (source !== frame.contentWindow || origin !== panel || !data) return;
     if (data.type === "ready") {
       ready = true;
+      try {
+        sessionStorage.removeItem(START);
+      } catch {
+        // It was never there.
+      }
       told = at = "";
       tellColours();
       tellPlace();
