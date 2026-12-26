@@ -58,3 +58,146 @@ a[href="/"]:has(svg[aria-label="T3"])::after {
   font-size: 11px;
   opacity: 0.6;
 }
+
+/* Live chat fills the place of a chat, next to the sidebar. */
+#multiplayer.live:not(.covering) {
+  left: var(--multiplayer-left, 0px);
+  width: auto;
+  width: calc(100% - var(--multiplayer-left, 0px));
+}
+
+/* What's ours in the sidebar, drawn like the rest of it. */
+#multiplayer-team {
+  display: grid;
+  gap: 2px;
+  padding: 4px 8px 6px;
+  color: var(--sidebar-foreground, inherit);
+  font-size: 14px;
+}
+
+#multiplayer-team[data-what="shared"] :is(.mp-own, .mp-alone),
+#multiplayer-team:not([data-what="shared"]) .mp-shared,
+#multiplayer-team[data-what="none"] .mp-own {
+  display: none;
+}
+
+.mp-line {
+  display: flex;
+  gap: 2px;
+}
+
+#multiplayer-team button,
+.mp-folder {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 32px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+#multiplayer-team button:hover,
+#multiplayer-team [aria-current="true"],
+.mp-folder:hover {
+  background: var(--sidebar-row-hover, color-mix(in oklab, currentColor 8%, transparent));
+}
+
+#multiplayer-team button:focus-visible,
+.mp-folder:focus-visible {
+  outline: 2px solid var(--ring, currentColor);
+  outline-offset: -2px;
+}
+
+#multiplayer-team svg,
+.mp-folder svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.75;
+}
+
+.mp-live-row {
+  flex: 1;
+}
+
+.mp-unseen .mp-live-row {
+  font-weight: 650;
+}
+
+#multiplayer-team .mp-icon {
+  padding: 0 8px;
+}
+
+.mp-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  padding: 0 8px;
+  border-radius: 99px;
+  background: #15803d;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.mp-live i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .mp-live i {
+    animation: mp-live 1.6s ease-in-out infinite;
+  }
+
+  @keyframes mp-live {
+    50% {
+      opacity: 0.35;
+    }
+  }
+}
+
+.mp-offline .mp-live {
+  background: #71717a;
+}
+
+.mp-offline .mp-live i {
+  animation: none;
+}
+
+/* Next to T3 Code's own "New thread" button, and like that only while the project is pointed at. */
+.mp-folder {
+  position: absolute;
+  top: 4px;
+  right: 50px;
+  height: 24px !important;
+  padding: 0 4px !important;
+  opacity: 0;
+}
+
+[data-testid="sidebar-project-folder"]:hover > .mp-folder,
+.mp-folder:focus-visible {
+  opacity: 1;
+}
+
+@media (pointer: coarse) {
+  .mp-folder {
+    opacity: 1;
+  }
+}

@@ -86,6 +86,59 @@
     }
   };
 
+  /* ---------- In T3 Code's sidebar ----------
+     Live chat above the chats, or Collaborate while nobody else is on the project. All of it is made here
+     from fixed words: the panel only says which of them to show. */
+  const ICONS = {
+    chat: "M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-5 4v-4H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z",
+    people: "M10 11.500a3.500 3.500 0 1 0 0-7 3.500 3.500 0 0 0 0 7ZM3.500 20c.5-3.700 3-6 6.500-6 1.700 0 3.100.5 4.200 1.400M18.500 14v6M15.500 17h6",
+    key: "M14 5h4a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1h-4M4 12h10M10 8l4 4-4 4"
+  };
+  const make = (tag, props = {}, ...children) => {
+    const el = Object.assign(document.createElement(tag), props);
+    el.append(...children);
+    return el;
+  };
+  const picture = (name) => {
+    const NS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(NS, "path");
+    path.setAttribute("d", ICONS[name]);
+    svg.append(path);
+    return svg;
+  };
+  const collaborate = (folder, title) => tell({ type: "collaborate", folder, title });
+  const button = (icon, label, onclick, props = {}) => make("button", { type: "button", onclick, ...props }, picture(icon), ...(label ? [make("span", { textContent: label })] : []));
+  const liveRow = button("chat", "Live chat", () => tell({ type: "live", open: true }), { className: "mp-row mp-live-row" });
+  liveRow.append(make("span", { className: "mp-live" }, make("i"), "Live"));
+  const section = make(
+    "div",
+    { id: "multiplayer-team" },
+    make("div", { className: "mp-line mp-shared" }, liveRow, button("people", "", () => collaborate(), { className: "mp-icon", title: "Add people", ariaLabel: "Add people" })),
+    button("people", "Collaborate", () => collaborate(), { className: "mp-row mp-own", title: "Work on this project with other people" }),
+    button("key", "Join with a code", () => tell({ type: "join" }), { className: "mp-row mp-alone" })
+  );
+  section.dataset.what = "none";
+  let live = false;
+
+  /** T3 Code draws its sidebar again now and then, so this looks whether everything is still there. */
+  const inSidebar = () => {
+    const sidebar = document.querySelector('[data-app-sidebar], [data-slot="sidebar-container"]');
+    const header = sidebar?.querySelector('[data-slot="sidebar-group"]')?.parentElement;
+    if (header && section.parentElement !== header && !header.closest('[data-slot="scroll-area-viewport"]')) header.append(section);
+    for (const folder of sidebar?.querySelectorAll('[data-testid="sidebar-project-folder"]') ?? []) {
+      const row = folder.querySelector("[data-project-folder]");
+      if (!row || folder.querySelector(":scope > .mp-folder")) continue;
+      const title = () => row.querySelector("span")?.textContent.trim() ?? "";
+      folder.append(button("people", "", (e) => (e.stopPropagation(), collaborate(row.dataset.projectFolder, title())), { className: "mp-folder", title: "Collaborate", ariaLabel: "Collaborate on this project" }));
+    }
+    // Live chat goes where the chats go: from the sidebar's edge on.
+    const box = sidebar?.getBoundingClientRect();
+    root.style.setProperty("--multiplayer-left", `${box && box.right > 0 && box.left <= 0 ? Math.round(box.right) : 0}px`);
+  };
+
   window.addEventListener("message", ({ source, origin, data }) => {
     if (source !== frame.contentWindow || origin !== panel || !data) return;
     if (data.type === "ready") {
@@ -96,6 +149,13 @@
     } else if (data.type === "size") {
       root.dataset.multiplayer = data.open ? "open" : "closed";
       frame.classList.toggle("covering", data.covering === true);
+      frame.classList.toggle("live", data.live === true);
+    } else if (data.type === "team") {
+      live = data.live === true;
+      section.dataset.what = ["own", "shared"].includes(data.what) ? data.what : "none";
+      section.classList.toggle("mp-offline", data.online !== true);
+      section.classList.toggle("mp-unseen", data.unseen === true);
+      liveRow.setAttribute("aria-current", String(live));
     } else if (data.type === "waiting") {
       waiting = Number(data.count) || 0;
       relabel();
@@ -113,11 +173,19 @@
   document.addEventListener("DOMContentLoaded", () => {
     load();
     document.body.append(frame);
+    inSidebar();
+    new MutationObserver(() => inSidebar()).observe(document.body, { childList: true, subtree: true });
+    window.addEventListener("resize", inSidebar);
+    // Clicking a chat goes back to the chats, also the one that was open before.
+    document.addEventListener("click", (e) => {
+      if (live && e.target instanceof Element && e.target.closest("#root") && !e.target.closest('#multiplayer-team, .mp-folder, [data-project-folder], [data-slot="sidebar-rail"], input')) tell({ type: "live", open: false });
+    }, true);
     relabel();
     new MutationObserver(relabel).observe(document.head, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["href"] });
     new MutationObserver(() => requestAnimationFrame(tellColours)).observe(root, { attributes: true, attributeFilter: ["class", "style", "data-theme"] });
     matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => requestAnimationFrame(tellColours));
     setInterval(() => {
+      inSidebar();
       load();
       tellPlace();
       tellColours();

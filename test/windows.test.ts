@@ -121,7 +121,11 @@ describe("The team board in every Windows shell", { skip: !windows && "only on W
         release: async () => "",
         assign: async () => "",
         complete: async () => "",
-        goal: async () => ""
+        goal: async () => "",
+        lanes: () => "",
+        lane: async () => "",
+        endLane: async () => "",
+        handBack: async () => ""
       });
       cleanup.push(() => board.close());
       const sh = (line: string) =>

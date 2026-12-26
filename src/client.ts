@@ -27,7 +27,9 @@ import {
   PutChangesRequest,
   UpdateRoomRequest,
   UpdateTabRequest,
-  UpdateTaskRequest
+  UpdateTaskRequest,
+  GiveLaneRequest,
+  Standing
 } from "./protocol.js";
 
 export class ClientError extends Error {
@@ -327,8 +329,19 @@ export class RoomClient {
   }
 
   /** Whether your AI may do what someone else wants from it. */
-  async answerAsk(roomId: string, agentId: string, askId: string, agree: boolean): Promise<void> {
-    await this.request("POST", `/rooms/${encodeURIComponent(roomId)}/participants/${encodeURIComponent(agentId)}/asks/${encodeURIComponent(askId)}`, { agree });
+  async answerAsk(roomId: string, agentId: string, askId: string, agree: boolean, standing?: Standing): Promise<void> {
+    await this.request("POST", `/rooms/${encodeURIComponent(roomId)}/participants/${encodeURIComponent(agentId)}/asks/${encodeURIComponent(askId)}`, { agree, standing });
+  }
+
+  /** Gives an AI a lane. `asked` says whether its owner still has to say yes. */
+  async giveLane(roomId: string, input: GiveLaneRequest): Promise<{ agent: Participant; asked: boolean }> {
+    return this.request("POST", `/rooms/${encodeURIComponent(roomId)}/lanes`, input);
+  }
+
+  /** Ends a lane, or leading without being asked. */
+  async endLane(roomId: string, agentId: string, by: string, { what = "lane", shipped = "" }: { what?: "lane" | "lead"; shipped?: string } = {}): Promise<Participant> {
+    const { agent } = await this.request<{ agent: Participant }>("DELETE", `/rooms/${encodeURIComponent(roomId)}/lanes/${encodeURIComponent(agentId)}?${new URLSearchParams({ by, what, shipped })}`);
+    return agent;
   }
 
   async createTab(roomId: string, input: CreateTabRequest): Promise<ChatTab> {

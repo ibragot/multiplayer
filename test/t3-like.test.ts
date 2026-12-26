@@ -204,7 +204,7 @@ describe("Works like T3 Code", () => {
     await client.updateRoom(room.id, { task: "A recipe app" });
     await connect("Cleo", quiet());
     const news = (await client.getSnapshot(room.id)).participants.find((p) => p.id === lead.id)!.asks!;
-    assert.deepEqual([news.length, news[0]!.kind, news[0]!.text], [1, "news", "Cleo's AI just joined and has nothing to do."]);
+    assert.deepEqual([news.length, news[0]!.kind, news[0]!.text], [1, "lead", "Cleo's AI just joined and has nothing to do."]);
     await new Promise((r) => setTimeout(r, 60));
     assert.equal(turns.length, 0, "Ana decides whether her AI looks into it");
     await client.answerAsk(room.id, lead.id, news[0]!.id, true);

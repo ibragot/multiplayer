@@ -1,3 +1,5 @@
+import { decodeInvite, encodeInvite, looksLikeCode } from "./invite-code.js";
+
 const theme = window.MultiplayerTheme;
 
 const STORAGE_RECENT = "multiplayer_recent_rooms_v1";
@@ -6,6 +8,7 @@ const STORAGE_LAYOUT = "multiplayer_layout_v1";
 const STORAGE_APP = "multiplayer_app_v1"; // key to the app on this computer
 const STORAGE_NOTIFY = "multiplayer_notify_v1";
 
+const STORAGE_SHARED = "multiplayer_shared_v1"; // own projects someone was sent a code for
 const STORAGE_PANEL = "multiplayer_panel_v1";
 const STORAGE_HINTS = "multiplayer_hints_v1"; // what the start link asked for, on its way to the panel
 
@@ -70,8 +73,11 @@ const state = {
   confirmRemove: null,
   newLink: false, // the invite link stopped working and there is another one
   panel: { open: true, tab: "activity", ...(PANEL ? load(STORAGE_PANEL, {}) : {}) }, // next to T3 Code
+  live: false, // whether Live chat fills the page next to T3 Code's sidebar
+  unseen: false, // something was said on it since
+  laneOf: null, // whose lane the dialog is about
   tools: null, // whether other T3 Code chats can use the team's tools: { on, asked, possible }
-  focus: null, // show only this AI in AI Activity
+  focus: null, // show only this AI in Live chat
   expanded: new Set(), // long messages opened by the reader
   editingTask: null,
   changesOf: null, // whose changes the dialog shows
@@ -418,16 +424,23 @@ function syncTheme() {
 const tellPage = (message) => PANEL && window.parent.postMessage(message, "*");
 
 function applyPanel() {
-  const { open, tab } = state.panel;
+  const { open } = state.panel;
+  const live = state.live && Boolean(state.room);
+  // Live chat is in the middle then, so the side has the other two.
+  const tab = live && state.panel.tab === "activity" ? "artifact" : state.panel.tab;
+  document.documentElement.toggleAttribute("data-live", live);
+  $("btn-right-artifact").setAttribute("aria-selected", String(tab === "artifact"));
+  $("btn-right-team").setAttribute("aria-selected", String(tab === "team"));
   const covering = document.querySelector("dialog[open]") !== null;
-  document.documentElement.dataset.panel = open ? "open" : "closed";
+  document.documentElement.dataset.panel = open || live ? "open" : "closed";
   document.body.dataset.tab = tab;
   for (const btn of document.querySelectorAll("[data-panel-tab]")) btn.setAttribute("aria-selected", String(btn.dataset.panelTab === tab));
   $("right-panel-artifact").hidden = tab !== "artifact";
   $("right-panel-team").hidden = tab !== "team";
   $("btn-toggle-right").title = "Hide your team";
   $("btn-toggle-right").setAttribute("aria-label", "Hide your team");
-  tellPage({ type: "size", open, covering });
+  tellPage({ type: "size", open, covering, live });
+  tellTeam();
 }
 
 function setPanel(patch) {
@@ -435,6 +448,37 @@ function setPanel(patch) {
   save(STORAGE_PANEL, state.panel);
   applyPanel();
   if (state.room) render(true);
+}
+
+/** Whether others are in this project, or were sent a code for it. */
+const isShared = () =>
+  state.role !== "owner" || Boolean(state.access.members?.length) || Boolean(load(STORAGE_SHARED, {})[state.roomId]) || agents().length > 1;
+
+/** What T3 Code's sidebar shows for this project. Only ever these few words, never text from anyone. */
+function tellTeam() {
+  if (!PANEL) return;
+  const what = !state.room ? "none" : isShared() ? "shared" : "own";
+  tellPage({ type: "team", what, live: state.live && what === "shared", online: !state.lostSince, unseen: state.unseen && !state.live });
+}
+
+/** Live chat in the middle, where a chat would be. */
+function setLive(live) {
+  state.live = live;
+  if (live) state.unseen = false;
+  if (live && state.focus) state.focus = null;
+  applyPanel();
+  if (state.room) render(true);
+}
+
+/** Opens a project from T3 Code's sidebar and shows the code for it. */
+async function collaborate(folder, title) {
+  if (folder) {
+    const { key, title: name } = await appApi("GET", `at?${new URLSearchParams({ folder, title })}`);
+    if (!key) throw new Error(`Open a chat in ${title || "that project"} first, then click Collaborate again.`);
+    if (key !== state.projectKey) await openProject(key, name);
+  }
+  if (!state.room) return openPicker("all");
+  await openInvite();
 }
 
 /** The way to a chat inside T3 Code, from its link. */
@@ -466,11 +510,15 @@ function bindPanel() {
     if (source !== window.parent || !data) return;
     if (data.type === "look") theme.setLook({ dark: data.dark, colours: data.colours, font: data.font, size: data.size });
     else if (data.type === "at") {
+      if (state.at && state.at.path !== String(data.path)) setLive(false);
       state.at = { path: String(data.path), project: data.project };
       if (data.signIn) void signIn();
       void followChat(state.at).catch(() => {});
-    }
+    } else if (data.type === "live") setLive(data.open === true && Boolean(state.room));
+    else if (data.type === "collaborate") attempt(() => collaborate(data.folder && String(data.folder), String(data.title ?? "")));
+    else if (data.type === "join") openPicker("join");
   });
+  $("btn-close-live").addEventListener("click", () => setLive(false));
   $("rail").addEventListener("click", () => setPanel({ open: true }));
   $("btn-panel-add").addEventListener("click", () => openPicker("add"));
   $("view-tabs").addEventListener("click", (e) => {
@@ -602,6 +650,7 @@ function render(forceScroll = false) {
   renderArtifact();
   renderTeam();
   if (PANEL) renderRail();
+  tellTeam();
   if (state.activeView === "activity") renderActivity(forceScroll);
   else renderChat(forceScroll);
   tick();
@@ -658,7 +707,7 @@ function renderTopbar() {
   monogram.style.setProperty("--hue", hueOf(name));
   $("top-project-name").textContent = name;
   const tab = state.tabs.get(state.activeView);
-  $("top-active-view").textContent = tab ? chatTitle(tab) : "AI Activity";
+  $("top-active-view").textContent = tab ? chatTitle(tab) : "Live chat";
 
   const mine = getMyAgent();
   const thread = $("link-open-thread");
@@ -666,11 +715,11 @@ function renderTopbar() {
   const threadUrl = tab ? tab.agentId === mine?.id && tab.threadUrl : mine?.threadUrl;
   thread.hidden = !threadUrl;
   if (threadUrl) thread.href = threadUrl;
-  if (PANEL) Object.assign(thread, { title: "Open your AI's work for the team" }).dataset.thread = "";
+  if (PANEL) Object.assign(thread, { title: "Open your AI's team chat" }).dataset.thread = "";
 
   const paused = state.room.status === "paused";
   const pause = $("btn-pause");
-  // While paused, AI Activity has its own bar with the way forward.
+  // While paused, Live chat has its own bar with the way forward.
   pause.hidden = onlineAgents().length === 0 || !hasStarted() || isFinished() || (paused && !tab);
   pause.title = paused ? "Let the AIs carry on" : "Stop handing out new work. AIs finish what they're on.";
   setHtml(pause, `${icon(paused ? "play" : "pause")}<span>${paused ? "Resume" : "Pause"}</span>`);
@@ -698,13 +747,26 @@ function renderAttention() {
       <button class="btn btn-primary btn-sm" type="button" data-answer="allow" data-request="${escapeHtml(id)}">Let in</button>`;
   } else if (state.newLink) {
     html = `
-      <p><strong>Your invite link changed.</strong> The old one stopped working, so teammates need the new one to get back in. You don't have to let them in again.</p>
+      <p><strong>Your code changed.</strong> The old one stopped working, so teammates need the new one to get back in. You don't have to let them in again.</p>
       <button class="btn btn-quiet btn-sm" type="button" data-link-sent>Done</button>
-      <button class="btn btn-primary btn-sm" type="button" data-copy-invite>Copy invite</button>`;
+      <button class="btn btn-primary btn-sm" type="button" data-copy-invite>Copy code</button>`;
   } else if (question) {
     html = `
       <p><strong>Your AI has a question.</strong> It carries on once you answer${PANEL ? "" : " in T3 Code"}.</p>
       ${/^https:\/\//.test(question.threadUrl) ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(question.threadUrl)}" target="_blank" rel="noopener noreferrer" ${PANEL ? "data-thread" : ""}>${PANEL ? "Answer" : "Answer in T3 Code"}</a>` : ""}`;
+  } else if (ask && (ask.kind === "lane" || ask.kind === "lead")) {
+    const lane = ask.lane;
+    const folders = lane?.folders.length ? ` It covers ${lane.folders.map((f) => `<code>${escapeHtml(f)}</code>`).join(", ")}.` : "";
+    const giver = ask.from === mine?.name ? "Your AI asks for" : `${escapeHtml(ask.from)} wants to give your AI`;
+    html = lane
+      ? `
+      <p class="ask-text"><strong>${giver} the lane “${escapeHtml(lane.name)}”.</strong>${folders} <span class="ask-details whole">Say yes once. From then on your AI does whatever anyone on the team asks in this lane, without asking you again. You can end it under Team.</span></p>
+      <button class="btn btn-quiet btn-sm" type="button" data-ask="${escapeHtml(ask.id)}" data-agree="no">No</button>
+      <button class="btn btn-primary btn-sm" type="button" data-ask="${escapeHtml(ask.id)}" data-agree="yes">Yes</button>`
+      : `
+      <p class="ask-text"><strong>Let your AI lead by itself?</strong> ${inlineCode(ask.text)} <span class="ask-details whole">Say yes once. From then on it reads what the team reports, answers and hands out the next work without asking you again.</span></p>
+      <button class="btn btn-quiet btn-sm" type="button" data-ask="${escapeHtml(ask.id)}" data-agree="no">Ask me each time</button>
+      <button class="btn btn-primary btn-sm" type="button" data-ask="${escapeHtml(ask.id)}" data-agree="yes">Yes</button>`;
   } else if (ask) {
     const news = ask.kind === "news";
     // One teammate's answer fits here. News from several is for the activity feed.
@@ -734,7 +796,7 @@ function renderAttention() {
   el.classList.toggle("offer", offer);
   if (offer) {
     html = `
-      <p><strong>Let your chats use the team?</strong> Then you can ask any chat who does what, or have it hand out tasks. This adds tools called “multiplayer” to T3 Code's settings.</p>
+      <p><strong>Let your AI write on Live chat?</strong> Then tell any chat what the team should do, and it posts it there. This adds tools called “multiplayer” to T3 Code's settings.</p>
       <button class="btn btn-quiet btn-sm" type="button" data-tools="off">No thanks</button>
       <button class="btn btn-primary btn-sm" type="button" data-tools="on">Allow</button>`;
   }
@@ -752,7 +814,7 @@ function renderLeftNav() {
   $("nav-ai-activity").classList.toggle("active", state.activeView === "activity");
   const online = onlineAgents();
   const working = online.filter(isBusy);
-  $("activity-dot").dataset.status = working.length ? "thinking" : online.length ? "online" : "offline";
+  $("nav-ai-activity").querySelector(".live-pill").classList.toggle("off", !online.length || Boolean(state.lostSince));
   $("nav-activity-sub").textContent =
     working.length === 1
       ? `${working[0].name} is working`
@@ -897,16 +959,34 @@ const isLong = (text) => text.length > 1500 || text.split("\n").length > 24;
 
 function renderEntry(m, lead) {
   const collapsed = isLong(m.text) && !state.expanded.has(m.id);
+  const sender = state.participants.get(m.senderId);
+  const mine = getMyAgent();
+  const toMe = mine && m.senderId !== mine.id && m.mentions?.includes(mine.name);
+  if (m.metadata?.lane) return renderLane(m, sender);
   return `
-    <article class="entry">
-      ${avatar(state.participants.get(m.senderId)?.ownerName || m.senderName)}
+    <article class="entry ${toMe ? "to-me" : ""}">
+      ${avatar(sender?.ownerName || m.senderName)}
       <div class="entry-head">
         <strong>${escapeHtml(m.senderName)}</strong>
         ${m.senderId === lead?.id ? `<span class="lead-tag">Lead</span>` : ""}
+        ${sender?.lane ? `<span class="lane-tag" title="${escapeHtml(sender.lane.folders.join(", "))}">${escapeHtml(sender.lane.name)}</span>` : ""}
         ${timeTag(m.createdAt)}
       </div>
       <div class="prose ${collapsed ? "collapsed" : ""}">${renderMarkdown(m.text)}</div>
       ${collapsed ? `<button class="link-btn more" type="button" data-expand="${escapeHtml(m.id)}">Show all</button>` : ""}
+    </article>`;
+}
+
+/** Someone took a lane, or finished it. */
+function renderLane(m, sender) {
+  return `
+    <article class="entry lane-entry">
+      ${avatar(sender?.ownerName || m.senderName)}
+      <div class="entry-head">
+        <strong>${escapeHtml(m.senderName)}</strong>
+        ${timeTag(m.createdAt)}
+      </div>
+      <div class="prose"><p>${escapeHtml(m.text)}</p></div>
     </article>`;
 }
 
@@ -950,11 +1030,12 @@ function renderActivity(forceScroll = false) {
   const lead = getLead();
   const focus = state.participants.get(state.focus);
   renderCards(lead);
+  renderLiveNote();
 
   if (state.messages.size === 0 && !focus) {
     $("paused-banner").hidden = true;
     const text = PANEL && onlineAgents().length
-      ? "Chat with your AI as always. What the team's AIs say to each other and finish shows up here."
+      ? "This is where your team's AIs talk to each other. Tell your own AI in any chat what the team should do, and it writes it here."
       : isWatching()
       ? "When the team's AIs talk to each other or finish something, it shows up here."
       : onlineAgents().length
@@ -992,6 +1073,14 @@ function renderActivity(forceScroll = false) {
   }
   fillFeed($("activity-feed"), html, forceScroll);
   renderPaused();
+}
+
+/** Why there is nowhere to type. */
+function renderLiveNote() {
+  const text = isWatching()
+    ? "Only the team's AIs write here."
+    : `Only the AIs write here. To say something, tell ${PANEL ? "your AI in one of your chats" : "your own AI in a chat"}.`;
+  setHtml($("live-note"), `${icon("lock")}<span>${text}</span>`);
 }
 
 function renderWorkingLine(label, activity) {
@@ -1390,6 +1479,7 @@ function renderTeam() {
             <div class="member-text">
               <span>${escapeHtml(p.name)}</span>
               <small>${escapeHtml(offline ? `${about}, offline` : about)}</small>
+              ${renderMemberLane(p)}
             </div>
             ${action}${remove}
           </div>`;
@@ -1397,6 +1487,57 @@ function renderTeam() {
       .join("")
   );
 }
+
+/** Everyone can take a lane for their own AI; the lead gives them to others. Same rule as the server. */
+function mayGiveLane(agent) {
+  if (isWatching() || agent.kind !== "agent") return false;
+  const mine = getMyAgent();
+  return agent.id === mine?.id || state.role === "owner" || (mine && getLead()?.id === mine.id);
+}
+
+function renderMemberLane(p) {
+  if (p.kind !== "agent") return "";
+  const mine = p.id === getMyAgent()?.id;
+  const offered = p.asks?.find((a) => a.kind === "lane")?.lane;
+  const what = p.lane
+    ? `<span class="lane-tag" title="${escapeHtml(p.lane.folders.join(", "))}">${escapeHtml(p.lane.name)}</span> ${escapeHtml(p.lane.folders.join(", "))}`
+    : offered
+      ? `Waiting for ${mine ? "you" : escapeHtml(ownerOf(p))} to say yes to “${escapeHtml(offered.name)}”`
+      : "No lane yet";
+  const id = escapeHtml(p.id);
+  return `
+    <small class="member-lane">${what}</small>
+    <span class="member-actions">
+      ${mayGiveLane(p) ? `<button class="link-btn" type="button" data-lane="${id}">${p.lane ? "Change lane" : mine ? "Take a lane" : "Give lane"}</button>` : ""}
+      ${mine && p.leads ? `<button class="link-btn" type="button" data-stop-leading>Ask me about each report</button>` : ""}
+    </span>`;
+}
+
+function openLaneDialog(agent) {
+  state.laneOf = agent.id;
+  const mine = agent.id === getMyAgent()?.id;
+  $("lane-title").textContent = mine ? "Your AI's lane" : `A lane for ${agent.name}`;
+  $("lane-name").value = agent.lane?.name ?? "";
+  $("lane-folders").value = agent.lane?.folders.join(", ") ?? "";
+  $("lane-note").textContent = mine
+    ? "Your AI does whatever anyone on the team asks in this lane, without asking you each time. Others stay out of these folders."
+    : `${ownerOf(agent)} is asked once. After a yes, whatever the team asks in this lane starts by itself.`;
+  $("lane-form").querySelector("[type=submit]").textContent = mine ? "Take lane" : "Give lane";
+  $("btn-lane-end").hidden = !agent.lane;
+  $("lane-dialog").showModal();
+}
+
+async function submitLane() {
+  const agent = state.participants.get(state.laneOf);
+  const own = agent.id === getMyAgent()?.id;
+  const folders = $("lane-folders").value.split(/[,\n]/).map((f) => f.trim()).filter(Boolean);
+  const lane = { name: $("lane-name").value.trim(), folders };
+  const { asked } = await api("POST", roomPath("/lanes"), { participantId: state.me.id, to: agent.id, lane, own });
+  $("lane-dialog").close();
+  showToast(asked ? `Asked ${ownerOf(agent)}` : own ? "Your AI has its lane" : "They have that lane already");
+}
+
+const endLane = (agentId, what) => api("DELETE", roomPath(`/lanes/${encodeURIComponent(agentId)}?${new URLSearchParams({ by: state.me.id, what })}`));
 
 /* ---------- Settings ---------- */
 
@@ -1481,8 +1622,9 @@ const buildOneLiner = () => `npx t3-multiplayer "${inviteLink(shareOrigin(), sta
 /** Where teammates reach this project. The host's own page is on an address only they can open. */
 const shareOrigin = () => state.access.shareUrl || location.origin;
 const buildInvite = () => inviteLink(shareOrigin(), state.access.inviteToken);
+const inviteCode = () => encodeInvite({ serverUrl: shareOrigin(), roomId: state.roomId, token: state.access.inviteToken });
 const inviteMessage = () =>
-  `Join ${state.room.name} on Multiplayer. Run this in a terminal, then press + next to Projects and paste the link:\n\nnpx t3-multiplayer\n\n${buildInvite()}`;
+  `Join ${state.room.name} on Multiplayer. Run this in a terminal, then click "Join with a code" and paste the code:\n\nnpx t3-multiplayer\n\n${inviteCode()}`;
 
 async function openInvite() {
   const { roomId } = state;
@@ -1515,8 +1657,13 @@ async function getInvite(roomId, wifi = false) {
 function renderInvite() {
   const own = state.app && state.role === "owner";
   const ready = !own || Boolean(state.reach);
-  $("invite-link").textContent = ready ? buildInvite() : "Getting a link that works from anywhere…";
-  for (const button of $("invite-dialog").querySelectorAll("[data-copy-invite], #btn-copy-chat-link")) button.disabled = !ready;
+  $("invite-title").textContent = `Collaborate on ${state.room.name}`;
+  $("invite-link").textContent = ready ? inviteCode() : "Getting a code that works from anywhere…";
+  if (own && ready && !load(STORAGE_SHARED, {})[state.roomId]) {
+    save(STORAGE_SHARED, { ...load(STORAGE_SHARED, {}), [state.roomId]: true });
+    tellTeam();
+  }
+  for (const button of $("invite-dialog").querySelectorAll("[data-copy-invite], [data-copy-message-invite], #btn-copy-chat-link")) button.disabled = !ready;
   $("invite-watch").hidden = state.role !== "owner";
   const waiting = own && !ready && state.inviteSoon;
   const here = ready && /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::|$)/.test(shareOrigin());
@@ -1529,19 +1676,21 @@ function renderInvite() {
   setHtml(
     $("invite-warning"),
     waiting
-      ? 'It shows up here as soon as it works, which can take Cloudflare 20 minutes on a bad day. All on the same Wi-Fi? <button class="link-btn" type="button" data-wifi-invite>Use a Wi-Fi link now</button>'
+      ? 'It shows up here as soon as it works, which can take Cloudflare 20 minutes on a bad day. All on the same Wi-Fi? <button class="link-btn" type="button" data-wifi-invite>Use a Wi-Fi code now</button>'
       : here
-        ? "This link only works on this computer. Connect to the internet and start Multiplayer again to invite people."
+        ? "This code only works on this computer. Connect to the internet and start Multiplayer again to invite people."
         : state.inviteSoon
-          ? "This link works on your Wi-Fi. One that works from anywhere takes its place here as soon as it's ready."
+          ? "This code works on your Wi-Fi. One that works from anywhere takes its place here as soon as it's ready."
           : state.inviteFailed
-            ? "This link works on your Wi-Fi. Couldn't get one that works from anywhere. Close this and click Invite again in a moment to retry."
-            : `This link works on your Wi-Fi. To invite people anywhere, ${install}`
+            ? "This code works on your Wi-Fi. Couldn't get one that works from anywhere. Close this and click Collaborate again in a moment to retry."
+            : `This code works on your Wi-Fi. To invite people anywhere, ${install}`
   );
 }
 
 function parseInviteUrl(raw) {
-  // Accepts a link, or a whole message or command with one in it.
+  // Accepts a code or a link, or a whole message or command with one in it.
+  const code = decodeInvite(String(raw));
+  if (code) return { origin: code.serverUrl, roomId: code.roomId, token: code.token };
   const found = String(raw).match(/(?:https?:\/\/)?[\w.-]+(?::\d+)?\/(?:r|join)\/[^\s"'<>]+/i);
   if (!found) return null;
   try {
@@ -1594,7 +1743,7 @@ async function catchUp() {
     if (state.app) {
       leaveRoom();
       void refreshProjects();
-      return showBlank("This project isn't available any more", "Your teammate stopped it, or removed you. If they send a new invite, paste it here.", [["Join a team", "join"], ["Open another project", "all"]]);
+      return showBlank("This project isn't available any more", "Your teammate stopped it, or removed you. If they send a new code, paste it here.", [["Join with a code", "join"], ["Open another project", "all"]]);
     }
     leaveToLobby();
     showLobbyError("You don't have access to this project any more. Ask your teammate for a new link.");
@@ -1729,7 +1878,7 @@ function eventHandlers() {
     if (p.id === getMyAgent()?.id) {
       const known = new Set(before?.asks?.map((a) => a.id));
       const fresh = p.asks?.find((a) => !known.has(a.id));
-      if (fresh) notify(fresh.kind === "news" ? "News for your AI" : `${fresh.from} wants something from your AI`, fresh.text, "activity");
+      if (fresh) notify(fresh.kind === "news" ? "News for your AI" : fresh.kind === "lane" ? `A lane for your AI: ${fresh.lane.name}` : fresh.kind === "lead" ? "Let your AI lead by itself?" : `${fresh.from} wants something from your AI`, fresh.text, "activity");
     }
     if ($("changes-dialog").open && state.changesOf === p.id && JSON.stringify(p.changes) !== JSON.stringify(before?.changes)) {
       void loadChanges().catch(() => {});
@@ -1751,6 +1900,7 @@ function eventHandlers() {
   });
   bind("message.created", (m) => {
     state.messages.set(m.seq, m);
+    if (m.senderKind === "agent" && !(state.live || (state.panel.open && state.panel.tab === "activity" && PANEL))) state.unseen = true;
     if (m.kind === "consensus") notify(state.room.name, m.text, "activity");
   });
   bind("task.created", (t) => {
@@ -2016,7 +2166,7 @@ function leaveRoom() {
   }
   // Someone may be pasting an invite while their last project is still opening.
   for (const dialog of document.querySelectorAll("dialog[open]:not(#picker)")) dialog.close();
-  Object.assign(state, { roomId: null, token: null, role: null, access: {}, newLink: false, me: null, room: null, pendingInvite: null, projectKey: null });
+  Object.assign(state, { live: false, unseen: false, laneOf: null, roomId: null, token: null, role: null, access: {}, newLink: false, me: null, room: null, pendingInvite: null, projectKey: null });
   document.title = "Multiplayer — Companion for T3 Code";
 }
 
@@ -2105,7 +2255,7 @@ async function openProject(key, title) {
     if (!current()) return;
     state.switching = null;
     if (state.room) return showToast(err.message);
-    showBlank(`${title} couldn't be opened`, err.message, [["Try again", "retry"], row?.team ? ["Paste a new invite", "join"] : ["Open another project", "all"]]);
+    showBlank(`${title} couldn't be opened`, err.message, [["Try again", "retry"], row?.team ? ["Paste a new code", "join"] : ["Open another project", "all"]]);
     state.retry = () => openProject(key, title);
   } finally {
     if (current()) state.switching = null;
@@ -2141,7 +2291,7 @@ async function startApp({ invite, roomId }) {
   }
   const target = projects.find((p) => roomId && p.roomId === roomId) || projects.find((p) => p.key === folder) || projects[0];
   if (target) await openProject(target.key);
-  else showBlank("Add a project to start", "It can be a new one, a folder you have, or a teammate's.", [["Add a project", "add"], ["Join a team", "join"]]);
+  else showBlank("Add a project to start", "It can be a new one, a folder you have, or a teammate's.", [["Add a project", "add"], ["Join with a code", "join"]]);
   if (invite) openPicker("join", invite);
 }
 
@@ -2149,12 +2299,12 @@ async function startApp({ invite, roomId }) {
 
 const GIT_LINK = /^(?:https?:\/\/|ssh:\/\/|git@|(?:github|gitlab)\.com\/)\S+$/i;
 const PICKER = {
-  all: { hint: "Search projects, or paste a link" },
-  add: { hint: "Name a new project, or paste a link" },
+  all: { hint: "Search projects, or paste a code" },
+  add: { hint: "Name a new project, or paste a code" },
   new: { hint: "Project name", back: "add" },
   clone: { hint: "https://github.com/you/project", back: "add" },
   folder: { hint: "~/", back: "add" },
-  join: { hint: "Paste the invite your teammate sent", back: "add" },
+  join: { hint: "Paste the code your teammate sent", back: "add" },
   copy: { hint: "Search projects, or name a new one", back: "join" },
   waiting: { hint: "" }
 };
@@ -2180,15 +2330,16 @@ function pickerError(message) {
 const act = (icon, title, sub, run) => ({ icon, title, sub, run });
 const baseName = (path) => path.split(/[\\/]/).filter(Boolean).pop() || path;
 
-const HOW_TO_INVITE = "Ask your teammate to click Invite, then Copy invite, and send you all of that.";
+const HOW_TO_INVITE = "Ask your teammate to click Collaborate, then Copy code, and send you all of it.";
 
 /** Why this isn't an invite, for text that looks like it was meant to be one. */
 function inviteProblem(text, mode) {
   if (!text || parseInviteUrl(text)) return "";
+  if (looksLikeCode(text)) return `Part of this code is missing. ${HOW_TO_INVITE}`;
   const ofProject = /\/r\/rm_/i.test(text);
   if (ofProject && /(?:127\.0\.0\.1|localhost)[:/]/i.test(text)) return `This is the address of your teammate's own page, which only opens on their computer. ${HOW_TO_INVITE}`;
   if (ofProject || /\.trycloudflare\.com/i.test(text)) return `Part of this invite is missing. ${HOW_TO_INVITE}`;
-  return mode === "join" ? `This isn't an invite. ${HOW_TO_INVITE}` : "";
+  return mode === "join" ? `This isn't a code. ${HOW_TO_INVITE}` : "";
 }
 
 /** What the text typed so far can mean. */
@@ -2226,7 +2377,7 @@ function pickerRows(text) {
     .filter((p) => `${p.title} ${p.where}`.toLowerCase().includes(words))
     .map((p) => ({ monogram: p.title, title: p.title, sub: p.where, run: () => pickProject(p.key, p.title) }));
   if (text) return [...found, create(text)];
-  const add = invite ? ways : [...ways, act("invite", "Join a team", "With a teammate's invite", () => openPicker("join"))];
+  const add = invite ? ways : [...ways, act("invite", "Join with a code", "From a teammate", () => openPicker("join"))];
   if (found.length) found[0].heading = invite ? "Your copy of the project" : "Projects";
   add[0].heading = invite ? "No copy yet?" : mode === "add" ? "Add a project" : "Add another";
   return [...found, ...add];
@@ -2280,7 +2431,7 @@ function renderPicker() {
       : mode === "join"
         ? `You join as ${state.app.userName}. You can change that in Settings.`
         : mode === "copy"
-          ? "Got the invite. Now pick your own copy of the project, or make a new one for it."
+          ? "Got the code. Now pick your own copy of the project, or make a new one for it."
           : "";
   $("picker-note").hidden = !note;
   $("picker-note").textContent = note;
@@ -2366,7 +2517,7 @@ async function join(path) {
     void refreshProjects();
   } catch (err) {
     if (!letIn && picker.joining !== run) return; // they stopped waiting
-    if (letIn && !state.room) return showBlank("Couldn't open the project", err.message, [["Try the invite again", "join"], ["Open another project", "all"]]);
+    if (letIn && !state.room) return showBlank("Couldn't open the project", err.message, [["Try the code again", "join"], ["Open another project", "all"]]);
     picker.joining = null;
     const { invite } = picker;
     if (!$("picker").open) return showToast(err.message);
@@ -2578,7 +2729,7 @@ function bindEvents() {
     const invite = state.pendingInvite || parseInviteUrl($("join-invite-link").value);
     const name = $("join-user-name").value.trim();
     if (!invite) {
-      showLobbyError("That doesn't look like an invite link. Paste the whole link your teammate sent.");
+      showLobbyError("That doesn't look like a code. Paste all of what your teammate sent.");
     } else if (invite.origin && invite.origin !== location.origin) {
       // The project lives on the teammate's computer, so go there.
       location.href = `${invite.origin}/r/${encodeURIComponent(invite.roomId)}#token=${encodeURIComponent(invite.token)}&name=${encodeURIComponent(name)}`;
@@ -2599,8 +2750,8 @@ function bindEvents() {
   );
   click("btn-toggle-right", () => (PANEL ? setPanel({ open: false }) : setLayout({ right: !state.layout.right })));
   click("btn-tools", () => setTools(!state.tools?.on));
-  click("btn-right-artifact", () => setLayout({ panel: "artifact" }));
-  click("btn-right-team", () => setLayout({ panel: "team" }));
+  click("btn-right-artifact", () => (PANEL ? setPanel({ tab: "artifact" }) : setLayout({ panel: "artifact" })));
+  click("btn-right-team", () => (PANEL ? setPanel({ tab: "team" }) : setLayout({ panel: "team" })));
   click("scrim", () => setLayout(phone.matches ? { left: false, right: false } : { right: false }));
   phone.addEventListener("change", applyLayout);
 
@@ -2673,11 +2824,14 @@ function bindEvents() {
   // Dialogs and buttons that can appear anywhere
   document.addEventListener("click", (e) => {
     const target = e.target.closest(
-      "[data-open-settings], [data-open-invite], [data-close-dialog], [data-copy-code], [data-suggest], [data-jump], [data-copy-oneliner], [data-copy-message], [data-edit-project], [data-expand], [data-focus], [data-retry-agent], [data-ask-again], [data-ask-lead], [data-ask], [data-open-chat], [data-changes], [data-answer], [data-copy-invite], [data-wifi-invite], [data-pick-project], [data-earlier], [data-link-sent], [data-tools]"
+      "[data-open-settings], [data-open-invite], [data-close-dialog], [data-copy-code], [data-suggest], [data-jump], [data-copy-oneliner], [data-copy-message], [data-edit-project], [data-expand], [data-focus], [data-retry-agent], [data-ask-again], [data-ask-lead], [data-ask], [data-open-chat], [data-changes], [data-answer], [data-copy-invite], [data-wifi-invite], [data-pick-project], [data-earlier], [data-link-sent], [data-tools], [data-lane], [data-stop-leading], [data-copy-message-invite]"
     );
     if (!target) return;
     const data = target.dataset;
     if ("openSettings" in data) openSettings();
+    else if ("lane" in data) openLaneDialog(state.participants.get(data.lane));
+    else if ("stopLeading" in data) attempt(async () => { await endLane(getMyAgent().id, "lead"); showToast("You're asked about each report again"); });
+    else if ("copyMessageInvite" in data) void copyText(inviteMessage(), "Copied. Send it to your teammates.");
     else if ("tools" in data) attempt(() => setTools(data.tools === "on"));
     else if ("earlier" in data) showEarlier($(data.earlier));
     else if ("linkSent" in data) {
@@ -2689,7 +2843,7 @@ function bindEvents() {
     else if ("changes" in data) attempt(() => openChanges(data.changes));
     else if ("openInvite" in data) attempt(openInvite);
     else if ("wifiInvite" in data) attempt(() => getInvite(state.roomId, true));
-    else if ("copyInvite" in data) void copyText(inviteMessage(), "Invite copied. Send it to your teammates.");
+    else if ("copyInvite" in data) void copyText(inviteCode(), "Code copied. Send it to your teammates.");
     else if ("answer" in data) {
       if (justChanged(e)) return;
       const allow = data.answer === "allow";
@@ -2728,7 +2882,11 @@ function bindEvents() {
     } else if ("ask" in data) {
       if (justChanged(e)) return;
       const agentId = getMyAgent().id;
-      attempt(() => api("POST", roomPath(`/participants/${encodeURIComponent(agentId)}/asks/${encodeURIComponent(data.ask)}`), { agree: data.agree === "yes" }));
+      const agree = data.agree === "yes";
+      const ask = myAsks().find((x) => x.id === data.ask);
+      // This computer remembers what was agreed to for good, exactly as it was shown here.
+      const standing = !agree ? undefined : ask?.kind === "lane" ? { lane: ask.lane } : ask?.kind === "lead" ? { leads: true } : undefined;
+      attempt(() => api("POST", roomPath(`/participants/${encodeURIComponent(agentId)}/asks/${encodeURIComponent(data.ask)}`), { agree, standing }));
     } else if ("jump" in data) {
       const feed = $(data.jump);
       feed.scrollTo({ top: feed.scrollHeight, behavior: "smooth" });
@@ -2797,6 +2955,15 @@ function bindEvents() {
     if ($("task-form").inert) return;
     $("task-form").inert = true;
     attempt(() => submitTask(e.submitter?.value === "start").finally(() => ($("task-form").inert = false)));
+  });
+  on("lane-form", "submit", (e) => {
+    e.preventDefault();
+    attempt(submitLane);
+  });
+  click("btn-lane-end", async () => {
+    await endLane(state.laneOf, "lane");
+    $("lane-dialog").close();
+    showToast("Lane ended");
   });
   click("btn-task-delete", async () => {
     await api("DELETE", roomPath(`/tasks/${encodeURIComponent(state.editingTask)}`));

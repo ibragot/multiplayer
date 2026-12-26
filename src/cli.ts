@@ -15,6 +15,7 @@ import {
   RoomStatus,
   TurnPolicy
 } from "./protocol.js";
+import { looksLikeCode } from "./invite-code.js";
 import { RoomServer, SERVER_VERSION, TURN_BATCH } from "./server.js";
 import { runJoin, sayStatus } from "./join-main.js";
 import { listProjects, projectAt } from "./projects.js";
@@ -62,7 +63,7 @@ const VALUE_FLAGS = new Set([
   "room"
 ]);
 
-const SWITCHES = new Set(["help", "hide-changes", "interactive", "json", "local", "new", "no-open", "open-after", "plain", "trigger"]);
+const SWITCHES = new Set(["help", "hide-changes", "interactive", "json", "local", "new", "no-open", "only-tagged", "open-after", "plain", "trigger"]);
 
 const unknownOption = (name: string) => new Error(`There's no option called --${name}. Run "npx t3-multiplayer --help" to see them all.`);
 
@@ -238,13 +239,15 @@ An unofficial companion for T3 Code.
 
 USAGE
   npx t3-multiplayer                    Opens the app on your latest project. Switch or join a team there.
-  npx t3-multiplayer <invite-link>      The same, with the invite already filled in
+  npx t3-multiplayer <code>             The same, with a teammate's code already filled in
   npx t3-multiplayer <project-folder>   Goes straight into that project
 
 OPTIONS
   --hide-changes      Don't show teammates what changes in your project folder
   --as <name>         Your name (default: from git)
   --new               Start projects clean instead of picking up where they were left
+  --only-tagged       Your team's AIs only read posts that name them (uses less of everyone's AI plan)
+  --max-turns <n>     Pause a new project after this many AI turns (default 60, 0 for never)
   --local             Same Wi-Fi only, even if cloudflared is installed
   --plain             A simple page of its own instead of T3 Code's page with your team in it
   --no-open           Don't open the browser
@@ -303,6 +306,7 @@ async function cmdApp(parsed: ParsedArgs, invite?: string): Promise<void> {
     port: getPort(parsed),
     dataDir,
     localOnly: parsed.booleans.has("local"),
+    onlyTagged: parsed.booleans.has("only-tagged"),
     hideChanges: parsed.booleans.has("hide-changes"),
     plain: parsed.booleans.has("plain"),
     userName: getFlag(parsed, "as"),
@@ -1040,7 +1044,7 @@ export async function runCli(argv: string[]): Promise<void> {
       await cmdSetStatus(parsed, "closed");
       break;
     default:
-      if (/https?:\/\//.test(cmd)) return cmdApp(parsed, cmd);
+      if (/https?:\/\//.test(cmd) || looksLikeCode(cmd)) return cmdApp(parsed, cmd);
       if (fs.existsSync(cmd)) return runCli(["host", ...argv]);
       if (/[\\/]/.test(cmd)) throw new Error(`There's no folder at ${cmd}.`);
       throw new Error(`Unknown command: ${cmd}. Run "npx t3-multiplayer --help" for usage.`);
