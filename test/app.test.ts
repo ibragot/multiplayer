@@ -185,7 +185,7 @@ describe("Projects on this computer", () => {
     const home = path.join(dir, "home");
     const first = await copyOf("github.com/you/app", home);
     assert.deepEqual(first, { title: "app", path: path.join(home, "projects", "app") });
-    assert.equal(fs.readFileSync(path.join(first.path, "hello.txt"), "utf8"), "hi\n");
+    assert.equal(fs.readFileSync(path.join(first.path, "hello.txt"), "utf8").trim(), "hi"); // git on Windows changes the line ending
     assert.equal((await copyOf("github.com/You/App", home)).path, first.path);
     assert.equal((await copyOf("github.com/you/app", home, (at) => at === first.path)).path, path.join(home, "projects", "app-2"));
     fs.writeFileSync(path.join(first.path, "private.txt"), "not for the team");
