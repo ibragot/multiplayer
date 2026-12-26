@@ -245,8 +245,8 @@ describe("The team board", () => {
     await client.heartbeat(room.id, { participantId: musa.id, status: "thinking", activity: { text: "Writing the profile form." } });
     await waitFor(async () => /profile form/.test((look = (await noor.shell(["team"])).out)));
     assert.match(look, /Goal: Ship it\nTasks done: 1 of 3/);
-    assert.match(look, /Noor \(your owner\), whose AI leads the team\n  Noor's AI is free\n  Tasks:\n    - Login page \(done\)/);
-    assert.match(look, /Musa\n  Musa's AI is working on team tasks\. Its latest note: "Writing the profile form\."\n  Files it is on: profile\n  Tasks:\n    - Profile page/);
+    assert.match(look, /Noor \(your owner\), whose AI leads the team\n  Noor's AI is free\n  No lane yet[^\n]*\n  Tasks:\n    - Login page \(done\)/);
+    assert.match(look, /Musa\n  Musa's AI is working on team tasks\. Its latest note: "Writing the profile form\."\n  No lane yet[^\n]*\n  Files it is on: profile\n  Tasks:\n    - Profile page/);
     assert.match(look, /Tasks nobody has:\n  - Pitch \(not started\)/);
     assert.ok(!look.includes("without an AI"), "Noor has one");
 

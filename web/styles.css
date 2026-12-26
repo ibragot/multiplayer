@@ -747,6 +747,10 @@ a.btn {
   font-size: 13px;
 }
 
+.ask-details.whole {
+  max-height: none;
+}
+
 .attention code {
   font: 12.5px/1.5 var(--mono);
 }
@@ -2449,6 +2453,115 @@ div > .file-head:not(summary) .file-name {
   margin-top: 8px;
 }
 
+/* ---------- Live chat and lanes ---------- */
+.live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  padding: 0 8px;
+  border-radius: 99px;
+  background: #15803d;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.live-pill i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.live-pill.off {
+  background: #71717a;
+}
+
+.live-only {
+  display: none;
+}
+
+.live-note {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex: none;
+  padding: 12px 16px 14px;
+  border-top: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.live-note .i {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.lane-tag {
+  flex: none;
+  max-width: 14em;
+  overflow: hidden;
+  padding: 0 7px;
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 1px var(--input);
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Meant for this person's AI. */
+.entry.to-me {
+  margin-inline: -12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: color-mix(in oklab, var(--message-action) 9%, transparent);
+}
+
+.lane-entry .prose {
+  color: var(--text-muted);
+}
+
+.member {
+  align-items: flex-start;
+}
+
+.member-text > .member-lane {
+  margin-top: 2px;
+  white-space: normal;
+}
+
+.member-text > .member-lane .lane-tag {
+  display: inline-block;
+  vertical-align: bottom;
+}
+
+.member-text > .member-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+}
+
+.member-actions:empty {
+  display: none;
+}
+
+.member-actions .link-btn {
+  font-size: 12.5px;
+}
+
+.copy-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 /* ---------- The panel next to T3 Code ----------
    The same page in a narrow frame at the right edge of T3 Code's own. The frame covers the whole
    window while a dialog is open, so everything here keeps its width instead of going by the window's. */
@@ -2721,4 +2834,97 @@ div > .file-head:not(summary) .file-name {
   width: 10px;
   height: 10px;
   border: 2px solid var(--canvas);
+}
+
+/* Live chat in the middle: the frame reaches from T3 Code's sidebar to the right edge, with the
+   conversation where a chat would be and tasks and team where they always are. */
+:root[data-panel][data-live] .live-only {
+  display: inline-flex;
+}
+
+:root[data-panel][data-live] .workspace {
+  inset: 0;
+  flex-direction: row;
+  width: 100%;
+  border-left: 0;
+  font-size: 14px;
+}
+
+:root[data-panel][data-live] .center {
+  flex: 1;
+  min-width: 0;
+}
+
+:root[data-panel][data-live] body:not([data-blank]) .center > #view-ai-activity {
+  display: flex;
+}
+
+:root[data-panel][data-live] body:not([data-blank]) .center {
+  flex: 1;
+}
+
+:root[data-panel][data-live] :is(#view-tabs, #btn-panel-add, #link-open-thread, #btn-toggle-right) {
+  display: none;
+}
+
+:root[data-panel][data-live] .topbar .btn {
+  width: auto;
+  padding: 0 10px;
+}
+
+:root[data-panel][data-live] .topbar .btn span {
+  display: inline;
+}
+
+:root[data-panel][data-live] .crumb-project {
+  flex: 0 1 auto;
+}
+
+:root[data-panel][data-live] body:not([data-blank]) .panel {
+  display: flex;
+  flex: none;
+  width: var(--panel-w);
+  border-left: 1px solid var(--border);
+  font-size: 13px;
+}
+
+:root[data-panel][data-live] #right-sidebar .panel-head {
+  display: flex;
+}
+
+:root[data-panel][data-live] .now {
+  display: flex;
+  max-height: none;
+  padding: 4px max(24px, calc((100% - 740px) / 2)) 12px;
+  overflow: auto hidden;
+}
+
+:root[data-panel][data-live] .now-card {
+  width: auto;
+  max-width: 360px;
+  padding: 10px 12px;
+}
+
+:root[data-panel][data-live] .feed {
+  padding: 20px max(24px, calc((100% - 740px) / 2)) 32px;
+}
+
+:root[data-panel][data-live] .attention {
+  width: min(740px, calc(100% - 48px));
+  margin-inline: auto;
+}
+
+:root[data-panel][data-live] .paused {
+  width: min(740px, calc(100% - 48px));
+  margin: 0 auto 12px;
+}
+
+:root[data-panel][data-live] .jump:not([hidden]) {
+  display: flex;
+}
+
+@media (max-width: 900px) {
+  :root[data-panel][data-live] body:not([data-blank]) .panel {
+    display: none;
+  }
 }

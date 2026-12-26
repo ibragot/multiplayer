@@ -19,6 +19,8 @@ import {
   ChatTab,
   Participant,
   AnswerAskRequest,
+  GiveLaneRequest,
+  Lane,
   OwnerAsk,
   PutChangesRequest,
   PostMessageRequest,
@@ -36,10 +38,14 @@ import {
   UpdateTabRequest,
   UpdateTaskRequest,
   ALREADY_ANSWERED,
+  cleanLane,
   cleanLine,
   cleanText,
   hasGoal,
+  hasStanding,
   headline,
+  laneLine,
+  sameLane,
   sameOwner,
   stripJoinToken
 } from "./protocol.js";
@@ -59,6 +65,8 @@ export interface RoomServerOptions {
   presenceGraceMs?: number;
   /** How long to wait for more reports before handing the lead its turn. */
   reportWindowMs?: number;
+  /** How soon an AI with a lane reads posts that aren't addressed to it. 0: only along with its next turn. */
+  readEveryMs?: number;
 }
 
 /** Answers what the owner's own page asks of this computer. `path` is what comes after `/app/`. */
@@ -88,6 +96,16 @@ interface RoomRuntime {
   reportTimer: NodeJS.Timeout | null;
   answering: NodeJS.Timeout | null;
   goneTimers: Map<string, NodeJS.Timeout>;
+  /** AIs about to start on tasks in their lane. */
+  starting: Map<string, { timer: NodeJS.Timeout; why: string[] }>;
+  /** AIs about to read posts that weren't for them. */
+  reading: Map<string, NodeJS.Timeout>;
+  /** AIs whose turn is only for reading. */
+  justReading: Set<string>;
+  /** The latest post when each AI got its last turn. */
+  told: Map<string, number>;
+  /** AIs that were written to while the team was paused. */
+  held: Set<string>;
   /** What each AI changed, per file. Only kept while the server runs. */
   patches: Map<string, Record<string, string>>;
   /** Answers to what may be sent again because the connection dropped, by its id. */
@@ -100,7 +118,7 @@ const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_EVENT_LOG = 500;
 /** Tools rewrite these, so two people changing them is normal. */
 const GENERATED_FILE = /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|[^/]+\.lockb?|pnpm-lock\.yaml|go\.sum|\.DS_Store)$/;
-export const SERVER_VERSION = "0.5.0"; // same as package.json
+export const SERVER_VERSION = "0.6.0"; // same as package.json
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -186,14 +204,15 @@ const scopeOf = (access: Access): string | undefined => (access.role === "member
 
 /** People who only watch learn who does what, not which machines, files or threads are involved. */
 function watchedParticipant(p: Participant): Participant {
-  const { id, roomId, name, kind, role, ownerName, model, activity, chattingSince, status, joinedAt, lastSeenAt } = p;
-  return { id, roomId, name, kind, role, ownerName, model, activity, chattingSince, status, joinedAt, lastSeenAt, machine: "" };
+  const { id, roomId, name, kind, role, ownerName, model, activity, chattingSince, status, joinedAt, lastSeenAt, lane } = p;
+  return { id, roomId, name, kind, role, ownerName, model, activity, chattingSince, status, joinedAt, lastSeenAt, machine: "", ...(lane ? { lane: { name: lane.name, folders: [] } } : {}) };
 }
 
 function watchedMessage({ senderMachine: _machine, metadata, ...message }: Message): Message {
   return {
     ...message,
     ...(metadata?.overlap ? { text: "Two AIs changed the same files." } : {}),
+    ...(metadata?.lane ? { text: message.text.replace(/ Folders: .*$/, "") } : {}),
     metadata: metadata && { ...metadata, threadId: undefined, overlap: undefined }
   };
 }
@@ -334,6 +353,7 @@ export class RoomServer {
   private readonly pollHoldMs: number;
   private readonly presenceGraceMs?: number;
   private readonly reportWindowMs: number;
+  private readonly readEveryMs: number;
   private readonly startedAt = Date.now();
   private readonly runtimes = new Map<string, RoomRuntime>();
   private server: http.Server | null = null;
@@ -349,6 +369,7 @@ export class RoomServer {
     this.pollHoldMs = options.pollHoldMs ?? 25_000;
     this.presenceGraceMs = options.presenceGraceMs;
     this.reportWindowMs = options.reportWindowMs ?? 1_500;
+    this.readEveryMs = options.readEveryMs ?? 30_000;
     this.store = new RoomStore(options.dataDir ?? null);
   }
 
@@ -400,6 +421,11 @@ export class RoomServer {
         reportTimer: null,
         answering: null,
         goneTimers: new Map(),
+        starting: new Map(),
+        reading: new Map(),
+        justReading: new Set(),
+        told: new Map(),
+        held: new Set(),
         patches: new Map(),
         answered: new Map()
       };
@@ -626,19 +652,31 @@ export class RoomServer {
       ...(spent ? { maxTurns: room.turnCount + TURN_BATCH } : {})
     });
     this.emit(roomId, "room.updated", stripJoinToken(updated));
+    // What came in for the AIs during the pause goes on by itself, as it would have without one.
+    const { held } = this.getRuntime(roomId);
+    for (const agent of this.store.getParticipants(roomId)) {
+      if (agent.kind === "agent" && hasStanding(agent)) this.startSoon(roomId, agent, held.has(agent.id) ? "Posts for you came in while the team was paused" : undefined);
+    }
+    held.clear();
   }
 
   private clearTurns(roomId: string): void {
     const rt = this.getRuntime(roomId);
     rt.pendingTurnQueue = [];
     rt.busy.clear();
+    rt.justReading.clear();
+    for (const { timer } of rt.starting.values()) clearTimeout(timer);
+    for (const timer of rt.reading.values()) clearTimeout(timer);
+    rt.starting.clear();
+    rt.reading.clear();
     if (rt.reportTimer) clearTimeout(rt.reportTimer);
     rt.reportTimer = null;
   }
 
   /** The agent answered (or gave up on) one of its turns. */
   private settleTurn(roomId: string, participantId: string): void {
-    const { busy } = this.getRuntime(roomId);
+    const { busy, justReading } = this.getRuntime(roomId);
+    justReading.delete(participantId);
     const left = (busy.get(participantId) ?? 0) - 1;
     if (left > 0) busy.set(participantId, left);
     else busy.delete(participantId);
@@ -661,10 +699,13 @@ export class RoomServer {
     reason: string,
     always = false
   ): TurnAssignment[] {
-    const { busy } = this.getRuntime(roomId);
+    const rt = this.getRuntime(roomId);
+    const { busy } = rt;
     const queued = busy.get(agent.id) ?? 0;
     if (queued >= 2 && !always) return [];
     busy.set(agent.id, queued + 1);
+    rt.justReading.delete(agent.id);
+    rt.told.set(agent.id, this.latestSeq(roomId));
     // Whatever news there is reaches it with this turn.
     this.dropAsks(roomId, (a, p) => p.id === agent.id && a.kind === "news");
     this.wake(roomId, agent);
@@ -683,6 +724,140 @@ export class RoomServer {
     return tasks;
   }
 
+  private latestSeq(roomId: string): number {
+    return this.store.getMessages(roomId, { limit: 1 })[0]?.seq ?? 0;
+  }
+
+  /** Whether an AI does this without its owner being asked now: it's their own wish, or they said yes for good. */
+  private isFree(by: Participant | undefined, agent: Participant): boolean {
+    return sameOwner(by, agent) || hasStanding(agent);
+  }
+
+  /**
+   * Starts an AI on the tasks in its lane. It waits a moment, because whoever hands out a task often
+   * writes about it next, and that would be a second turn for the same thing.
+   */
+  private startSoon(roomId: string, agent: Participant, why?: string): void {
+    const { starting } = this.getRuntime(roomId);
+    const before = starting.get(agent.id);
+    clearTimeout(before?.timer);
+    const whys = [...(before?.why ?? []), ...(why ? [why] : [])];
+    const timer = setTimeout(() => {
+      starting.delete(agent.id);
+      const now = this.store.has(roomId) ? this.store.getParticipant(roomId, agent.id) : undefined;
+      if (!now || now.status === "offline" || !hasStanding(now) || this.store.getRoom(roomId).status !== "open") return;
+      const tasks = this.startTasks(roomId, now);
+      if (tasks.length === 0 && whys.length === 0) return;
+      const work = tasks.length > 0 ? `These tasks are yours: ${tasks.map((t) => `${t.title} (from ${t.assignedByName})`).join("; ")}. Do what's in your lane, then report back with \`[COMPLETE: task title]\`. Hand back the rest with \`[HAND BACK: task title | whose lane it is]\`` : "";
+      this.assignParallel(roomId, now, 0, [...whys, work].filter(Boolean).join(". "), true);
+    }, this.reportWindowMs);
+    timer.unref();
+    starting.set(agent.id, { timer, why: whys });
+  }
+
+  /**
+   * Everyone reads everything, as on a GitHub issue that each AI checks every 30 seconds. Those who
+   * weren't named get what has come in since with one turn, unless another one brings it first.
+   */
+  private letRead(roomId: string, message: Message): void {
+    if (this.readEveryMs <= 0) return;
+    const rt = this.getRuntime(roomId);
+    const read = (id: string) => {
+      rt.reading.delete(id);
+      if (!this.store.has(roomId)) return;
+      const room = this.store.getRoom(roomId);
+      const agent = this.store.getParticipant(roomId, id);
+      if (!agent || agent.status === "offline" || !hasStanding(agent) || room.status !== "open") return;
+      if (room.maxTurns > 0 && room.turnCount >= room.maxTurns) return;
+      if (rt.busy.has(id)) return later(id);
+      if ((rt.told.get(id) ?? 0) >= message.seq) return;
+      const [turn] = this.assignParallel(roomId, agent, message.seq, "new posts on Live chat, none of them addressed to you. Read them. Only do something if they affect your own work, otherwise reply with only `[PASS]`");
+      if (turn) rt.justReading.add(id);
+    };
+    const later = (id: string) => {
+      if (rt.reading.has(id)) return;
+      const timer = setTimeout(() => read(id), this.readEveryMs);
+      timer.unref();
+      rt.reading.set(id, timer);
+    };
+    for (const agent of this.store.getParticipants(roomId)) {
+      if (agent.kind === "agent" && agent.id !== message.senderId && agent.status !== "offline" && hasStanding(agent) && !message.mentions.includes(agent.name)) later(agent.id);
+    }
+  }
+
+  /* ---------- Lanes ---------- */
+
+  /** Someone gives an AI a lane. Its owner says yes or no to that once. */
+  private giveLane(roomId: string, by: Participant, { to, lane: wanted }: GiveLaneRequest, access: Access): { agent: Participant; asked: boolean } {
+    const lane = cleanLane(wanted);
+    if (!lane) throw new StoreError(400, "Say which area the lane is, and its folders.");
+    const participants = this.store.getParticipants(roomId);
+    const name = String(to ?? "").trim().replace(/^@/, "").toLowerCase();
+    const ais = participants.filter((p) => p.kind === "agent");
+    const agent = ais.find((p) => p.id === to || p.name.toLowerCase() === name) ?? ais.find((p) => p.ownerName?.toLowerCase() === name.replace(/['’]s\s+ai$/, ""));
+    if (!agent) throw new StoreError(404, `There's no AI called ${to}. Here: ${ais.map((p) => p.name).join(", ")}.`);
+
+    const mine = sameOwner(by, agent);
+    const lead = this.resolveLeadAgent(this.store.getRoom(roomId), participants);
+    if (!mine && !(lead && sameOwner(by, lead)) && access.role !== "owner") {
+      throw new StoreError(403, `Only the lead gives out lanes. Ask ${lead?.name ?? "the host"}.`);
+    }
+    if (sameLane(agent.lane, lane)) return { agent, asked: false };
+    const taken = this.store.laneOf(roomId, lane.folders, agent.id);
+    if (taken) throw new StoreError(409, `"${taken.folder}" is in ${taken.agent.name}'s lane (${taken.agent.lane!.name}). Lanes can't overlap.`);
+    // A click on their own page is the yes.
+    if (mine && by.kind === "human") {
+      this.takeLane(roomId, agent, lane);
+      return { agent, asked: false };
+    }
+    this.askOwner(roomId, agent, { kind: "lane", from: by.name, text: laneLine(lane), lane, seq: 0 });
+    // An AI says so itself.
+    if (by.kind === "human") this.postSystemMessage(roomId, `${by.name} offered ${agent.ownerName ?? agent.name} the lane ${lane.name}.`, "system", { aside: true, lane: true, participantId: agent.id });
+    return { agent, asked: true };
+  }
+
+  /** The owner said yes. The AI says so to everyone, and whatever was waiting for its owner goes ahead. */
+  private takeLane(roomId: string, agent: Participant, lane: Lane): void {
+    const updated = this.store.setStanding(roomId, agent.id, { lane, asksEachTime: false });
+    const waiting = (updated.asks ?? []).filter((a) => a.kind === "message");
+    this.dropAsks(roomId, (a, p) => p.id === agent.id && a.kind !== "news" && a.kind !== "lead");
+    this.emit(roomId, "participant.updated", updated);
+    this.say(roomId, updated, laneLine(lane), { lane: true });
+    this.emitArtifact(roomId);
+    this.startSoon(roomId, updated, waiting.length > 0 ? `Your owner agreed to your lane (${lane.name}), so deal with what was waiting for you. ${waiting.map((a) => `${a.from} wrote: ${a.text}`).join(" ")}` : undefined);
+  }
+
+  /** A line of an AI's own on Live chat that nobody has to react to. */
+  private say(roomId: string, agent: Participant, text: string, metadata: MessageMetadata): void {
+    const message = this.store.appendMessage(roomId, { senderId: agent.id, senderName: agent.name, senderKind: agent.kind, senderMachine: agent.machine, text, metadata });
+    this.emit(roomId, "message.created", message);
+  }
+
+  /** Someone is done with a lane, or takes it away. */
+  private endLane(roomId: string, by: Participant, agentId: string, what: "lane" | "lead", shipped: string, access: Access): Participant {
+    const agent = this.store.getParticipant(roomId, agentId);
+    if (!agent) throw new StoreError(404, "That AI isn't part of the project any more.");
+    const lead = this.resolveLeadAgent(this.store.getRoom(roomId), this.store.getParticipants(roomId));
+    const mine = sameOwner(by, agent);
+    if (!mine && !(what === "lane" && ((lead && sameOwner(by, lead)) || access.role === "owner"))) {
+      throw new StoreError(403, `Only ${agent.ownerName || "its owner"} can do that.`);
+    }
+    if (what === "lead") {
+      const updated = this.store.setStanding(roomId, agentId, { leads: false, asksEachTime: true });
+      this.emit(roomId, "participant.updated", updated);
+      return updated;
+    }
+    const { lane } = agent;
+    if (!lane) return agent;
+    const updated = this.store.setStanding(roomId, agentId, { lane: null });
+    this.emit(roomId, "participant.updated", updated);
+    if (mine && by.kind === "agent") this.say(roomId, updated, `LANE DONE: ${lane.name}.${shipped ? ` ${shipped}` : ""}`, { lane: true });
+    else this.postSystemMessage(roomId, `${by.name} ended ${agent.name}'s lane (${lane.name}).`, "system", { aside: true, lane: true, participantId: agent.id });
+    this.emitArtifact(roomId);
+    if (mine && by.kind === "agent" && lead && lead.id !== agent.id) this.reportToLead(roomId, 0, updated, `${agent.name} finished its lane (${lane.name}) and is ready for the next one`);
+    return updated;
+  }
+
   /** Asks an AI's owner whether it may do something for someone else. */
   private askOwner(roomId: string, agent: Participant, ask: Omit<OwnerAsk, "id" | "createdAt">): void {
     const asked = this.store.addAsk(roomId, agent.id, ask);
@@ -697,12 +872,13 @@ export class RoomServer {
   private askAboutTask(roomId: string, task: TaskItem, by: Participant | undefined, from: string): void {
     const agent = this.store.getParticipants(roomId).find((p) => p.kind === "agent" && this.store.openTasksFor(roomId, p).some((t) => t.id === task.id));
     if (!agent || task.status !== "todo" || sameOwner(by, agent)) return;
+    if (hasStanding(agent)) return this.startSoon(roomId, agent);
     this.askOwner(roomId, agent, { kind: "task", from, text: task.title, taskId: task.id, seq: 0 });
   }
 
   /**
-   * The only way from a message to an AI's turn: it starts when the message came from its owner,
-   * and otherwise the owner is asked.
+   * The only way from a message to an AI's turn: it starts when the message came from its owner, or its
+   * owner agreed to a lane, and otherwise the owner is asked.
    */
   private prompt(
     roomId: string,
@@ -711,7 +887,7 @@ export class RoomServer {
     message: { seq: number; text: string },
     start: () => TurnAssignment[]
   ): TurnAssignment[] {
-    if (sameOwner(by, agent)) return start();
+    if (this.isFree(by, agent)) return start();
     this.askOwner(roomId, agent, { kind: "message", from: by?.name ?? "The team", text: message.text, seq: message.seq });
     return [];
   }
@@ -723,8 +899,9 @@ export class RoomServer {
   private reportToLead(roomId: string, seq: number, by: Participant | undefined, news: string, hint = ""): TurnAssignment[] {
     const rt = this.getRuntime(roomId);
     const now = this.resolveLeadAgent(this.store.getRoom(roomId), this.store.getParticipants(roomId));
-    if (now && !sameOwner(by, now)) {
-      this.askOwner(roomId, now, { kind: "news", from: by?.name ?? "The team", text: `${news}.`, seq });
+    if (now && !this.isFree(by, now)) {
+      // Asked once whether it may lead by itself. Whoever says no is asked about every report.
+      this.askOwner(roomId, now, { kind: now.asksEachTime ? "news" : "lead", from: by?.name ?? "The team", text: `${news}.`, seq });
       return [];
     }
     if (rt.reportTimer) clearTimeout(rt.reportTimer);
@@ -734,7 +911,7 @@ export class RoomServer {
       const room = this.store.getRoom(roomId);
       const participants = this.store.getParticipants(roomId);
       const lead = this.resolveLeadAgent(room, participants);
-      if (!lead || room.status !== "open" || !sameOwner(by, lead)) return [];
+      if (!lead || room.status !== "open" || !this.isFree(by, lead)) return [];
       const working = participants.filter((p) => p.id !== lead.id && rt.busy.has(p.id)).map((p) => p.name);
       const rest = working.length > 0 ? `; still working: ${working.join(", ")}` : "; nobody else is working";
       return this.assignParallel(roomId, lead, seq, `${news}${hint}${rest}`);
@@ -756,10 +933,22 @@ export class RoomServer {
     if (!agent || !ask) throw new StoreError(404, "That was already answered.");
     if (agree && agent.status === "offline") throw new StoreError(409, `${agent.name} isn't connected.`);
     const owner = agent.ownerName || "Its owner";
+    if (agree && ask.kind === "lane") {
+      this.openRoom(roomId);
+      this.takeLane(roomId, agent, ask.lane!);
+      return null;
+    }
     this.dropAsks(roomId, (a) => a.id === askId);
 
     if (!agree) {
-      if (ask.kind === "news") return null;
+      if (ask.kind === "lead") this.emit(roomId, "participant.updated", this.store.setStanding(roomId, agentId, { asksEachTime: true }));
+      if (ask.kind === "news" || ask.kind === "lead") return null;
+      if (ask.kind === "lane") {
+        const { name } = ask.lane!;
+        this.postSystemMessage(roomId, `${owner} said no to the lane ${name}.`, "system", { aside: true, participantId: agent.id });
+        this.reportToLead(roomId, 0, agent, `${owner} doesn't want ${agent.name} to have the lane "${name}"`);
+        return null;
+      }
       this.postSystemMessage(roomId, `${owner} said no to ${ask.from}: ${ask.taskId ? headline(ask.text) : ask.text}`, "system", { aside: true, participantId: agent.id });
       if (ask.taskId) {
         this.emit(roomId, "task.updated", this.store.updateTask(roomId, ask.taskId, { assigneeId: null, status: "todo" }));
@@ -772,6 +961,7 @@ export class RoomServer {
       return null;
     }
 
+    if (ask.kind === "lead") this.emit(roomId, "participant.updated", this.store.setStanding(roomId, agentId, { leads: true, asksEachTime: false }));
     this.openRoom(roomId);
     let reason: string;
     if (ask.taskId) {
@@ -863,9 +1053,9 @@ export class RoomServer {
       // The lead can hand itself work too.
       const ownTasks = this.store.openTasksFor(roomId, lead).some((t) => t.status === "todo" && !lead.asks?.some((a) => a.taskId === t.id));
       for (const agent of ownTasks ? [...mentioned, lead] : mentioned) {
-        if (!sameOwner(sender, agent)) {
-          // New tasks were put to the owner already; a message without one is a question of its own.
-          if (!agent.asks?.some((a) => a.kind === "task")) this.prompt(roomId, agent, sender, message, () => []);
+        if (!this.isFree(sender, agent)) {
+          // New tasks and lanes were put to the owner already; a message without one is a question of its own.
+          if (!agent.asks?.some((a) => a.kind === "task" || a.kind === "lane")) this.prompt(roomId, agent, sender, message, () => []);
           asked = true;
           continue;
         }
@@ -885,7 +1075,12 @@ export class RoomServer {
     // A teammate spoke: pass it to the AI it named, or report back to the lead.
     const teammates = mentioned.filter((p) => p.id !== lead?.id);
     if (teammates.length > 0) {
-      return teammates.flatMap((agent) => this.prompt(roomId, agent, sender, message, () => assign(agent, `mentioned by ${sender.name}`)));
+      return teammates.flatMap((agent) =>
+        this.prompt(roomId, agent, sender, message, () => {
+          if (hasStanding(agent)) this.startTasks(roomId, agent);
+          return assign(agent, `mentioned by ${sender.name}`);
+        })
+      );
     }
     return this.reportToLead(roomId, message.seq, sender, `${sender.name} reported back`);
   }
@@ -900,7 +1095,11 @@ export class RoomServer {
     const participants = this.store.getParticipants(roomId);
     return participants
       .filter((p) => p.kind === "agent" && p.status !== "offline" && p.id !== sender.id && message.mentions.includes(p.name))
-      .filter((p) => !paused || !sameOwner(sender, p))
+      .filter((p) => {
+        if (!paused || !this.isFree(sender, p)) return true;
+        if (!sameOwner(sender, p)) this.getRuntime(roomId).held.add(p.id);
+        return false;
+      })
       .flatMap((p) =>
         this.prompt(roomId, p, sender, message, () => this.assignParallel(roomId, p, message.seq, `${sender.name} wrote to you while working`))
       );
@@ -1148,7 +1347,9 @@ export class RoomServer {
     if (room.status !== "open") return null;
 
     if (room.turnPolicy === "lead") {
+      const onlyRead = rt.justReading.has(participantId);
       this.settleTurn(roomId, participantId);
+      if (onlyRead) return null; // nothing to tell anyone
       const lead = this.resolveLeadAgent(room, this.store.getParticipants(roomId));
       // After an error a person should look first; retrying on its own could loop.
       if (reason?.startsWith("error:") || reason === ALREADY_ANSWERED || !lead || lead.id === participantId || rt.busy.size > 0) return null;
@@ -1224,7 +1425,7 @@ export class RoomServer {
     if (!target) {
       throw new StoreError(409, "No AI is connected right now.");
     }
-    const isMine = target.memberId === scopeOf(access) && (!by || sameOwner(by, target));
+    const isMine = (target.memberId === scopeOf(access) && (!by || sameOwner(by, target))) || hasStanding(target);
     if ((body.resume || (body.taskIds && isMine)) && agentsOnline) this.openRoom(roomId);
     room = this.store.getRoom(roomId);
     if (room.status !== "open" && !body.taskIds) {
@@ -1307,6 +1508,8 @@ export class RoomServer {
         this.store.updateParticipant(roomId, participantId, { status: "online" })
       );
       this.emitArtifact(roomId);
+      const back = this.store.getParticipant(roomId, participantId)!;
+      if (back.kind === "agent" && hasStanding(back)) this.startSoon(roomId, back);
     }
   }
 
@@ -1458,6 +1661,8 @@ export class RoomServer {
       }
       if (pathname.startsWith("/ui/")) {
         const rel = pathname.slice(4);
+        // The page and this computer read codes the same way, so it's the same file.
+        if (rel === "invite-code.js" && this.serveStaticFile(res, fileURLToPath(new URL("./invite-code.js", import.meta.url)))) return;
         const resolved = path.resolve(this.webDir, rel);
         if (resolved.startsWith(`${this.webDir}${path.sep}`) && this.serveStaticFile(res, resolved)) {
           return;
@@ -1526,7 +1731,7 @@ export class RoomServer {
     const subAction = match[4] ? decodeURIComponent(match[4]) : undefined;
 
     const base = this.elsewhere?.(roomId);
-    if (base && isOwnPage(req, url)) return this.forward(base, req, res, (body) => this.onOwnAction?.(roomId, method, pathname.replace(/^\/rooms\/[^/]+\/?/, ""), body));
+    if (base && isOwnPage(req, url)) return this.forward(base, req, res, (body) => this.onOwnAction?.(roomId, method, pathname.replace(/^\/rooms\/[^/]+\/?/, "") + (method === "DELETE" ? url.search : ""), body));
 
     if (method === "GET" && sub === "events" && !subId) {
       this.handleEvents(roomId, req, res, url);
@@ -1622,7 +1827,9 @@ export class RoomServer {
       this.emit(roomId, "room.updated", pub);
       if (body.leadParticipantId !== undefined && updated.leadParticipantId !== prevLeadId) {
         // News is for whoever leads now.
-        this.dropAsks(roomId, (ask, agent) => ask.kind === "news" && agent.id === prevLeadId);
+        this.dropAsks(roomId, (ask, agent) => (ask.kind === "news" || ask.kind === "lead") && agent.id === prevLeadId);
+        const before = this.store.getParticipant(roomId, prevLeadId ?? "");
+        if (before?.leads) this.emit(roomId, "participant.updated", this.store.setStanding(roomId, before.id, { leads: false }));
         if (updated.leadParticipantId) {
           const lead = this.store.getParticipant(roomId, updated.leadParticipantId);
           // Naming the first lead is setup, not news.
@@ -1804,6 +2011,7 @@ export class RoomServer {
       this.emit(roomId, "message.created", message);
       if (sender.kind === "agent" && !body.outOfTurn && !board) this.settleTurn(roomId, sender.id);
       const turns = board ? this.scheduleBoardTurns(roomId, message, sender) : this.scheduleNextTurn(roomId, message, sender);
+      if (sender.kind === "agent" && room.turnPolicy === "lead") this.letRead(roomId, message);
       this.answerOnce(roomId, res, body.onceId, { message, assignedTurns: turns });
       return;
     }
@@ -1851,6 +2059,26 @@ export class RoomServer {
       const released = this.store.releaseClaim(roomId, subId, participantId);
       this.emit(roomId, "claim.released", released);
       sendJson(res, 200, { claim: released });
+      return;
+    }
+
+    // POST /rooms/:id/lanes: the lead gives out a lane, or someone takes one for their own AI
+    if (method === "POST" && sub === "lanes" && !subId) {
+      const body = await readInput<GiveLaneRequest>(req);
+      this.mustOwn(roomId, access, body.participantId);
+      const by = this.store.getParticipant(roomId, body.participantId);
+      if (!by) throw new StoreError(404, "You aren't in this project any more.");
+      sendJson(res, 201, this.giveLane(roomId, by, body, access));
+      return;
+    }
+
+    // DELETE /rooms/:id/lanes/:agentId?by=&what=lane|lead&shipped=
+    if (method === "DELETE" && sub === "lanes" && subId) {
+      const by = this.store.getParticipant(roomId, url.searchParams.get("by") ?? "");
+      if (!by) throw new StoreError(404, "You aren't in this project any more.");
+      this.mustOwn(roomId, access, by.id);
+      const shipped = cleanLine(url.searchParams.get("shipped") ?? "").slice(0, 500);
+      sendJson(res, 200, { agent: this.endLane(roomId, by, subId, url.searchParams.get("what") === "lead" ? "lead" : "lane", shipped, access) });
       return;
     }
 

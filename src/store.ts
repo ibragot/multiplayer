@@ -14,6 +14,7 @@ import {
   CreateTabRequest,
   CreateTaskRequest,
   JoinRoomRequest,
+  Lane,
   Member,
   Message,
   MessageKind,
@@ -49,7 +50,7 @@ import {
 import { saveFile } from "./save.js";
 
 /** Owners read all of what they agree to, so it's long enough for real messages and says when there is more. */
-const clipText = (text: string) => (text.length > 4000 ? `${text.slice(0, 4000)}… (cut off, the rest is in AI Activity)` : text);
+const clipText = (text: string) => (text.length > 4000 ? `${text.slice(0, 4000)}… (cut off, the rest is on Live chat)` : text);
 
 interface StoredMember extends Member {
   keyHash: string;
@@ -798,8 +799,9 @@ export class RoomStore {
     const text = clipText(ask.text.trim());
     const asks = agent.asks ?? [];
     // News adds up to one question; anything else is asked once.
-    const same = asks.find((a) => a.kind === ask.kind && (ask.kind === "news" || (a.text === text && a.taskId === ask.taskId && (a.taskId || a.from === ask.from))));
-    if (same && (ask.kind !== "news" || same.text.includes(text))) return null;
+    const addsUp = ask.kind === "news" || ask.kind === "lead";
+    const same = asks.find((a) => a.kind === ask.kind && (addsUp || (a.text === text && a.taskId === ask.taskId && (a.taskId || a.from === ask.from))));
+    if (same && (!addsUp || same.text.includes(text))) return null;
     const next: OwnerAsk = {
       ...ask,
       id: generateId("ask", 5),
@@ -807,7 +809,17 @@ export class RoomStore {
       from: same && !same.from.split(", ").includes(ask.from) ? `${same.from}, ${ask.from}` : ask.from,
       createdAt: nowIso()
     };
-    agent.asks = [...asks.filter((a) => a !== same), next].slice(-30);
+    // There is one lane to say yes or no to: the latest.
+    const kept = [...asks.filter((a) => a !== same && !(ask.kind === "lane" && a.kind === "lane")), next];
+    // A yes to these settles the rest, so they come first. Only old messages are ever dropped, never a task.
+    const first = (a: OwnerAsk) => Number(a.kind === "lane" || a.kind === "lead");
+    kept.sort((a, b) => first(b) - first(a));
+    while (kept.length > 30) {
+      const at = kept.findIndex((a) => a.kind === "message");
+      if (at < 0) break;
+      kept.splice(at, 1);
+    }
+    agent.asks = kept;
     this.persistState(record);
     return agent;
   }
@@ -822,6 +834,33 @@ export class RoomStore {
     }
     if (changed.length > 0) this.persistState(record);
     return changed;
+  }
+
+  /** The AI whose lane these places are in, other than this one's. */
+  laneOf(roomId: string, folders: string[], exceptId?: string): { agent: Participant; folder: string } | undefined {
+    for (const agent of this.requireRecord(roomId).participants) {
+      if (agent.id === exceptId) continue;
+      const folder = agent.lane?.folders.find((theirs) => folders.some((f) => sameArea(theirs, f)));
+      if (folder !== undefined) return { agent, folder };
+    }
+    return undefined;
+  }
+
+  /** What an AI's owner agreed to for good. Fields that aren't named stay as they are. */
+  setStanding(roomId: string, agentId: string, patch: { lane?: Lane | null; leads?: boolean; asksEachTime?: boolean }): Participant {
+    const record = this.requireRecord(roomId);
+    const agent = record.participants.find((p) => p.id === agentId && p.kind === "agent");
+    if (!agent) throw new StoreError(404, "That AI isn't part of the project any more.");
+    if (patch.lane) {
+      const taken = this.laneOf(roomId, patch.lane.folders, agentId);
+      if (taken) throw new StoreError(409, `"${taken.folder}" is in ${taken.agent.name}'s lane (${taken.agent.lane!.name}).`);
+    }
+    if (patch.lane !== undefined) agent.lane = patch.lane ?? undefined;
+    if (patch.leads !== undefined) agent.leads = patch.leads || undefined;
+    if (patch.asksEachTime !== undefined) agent.asksEachTime = patch.asksEachTime || undefined;
+    record.room.updatedAt = nowIso();
+    this.persistState(record);
+    return agent;
   }
 
   setChanges(roomId: string, participantId: string, changes: ChangesSummary | null): Participant {
@@ -922,6 +961,9 @@ export class RoomStore {
     }
     const mine = record.claims.find((c) => c.ownerId === owner.id && c.target.toLowerCase() === target.toLowerCase());
     if (mine) return mine;
+    // A lane is its AI's for as long as it has it, also while it's away.
+    const lane = this.laneOf(roomId, [target], owner.id);
+    if (lane) throw new StoreError(409, `"${target}" is in ${lane.agent.name}'s lane (${lane.agent.lane!.name}).`);
     // Someone who left can't be asked, so what they had is free again.
     const isAway = (id: string) => (record.participants.find((p) => p.id === id)?.status ?? "offline") === "offline";
     record.claims = record.claims.filter((c) => c.ownerId === owner.id || !sameArea(c.target, target) || !isAway(c.ownerId));

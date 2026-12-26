@@ -16,6 +16,11 @@ export interface BoardActions {
   assign(teammate: string, task: string): Promise<string>;
   complete(task: string): Promise<string>;
   goal(goal: string): Promise<string>;
+  /** Who has which lane. */
+  lanes(): string;
+  lane(teammate: string, name: string, folders: string[]): Promise<string>;
+  endLane(shipped: string): Promise<string>;
+  handBack(task: string, reason: string): Promise<string>;
 }
 
 export interface Board {
@@ -68,6 +73,10 @@ export async function openBoard(dir: string, id: string, folder: string, actions
       if (action === "assign") return actions.assign(String(targets[0] ?? ""), String(text));
       if (action === "complete") return actions.complete(String(text));
       if (action === "goal") return actions.goal(String(text));
+      if (action === "lanes") return actions.lanes();
+      if (action === "lane") return actions.lane(String(targets[0] ?? ""), String(text), targets.slice(1).map(String));
+      if (action === "lane-done") return actions.endLane(String(text));
+      if (action === "hand-back") return actions.handBack(String(targets[0] ?? ""), String(text));
       throw new Error(`There is no "${action}".`);
     })().then(
       (text) => answer(200, text),

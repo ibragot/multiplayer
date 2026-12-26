@@ -9,7 +9,8 @@ import { readChanges } from "./changes.js";
 import { RoomClient } from "./client.js";
 import { connectToTeam } from "./join-main.js";
 import { LocalProject, ProjectError, createProject, expandHome, isFolder, listFolders, listProjects, projectAt, projectFolder } from "./projects.js";
-import { RoomMode, TurnPolicy, defaultRules } from "./protocol.js";
+import { decodeInvite, encodeInvite, looksLikeCode } from "./invite-code.js";
+import { RoomMode, Standing, TurnPolicy, defaultRules } from "./protocol.js";
 import { RoomServer, SERVER_VERSION, TURN_BATCH } from "./server.js";
 import { saveFile } from "./save.js";
 import { StoreError } from "./store.js";
@@ -27,6 +28,8 @@ export interface AppOptions
   > {
   port?: number;
   dataDir?: string | null;
+  /** AIs only read posts that name them, and the rest along with their next turn. */
+  onlyTagged?: boolean;
   /** Never make a link that works outside this Wi-Fi. */
   localOnly?: boolean;
   /** Gets the address that works from anywhere. */
@@ -86,6 +89,8 @@ interface Memory {
   wifi?: boolean;
   /** They don't want the team's tools in their other T3 Code chats. */
   noTools?: boolean;
+  /** The lanes they agreed to in teammates' projects, so a host can't make one up. */
+  lanes: Record<string, Standing>;
 }
 
 export type Reach = "anywhere" | "wifi" | "here";
@@ -93,6 +98,8 @@ export type Reach = "anywhere" | "wifi" | "here";
 export interface Invite {
   /** Empty while there is no link yet. */
   url: string;
+  /** The same as one word to send to someone. */
+  code: string;
   reach: Reach | null;
   /** A link that works from anywhere is on its way. */
   soon?: boolean;
@@ -110,13 +117,16 @@ type JoinState = { state: "waiting" | "failed"; error?: string } | { state: "don
 /** What the page needs to show a project. */
 type OpenedInfo = Pick<OpenProject, "key" | "roomId" | "token" | "userName">;
 
-/** Accepts a link, or a whole message or command with one in it. */
+/** Accepts a code or a link, or a whole message or command with one in it. */
 export function parseInviteLink(raw: string): { serverUrl: string; roomId: string; token: string } {
+  const code = decodeInvite(raw);
+  if (code) return code;
+  if (looksLikeCode(raw)) throw new ProjectError("Part of this code is missing. Copy it again, all of it.");
   let link: URL;
   try {
     link = new URL(raw.match(/https?:\/\/[^\s"'<>]+/)?.[0] ?? "");
   } catch {
-    throw new ProjectError("That doesn't look like an invite. Paste the whole link your teammate sent.");
+    throw new ProjectError("That doesn't look like an invite. Paste the code your teammate sent.");
   }
   const roomId = link.pathname.match(/^\/(?:r|join)\/([^/]+)/)?.[1];
   const token = new URLSearchParams(link.hash.slice(1)).get("token") ?? link.searchParams.get("token");
@@ -162,12 +172,13 @@ export class MultiplayerApp {
     // The page may be reachable from outside, so only this process may start projects on it.
     const dataDir = options.dataDir ?? null;
     const adminToken = readMemory(dataDir).key;
-    let app = new MultiplayerApp(new RoomServer({ port, dataDir, adminToken }), adminToken, true, options);
+    const reading = options.onlyTagged ? { readEveryMs: 0 } : {};
+    let app = new MultiplayerApp(new RoomServer({ port, dataDir, adminToken, ...reading }), adminToken, true, options);
     try {
       app.url = (await app.server.listen()).url;
     } catch {
       const alone = !(await isMultiplayer(port));
-      app = new MultiplayerApp(new RoomServer({ port: 0, dataDir, adminToken }), adminToken, alone, options);
+      app = new MultiplayerApp(new RoomServer({ port: 0, dataDir, adminToken, ...reading }), adminToken, alone, options);
       app.url = (await app.server.listen()).url;
     }
     const { webDir } = app.server;
@@ -289,7 +300,7 @@ export class MultiplayerApp {
     if (tunnel?.url) this.server.shareUrl = tunnel.url;
     else reach = !soon || wifi || this.wifi ? await this.shareOnWifi() : null;
     const url = reach ? `${this.server.shareUrl}/r/${encodeURIComponent(roomId)}#${new URLSearchParams({ token: inviteToken })}` : "";
-    return { url, reach, ...(soon ? { soon } : {}), ...(tunnel?.failedAt ? { failed: true } : {}) };
+    return { url, code: url ? encodeInvite(parseInviteLink(url)) : "", reach, ...(soon ? { soon } : {}), ...(tunnel?.failedAt ? { failed: true } : {}) };
   }
 
   /** Opens a folder as a project of your own, where it was left if it was open before. */
@@ -401,7 +412,12 @@ export class MultiplayerApp {
     // The host started again on another address.
     if (already) await this.leave(already);
 
-    const consent = new OwnerConsent();
+    const consent = new OwnerConsent(this.memory.lanes[link.roomId], (standing) =>
+      this.remember((m) => {
+        if (standing.lane || standing.leads) m.lanes[link.roomId] = standing;
+        else delete m.lanes[link.roomId];
+      })
+    );
     const joined = await connectToTeam(
       { ...this.options, ...link, consent, boardDir: boardDir(this.options.dataDir), name: this.options.agentName, project, userName: userName || this.userName },
       {
@@ -447,7 +463,9 @@ export class MultiplayerApp {
       case "GET t3":
         return this.pageLink(headers);
       case "GET at": {
-        const folder = await projectFolder({ thread: text(input.thread), project: text(input.project) }, this.options.baseDir);
+        const folder = input.folder
+          ? await this.folderInSidebar(text(input.folder), text(input.title))
+          : await projectFolder({ thread: text(input.thread), project: text(input.project) }, this.options.baseDir);
         if (!folder) return {};
         const key = this.usedLast(realPath(folder));
         return { key, title: path.basename(folder), known: this.open.some((p) => p.key === key) || key in this.memory.opened };
@@ -493,12 +511,24 @@ export class MultiplayerApp {
         const roomId = text(input.roomId);
         const team = this.open.find((p) => p.roomId === roomId && p.serverUrl);
         if (team) await this.leave(team);
-        this.remember((m) => (m.teams = m.teams.filter((t) => t.roomId !== roomId)));
+          this.remember((m) => {
+          m.teams = m.teams.filter((t) => t.roomId !== roomId);
+          delete m.lanes[roomId];
+        });
         return {};
       }
       default:
         throw new StoreError(404, "Route not found.");
     }
+  }
+
+  /** T3 Code's sidebar knows a project by its computer and folder, or by its repository. */
+  private async folderInSidebar(key: string, title: string): Promise<string | undefined> {
+    const known = await listProjects(this.options.baseDir);
+    const plain = (p: string) => p.replaceAll("\\", "/").toLowerCase();
+    const byPath = known.filter((p) => plain(key).endsWith(`:${plain(p.path)}`));
+    const byTitle = known.filter((p) => p.title === title);
+    return (byPath[0] ?? (byTitle.length === 1 ? byTitle[0] : undefined))?.path;
   }
 
   /** Where to find T3 Code's page with the team in it, or why it has to be the simple one. */
@@ -647,7 +677,7 @@ function startUrl(url: string, key: string, hints: { here?: string; invite?: str
 const memoryFile = (dataDir: string) => path.join(dataDir, "app.json");
 
 function readMemory(dataDir?: string | null): Memory {
-  const empty: Memory = { key: crypto.randomBytes(24).toString("base64url"), opened: {}, teams: [], shared: [] };
+  const empty: Memory = { key: crypto.randomBytes(24).toString("base64url"), opened: {}, teams: [], shared: [], lanes: {} };
   if (!dataDir) return empty;
   try {
     const saved = JSON.parse(fs.readFileSync(memoryFile(dataDir), "utf8")) as Partial<Memory>;
@@ -658,6 +688,7 @@ function readMemory(dataDir?: string | null): Memory {
       opened: saved.opened && typeof saved.opened === "object" && !Array.isArray(saved.opened) ? saved.opened : {},
       teams: list(saved.teams, (t) => [t?.roomId, t?.serverUrl, t?.token, t?.folder, t?.title].every((v) => typeof v === "string")),
       shared: list(saved.shared, (id) => typeof id === "string"),
+      lanes: saved.lanes && typeof saved.lanes === "object" && !Array.isArray(saved.lanes) ? saved.lanes : {},
       wifi: saved.wifi === true || undefined,
       noTools: saved.noTools === true || undefined
     };

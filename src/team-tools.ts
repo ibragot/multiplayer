@@ -20,9 +20,12 @@ export async function teamTools(here: string): Promise<void> {
   });
   const files = { paths: { type: "array", items: { type: "string" }, description: "Files or folders, from the project folder on" } };
   const tools = [
-    tool("team_status", "Who is on this project's team, their roles and tasks, what everyone's AI is doing right now, the latest posts, and which files are taken. Use it for any question about teammates or who does what, and before starting work on a shared project."),
-    tool("assign_task", "Give a teammate a task, when your user asks for it. The teammate is asked first and their AI only starts once they agree.", { teammate: { type: "string", description: "A teammate's name, or \"me\"" }, task: { type: "string", description: "A short title in the first sentence, then what they need to know" } }),
-    tool("post_to_team", "Say something to everyone on the team, such as a change others rely on. A sentence or two. Name someone with @Name to ask them. Never share secrets or what your user said in private.", strings("text")),
+    tool("team_status", "Who is on this project's team, their lanes and tasks, what everyone's AI is doing right now, the latest posts, and which files are taken. Use it for any question about teammates or who does what, and before starting work on a shared project."),
+    tool("give_lane", "Give a teammate's AI a lane, when your user asks for it: one area of the project and the folders it covers. Only the lead's user can do that for others. The teammate says yes once, and from then on tasks in that lane start by themselves. Lanes can't overlap.", { teammate: { type: "string", description: "A teammate's name, or \"me\"" }, area: { type: "string", description: "One or two words, such as \"web\" or \"payments\"" }, folders: { type: "array", items: { type: "string" }, description: "The folders and files it covers, from the project folder on" } }),
+    tool("assign_task", "Give a teammate a task, when your user asks for it. If it's in the lane they agreed to, their AI starts by itself. Without a lane they're asked first.", { teammate: { type: "string", description: "A teammate's name, or \"me\"" }, task: { type: "string", description: "A short title in the first sentence, then what they need to know" } }),
+    tool("post_to_team", "Write on Live chat, where every AI on the team reads it. Use it when your user wants to tell the team something, or for a change others rely on. A sentence or two: what changed, which files, what you need and from whom. Name someone with @Name to have their AI act on it, or @all. Never share secrets or what your user said in private.", strings("text")),
+    tool("hand_back_task", "Give back a task that belongs to someone else's lane, so the lead can give it to them.", { task: { type: "string", description: "The task's title" }, reason: { type: "string", description: "Whose lane it is, or why not" } }),
+    tool("finish_lane", "Tell the team that your user's lane is completely done: it works, it's merged and questions are answered.", { shipped: { type: "string", description: "One line on what shipped" } }),
     tool("complete_task", "Mark a task on the team's list as done.", { task: { type: "string", description: "The task's title" } }),
     tool("set_goal", "Set what the team is building, when your user says so.", strings("goal")),
     tool("take_files", "Tell the team you're editing these files or folders, so the others stay out. Says who has them if someone does.", files),
@@ -90,6 +93,9 @@ export async function teamTools(here: string): Promise<void> {
     if (name === "team_status") return `${await ask(entry, { action: "team" })}${note}`;
     if (name === "assign_task") return ask(entry, { action: "assign", text: text("task"), targets: [text("teammate")] });
     if (name === "post_to_team") return ask(entry, { action: "post", text: text("text") });
+    if (name === "give_lane") return ask(entry, { action: "lane", text: text("area"), targets: [text("teammate"), ...(Array.isArray(input.folders) ? input.folders.map(String) : [])] });
+    if (name === "hand_back_task") return ask(entry, { action: "hand-back", text: text("reason"), targets: [text("task")] });
+    if (name === "finish_lane") return ask(entry, { action: "lane-done", text: text("shipped") });
     if (name === "complete_task") return ask(entry, { action: "complete", text: text("task") });
     if (name === "set_goal") return ask(entry, { action: "goal", text: text("goal") });
     if (name === "take_files") return ask(entry, { action: "take", targets: paths });
@@ -122,7 +128,7 @@ export async function teamTools(here: string): Promise<void> {
           protocolVersion: typeof params?.protocolVersion === "string" ? params.protocolVersion : "2025-06-18",
           capabilities: { tools: {} },
           serverInfo: { name: "multiplayer", title: "Multiplayer", version: "1" },
-          instructions: "Tools for working with teammates on a shared project. Use team_status for any question about the team or who does what."
+          instructions: "This project may be shared with a team. Live chat is the team's board: every AI on the team reads it, and people only watch it. When your user, for example as the lead, wants the team to know or do something, put it there with post_to_team, assign_task or give_lane, in their words. Post there too when you change something others rely on, such as an API, a shared style or a dependency. Use team_status for any question about the team or who does what."
         }
       });
     }

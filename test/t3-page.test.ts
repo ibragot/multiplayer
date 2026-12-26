@@ -319,7 +319,7 @@ describe("The team's tools in T3 Code's other chats", () => {
     };
     const chat = talk(path.join(shop, "src"));
     assert.equal((await chat.call("initialize", { protocolVersion: "2025-06-18", capabilities: {} })).serverInfo.name, "multiplayer");
-    assert.equal((await chat.call("tools/list")).tools.length, 7);
+    assert.equal((await chat.call("tools/list")).tools.length, 10);
     await chat.tool("set_goal", { goal: "Sell mugs" });
     assert.equal(app.server.store.getRoom(roomId).task, "Sell mugs");
     assert.match(await chat.tool("assign_task", { teammate: "me", task: "Make [the] cart" }), /on the list/);

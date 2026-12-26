@@ -231,7 +231,7 @@ describe("Choosing a project in the app", () => {
     assert.equal(app.server.shareUrl, undefined);
 
     const invite = async (wifi?: boolean) => (await ask(app, key, "POST", "invite", { roomId, wifi })).body;
-    assert.deepEqual(await invite(), { url: "", reach: null, soon: true });
+    assert.deepEqual(await invite(), { url: "", code: "", reach: null, soon: true });
     assert.equal(await fromOutside("/health"), 200);
     const nearby = await invite(true);
     assert.equal(nearby.soon, true);

@@ -101,7 +101,7 @@ describe("Only its owner prompts an AI", () => {
     await refuses(403, host.postMessage(id, { senderId: leo.person.id, text: "@Leo's AI go" }));
     await pause(120);
     assert.deepEqual(turns, []);
-    assert.deepEqual((await asks(maya.ai)).map((a) => a.kind), ["message", "message", "message", "news", "message", "message"]);
+    assert.deepEqual((await asks(maya.ai)).map((a) => a.kind), ["lead", "message", "message", "message", "message", "message"]);
     assert.deepEqual((await asks(leo.ai)).map((a) => a.text), ["Do my homework", "Search"]);
 
     // Agreeing to one thing isn't agreeing to what it's turned into later.

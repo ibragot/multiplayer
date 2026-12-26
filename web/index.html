@@ -34,6 +34,8 @@
         <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5" /></symbol>
         <symbol id="i-team" viewBox="0 0 24 24"><circle cx="9" cy="8.500" r="3.200" /><path d="M3 19.500c.4-3.400 2.700-5.500 6-5.500s5.600 2.100 6 5.500M15.500 5.700a3 3 0 0 1 0 5.600M17.500 14.400c2 .7 3.200 2.500 3.500 5.100" /></symbol>
         <symbol id="i-git" viewBox="0 0 24 24"><circle cx="7" cy="5.500" r="2" /><circle cx="7" cy="18.500" r="2" /><circle cx="17" cy="8.500" r="2" /><path d="M7 7.500v9M17 10.500c0 3-4 3.500-8.500 5.500" /></symbol>
+        <symbol id="i-live" viewBox="0 0 24 24"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-5 4v-4H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z" /></symbol>
+        <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></symbol>
         <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6" /></symbol>
       </defs>
     </svg>
@@ -77,8 +79,8 @@
             <input id="join-user-name" type="text" autocomplete="given-name" required />
           </label>
           <label class="field" id="join-link-field">
-            <span>Invite link</span>
-            <input id="join-invite-link" type="text" inputmode="url" placeholder="Paste the link your teammate sent" autocomplete="off" />
+            <span>Code</span>
+            <input id="join-invite-link" type="text" placeholder="Paste the code your teammate sent" autocomplete="off" />
           </label>
           <button type="submit" class="btn btn-primary btn-lg">Join project</button>
         </form>
@@ -125,12 +127,12 @@
           </div>
 
           <button id="nav-ai-activity" class="nav-row nav-activity" type="button">
-            <svg class="i"><use href="#i-activity" /></svg>
+            <svg class="i"><use href="#i-live" /></svg>
             <span class="nav-text">
-              <span class="nav-title">AI Activity</span>
+              <span class="nav-title">Live chat</span>
               <span id="nav-activity-sub" class="nav-sub"></span>
             </span>
-            <span id="activity-dot" class="dot"></span>
+            <span class="live-pill"><i></i>Live</span>
           </button>
 
           <div id="projects-label" class="sidebar-label" hidden>
@@ -169,19 +171,21 @@
             <button id="top-project-name" class="crumb-project" type="button" title="Edit project name and goal"></button>
             <span class="crumb-sep" aria-hidden="true">/</span>
             <span id="top-active-view" class="crumb-view"></span>
+            <span class="live-pill live-only"><i></i>Live</span>
             <span class="watching-tag">Watching</span>
           </div>
           <a id="link-open-thread" class="btn btn-quiet" target="_blank" rel="noopener noreferrer" title="Open this AI's thread in T3 Code" hidden>
             <svg class="i"><use href="#i-external" /></svg>
             <span>Open in T3 Code</span>
           </a>
+          <button id="btn-close-live" class="btn btn-quiet live-only" type="button">Back to my chats</button>
           <button id="btn-panel-add" class="icon-btn panel-only" type="button" aria-label="Add a project or join a team" title="Add a project or join a team">
             <svg class="i"><use href="#i-plus" /></svg>
           </button>
           <button id="btn-pause" class="needs-member btn btn-quiet" type="button" hidden></button>
-          <button class="btn btn-quiet needs-member" type="button" data-open-invite title="Invite a teammate">
+          <button class="btn btn-quiet needs-member" type="button" data-open-invite title="Collaborate: add people">
             <svg class="i"><use href="#i-invite" /></svg>
-            <span>Invite</span>
+            <span>Collaborate</span>
           </button>
           <button id="btn-toggle-right" class="icon-btn" type="button" aria-label="Responsibilities and team" title="Responsibilities and team">
             <svg class="i"><use href="#i-panel" /></svg>
@@ -192,7 +196,7 @@
         <div id="attention" class="attention" role="status" hidden></div>
 
         <div id="view-tabs" class="panel-tabs panel-only" role="tablist">
-          <button type="button" role="tab" data-panel-tab="activity">Activity</button>
+          <button type="button" role="tab" data-panel-tab="activity">Live chat</button>
           <button type="button" role="tab" data-panel-tab="artifact">Tasks</button>
           <button type="button" role="tab" data-panel-tab="team">Team</button>
           <button class="icon-btn icon-btn-sm" type="button" data-open-settings aria-label="Settings" title="Settings">
@@ -209,8 +213,8 @@
           </div></div>
         </main>
 
-        <!-- AI Activity: read-only -->
-        <main id="view-ai-activity" class="pane">
+        <!-- Live chat: only the AIs write here -->
+        <main id="view-ai-activity" class="pane" aria-label="Live chat">
           <div id="activity-now" class="now" role="group" aria-label="What each AI is doing"></div>
           <div class="feed-wrap">
             <div id="activity-feed" class="feed" role="log" aria-live="polite"></div>
@@ -221,6 +225,7 @@
             <button id="btn-resume" class="btn btn-primary btn-sm" type="button">Resume</button>
             <button id="btn-open-chat" class="btn btn-primary btn-sm" type="button" data-open-chat>Tell my AI</button>
           </div>
+          <div id="live-note" class="live-note"></div>
         </main>
 
         <!-- Personal chat -->
@@ -270,11 +275,11 @@
           </div>
 
           <div id="right-panel-team" class="panel-body" hidden>
-            <p class="panel-note">The lead's AI splits up the work and hands out tasks.</p>
+            <p class="panel-note">A lane is one part of the project. You say yes to it once, and then your AI does what the team asks in it without asking you again.</p>
             <div id="team-list"></div>
             <button class="btn btn-quiet btn-block needs-member" type="button" data-open-invite>
               <svg class="i"><use href="#i-invite" /></svg>
-              <span>Invite a teammate</span>
+              <span>Add people</span>
             </button>
           </div>
         </div>
@@ -350,6 +355,29 @@
       </form>
     </dialog>
 
+    <!-- Lane -->
+    <dialog id="lane-dialog" class="dialog" aria-labelledby="lane-title">
+      <header>
+        <h2 id="lane-title">Give a lane</h2>
+        <button class="icon-btn" type="button" data-close-dialog aria-label="Close"><svg class="i"><use href="#i-close" /></svg></button>
+      </header>
+      <form id="lane-form" class="form">
+        <label class="field">
+          <span>Which part of the project?</span>
+          <input id="lane-name" type="text" maxlength="60" placeholder="web" autocomplete="off" required autofocus />
+        </label>
+        <label class="field">
+          <span>Its folders</span>
+          <input id="lane-folders" type="text" maxlength="2000" placeholder="apps/web, assets" autocomplete="off" spellcheck="false" />
+        </label>
+        <p id="lane-note" class="dialog-note"></p>
+        <div class="dialog-actions">
+          <button class="btn btn-primary" type="submit">Give lane</button>
+          <button id="btn-lane-end" class="btn btn-danger" type="button">End lane</button>
+        </div>
+      </form>
+    </dialog>
+
     <!-- Task -->
     <dialog id="task-dialog" class="dialog" aria-labelledby="task-title">
       <header>
@@ -387,13 +415,16 @@
     <!-- Invite -->
     <dialog id="invite-dialog" class="dialog" aria-labelledby="invite-title">
       <header>
-        <h2 id="invite-title">Invite a teammate</h2>
+        <h2 id="invite-title">Collaborate</h2>
         <button class="icon-btn" type="button" data-close-dialog aria-label="Close"><svg class="i"><use href="#i-close" /></svg></button>
       </header>
-      <p class="dialog-note">Teammates run <code>npx t3-multiplayer</code>, press <strong>+</strong> and paste this link. You let each person in when they show up here.</p>
+      <p class="dialog-note">Send this code to your teammates. They start Multiplayer, click <strong>Join with a code</strong> and paste it. You let each person in when they show up here.</p>
       <div class="copy-box">
         <code id="invite-link"></code>
-        <button class="btn btn-primary btn-sm" type="button" data-copy-invite autofocus>Copy invite</button>
+        <div class="copy-actions">
+          <button class="btn btn-primary btn-sm" type="button" data-copy-invite autofocus>Copy code</button>
+          <button class="btn btn-quiet btn-sm" type="button" data-copy-message-invite>Copy with instructions</button>
+        </div>
       </div>
       <p id="invite-warning" class="dialog-note" hidden></p>
       <div id="invite-watch" hidden>
