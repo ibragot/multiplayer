@@ -363,6 +363,32 @@ for (const lost of ["the question", "the answer"]) {
   });
 }
 
+it("lets an AI that stopped come straight back, whatever it had still sent", async () => {
+  const server = new RoomServer({ port: 0, dataDir: null });
+  const { url } = await server.listen();
+  try {
+    const { room, joinToken } = await new RoomClient({ serverUrl: url }).createRoom({ name: "A", task: "t", turnPolicy: "lead", mode: "code" });
+    const client = new RoomClient({ serverUrl: url, token: joinToken });
+    const { id } = (await client.joinRoom(room.id, { name: "Omar's AI", kind: "agent" })).participant;
+    const status = () => server.store.getParticipant(room.id, id)!.status;
+    await client.leaveRoom(room.id, id);
+    // All of this was on its way before the goodbye, and arrives after it.
+    const late = client.subscribe(room.id, () => {}, { participantId: id, reconnect: false });
+    await late.ready;
+    await client.heartbeat(room.id, { participantId: id, status: "online" });
+    await client.postMessage(room.id, { senderId: id, text: "Finished that.", threadId: "t1", done: true });
+    assert.equal(status(), "offline");
+    late.close();
+
+    assert.equal((await client.joinRoom(room.id, { name: "Omar's AI", kind: "agent" })).participant.id, id);
+    assert.equal(status(), "online");
+    await client.heartbeat(room.id, { participantId: id, status: "thinking" });
+    assert.equal(status(), "thinking");
+  } finally {
+    await server.close();
+  }
+});
+
 it("keeps a quiet connection for longer than Cloudflare does", async () => {
   const server = new RoomServer({ port: 0, dataDir: null });
   const { url } = await server.listen();

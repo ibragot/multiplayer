@@ -97,6 +97,8 @@ interface RoomRuntime {
   reportTimer: NodeJS.Timeout | null;
   answering: NodeJS.Timeout | null;
   goneTimers: Map<string, NodeJS.Timeout>;
+  /** Who said goodbye and hasn't joined again. */
+  saidBye: Set<string>;
   /** AIs about to start on tasks in their lane. */
   starting: Map<string, { timer: NodeJS.Timeout; why: string[] }>;
   /** AIs about to read posts that weren't for them, up to the latest of those. */
@@ -425,6 +427,7 @@ export class RoomServer {
         reportTimer: null,
         answering: null,
         goneTimers: new Map(),
+        saidBye: new Set(),
         starting: new Map(),
         reading: new Map(),
         justReading: new Set(),
@@ -1540,6 +1543,8 @@ export class RoomServer {
     const rt = this.getRuntime(roomId);
     clearTimeout(rt.goneTimers.get(participantId));
     rt.goneTimers.delete(participantId);
+    // Its last request can arrive after its goodbye. Taken for a return, it would keep the same AI from joining again.
+    if (rt.saidBye.has(participantId)) return;
     if (this.store.getParticipant(roomId, participantId)?.status === "offline" && this.store.getRoom(roomId).status !== "closed") {
       this.emit(
         roomId,
@@ -1906,6 +1911,7 @@ export class RoomServer {
         access.role === "member" ? access.member : undefined
       );
       this.remember(roomId, onceId, participant.id);
+      this.getRuntime(roomId).saidBye.delete(participant.id);
       this.emit(roomId, rejoined ? "participant.updated" : "participant.joined", participant);
       this.emitArtifact(roomId);
       // Tasks can be waiting for an AI by name before it is here.
@@ -1968,6 +1974,7 @@ export class RoomServer {
       const body = await readInput<{ participantId: string }>(req);
       this.mustBe(roomId, access, body.participantId);
       const participant = this.removeParticipant(roomId, body.participantId);
+      this.getRuntime(roomId).saidBye.add(participant.id);
       sendJson(res, 200, { participant });
       return;
     }
@@ -1977,7 +1984,7 @@ export class RoomServer {
       const body = await readInput<HeartbeatRequest>(req);
       this.mustBe(roomId, access, body.participantId);
       const participant = this.store.updateParticipant(roomId, body.participantId, {
-        status: body.status,
+        status: this.getRuntime(roomId).saidBye.has(body.participantId) ? undefined : body.status,
         threadId: body.threadId,
         threadUrl: body.threadUrl,
         activity: body.activity
@@ -2017,7 +2024,7 @@ export class RoomServer {
       } else if (body.threadId || body.done !== undefined) {
         const updatedSender = this.store.updateParticipant(roomId, sender.id, {
           threadId: body.threadId,
-          status: body.done ? "done" : "online"
+          status: this.getRuntime(roomId).saidBye.has(sender.id) ? undefined : body.done ? "done" : "online"
         });
         this.emit(roomId, "participant.updated", updatedSender);
       } else if (sender.status === "thinking") {
