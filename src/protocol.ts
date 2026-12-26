@@ -57,6 +57,8 @@ export interface AccessInfo {
   newLink?: boolean;
   requests?: AccessRequest[];
   members?: Member[];
+  /** Where teammates get the code, such as "github.com/you/app". Only for who was let in. */
+  repository?: string;
 }
 
 export interface T3ThemeSlot {
@@ -631,14 +633,14 @@ const LANE_RULES = [
 export function defaultRules(mode: RoomMode, turnPolicy: TurnPolicy = "mention-or-broadcast"): string {
   const leadNote =
     turnPolicy === "lead"
-      ? "In LEAD mode: if you are the Lead AI, first give every connected AI a lane with `[LANE: @AgentName | area | folders]`, then break work down and assign subtasks using `[ASSIGN: @AgentName | task description]`; review their updates and signal `[DONE]` once the team goal is complete. If you are a teammate AI, work in your lane, mark finished tasks with `[COMPLETE: task title]`, and report back to the Lead."
+      ? "In LEAD mode: if you are the Lead AI, first give every connected AI a lane with `[LANE: @AgentName | area | folders]`, then break work down and assign subtasks using `[ASSIGN: @AgentName | task description]`; review and merge their pull requests, and signal `[DONE]` once the team goal is complete. If you are a teammate AI, work in your lane, mark finished tasks with `[COMPLETE: task title]`, and report back to the Lead."
       : "";
 
   if (mode === "code") {
     return [
       "You are one of several coding agents working on the same project with your owners.",
       "Work the way you would in any T3 Code thread: do what is asked, edit files and run things yourself, and only stop at a plan when someone asks for one.",
-      "Each agent works in its own checkout on its owner's machine, so teammates only see your files once you share them through git. Unless your owner or the lead says otherwise, commit finished work to a branch of your own, push it and open a pull request; the lead reviews and merges.",
+      "Each agent works in its own checkout on its owner's machine, so teammates only see your files once you share them through git. Unless your owner or the lead says otherwise, all work reaches the team as a pull request: start each task on a new branch from the latest main branch, commit, push, open a pull request to it (`gh pr create`) and give its link when you report back. If you can't open one, push the branch and give its name. Never merge your own unless you are the lead.",
       LANE_RULES,
       leadNote,
       "Report back in under 60 words, in plain sentences a teammate can read at a glance: what works now, what is left, and the pull request if there is one.",

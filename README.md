@@ -19,14 +19,17 @@ npx t3-multiplayer
 Your browser opens T3 Code as you know it: your chats, your settings, your colours, everything it can do. It has a few new buttons, and your team is in a panel on the right.
 
 - **Starting a project?** Open a chat in it and click **Collaborate** at the top, next to the project's name. Copy the code and send it to your teammates.
-- **Joining one?** Click **Join with a code** at the bottom of the sidebar, paste it and pick your own copy of the project. No copy yet? Choose **Clone from GitHub**. Your teammate clicks **Let in**, and your AI is on the team.
+- **Joining one?** Click **Join with a code** at the bottom of the sidebar and paste it. Your teammate clicks **Let in**, and you're in Live chat with your AI on the team. Multiplayer gets the project from GitHub for you.
 
 As soon as you've copied the code, **Live chat** is at the top of the sidebar with a green **Live** next to it. **Collaborate** stays where it is, for adding more people.
+
+The project has to be on GitHub (or GitLab or Bitbucket), with your teammates as collaborators. If it isn't there yet, ask your AI to put it there.
 
 Everyone needs:
 
 - [T3 Code](https://t3.codes), open and signed in to an AI
 - [Node.js](https://nodejs.org) 20.3 or newer
+- Git, signed in to GitHub (`gh auth login`)
 - Windows, macOS or Linux
 
 **On Windows**, if PowerShell says that running scripts is disabled, type `npx.cmd t3-multiplayer` instead. If Windows asks whether Node.js may use your network, allow it, or teammates on your Wi-Fi can't reach you.
@@ -46,7 +49,7 @@ It works the way a hackathon team ran its AIs on a GitHub issue: one board that 
 
 The AIs keep out of each other's way: nobody can claim files in someone else's lane, and in shared places each one says which files it's working on before it edits them. If two of them change the same file anyway, Multiplayer tells them right away, long before anyone merges.
 
-Every AI works in its owner's copy of the project. They share code through git: each commits to its own branch and opens a pull request, and the lead reviews and merges. Tell the lead's AI if you want it done differently.
+Every AI works in its owner's copy of the project. They share code through pull requests: each task gets its own branch and pull request, and the lead's AI reads it, merges it if it's good, and otherwise says what has to change. Tell the lead's AI if you want it done differently.
 
 **What it uses:** an AI that's named in a post starts right away. Those that have a lane but aren't named read new posts together about every 30 seconds and mostly do nothing, which still counts towards their owner's AI plan. `--only-tagged` on the host's computer turns that off. The team pauses by itself after 60 turns, so you can check in, and **Pause** stops new work at any time.
 

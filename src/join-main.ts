@@ -6,6 +6,7 @@ import { AgentWorker, AgentWorkerOptions } from "./agent-worker.js";
 import { boardDir } from "./board.js";
 import { changesIn } from "./changes.js";
 import { ClientError, NOT_REACHABLE, RoomClient, getThrough } from "./client.js";
+import { NoCopyError } from "./projects.js";
 import { cleanLine } from "./protocol.js";
 import { saveFile } from "./save.js";
 import { checkT3 } from "./t3-driver.js";
@@ -159,11 +160,16 @@ export interface JoinedProject {
 /** Connects the local T3 Code to a teammate's project. */
 export async function connectToTeam(
   options: JoinOptions,
-  hooks: WaitOptions & { onGone: () => void; onStatus?: (line: string) => void }
+  hooks: WaitOptions & {
+    onGone: () => void;
+    onStatus?: (line: string) => void;
+    /** Once they're let in: this person's copy of the project, made from the repository the host shares it through. */
+    getCopy?: (repository: string | undefined) => Promise<string>;
+  }
 ): Promise<JoinedProject> {
   const env = process.env;
   const serverUrl = options.serverUrl.replace(/\/+$/, "");
-  const project = path.resolve(options.project || process.cwd());
+  let project = path.resolve(options.project || process.cwd());
   const branch = env.MULTIPLAYER_BRANCH || options.branch;
   const worktree = env.MULTIPLAYER_WORKTREE || options.worktree || (branch ? "main" : undefined);
   const sharesChanges = !options.hideChanges && env.MULTIPLAYER_HIDE_CHANGES !== "1" && !worktree;
@@ -174,6 +180,10 @@ export async function connectToTeam(
   try {
     const invited = new RoomClient({ serverUrl, token: options.token });
     const { client, key, name: userName, roomName } = await getIn(invited, options.roomId, options.userName ?? detectUserFirstName(), hooks);
+    if (hooks.getCopy) {
+      project = await hooks.getCopy((await getThrough(() => client.getAccess(options.roomId), { forMs: 8000 })).repository);
+      hooks.signal?.throwIfAborted();
+    }
     const agentName = env.MULTIPLAYER_NAME || options.name || `${userName}'s AI`;
     const worker = new AgentWorker({
       ...options,
@@ -195,6 +205,7 @@ export async function connectToTeam(
     await worker.start();
     return { worker, token: key ?? options.token, userName, roomName, agentName, sharesChanges, note };
   } catch (err) {
+    if (err instanceof NoCopyError) throw err;
     const why = whyNot(err);
     throw new Error(`Couldn't join: ${why[0]!.toLowerCase()}${why.slice(1)}`);
   }

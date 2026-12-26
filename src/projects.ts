@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { readChanges } from "./changes.js";
 import { t3Command } from "./command.js";
 
 /** A project folder on this computer. */
@@ -19,6 +20,9 @@ export interface FolderListing {
 
 /** A mistake the person can fix, in words meant for them. */
 export class ProjectError extends Error {}
+
+/** The team let them in, but their copy of the project couldn't be had. */
+export class NoCopyError extends ProjectError {}
 
 interface Ran {
   ok: boolean;
@@ -162,6 +166,62 @@ export function listFolders(folder: string): FolderListing {
   return { path: at, ...(parent === at ? {} : { parent }), folders: subfolders(at).slice(0, 500) };
 }
 
+/**
+ * A repository as "github.com/you/app". It's all a teammate is told and all that's believed from one, so
+ * neither a key someone keeps in the address nor a way to make git do something else gets through.
+ */
+export function repositoryName(url: string): string | undefined {
+  const found = url.trim().match(/^(?:https:\/\/(?:[^\s/@]*@)?|ssh:\/\/git@|git@)?(github\.com|gitlab\.com|bitbucket\.org)[/:]([\w./-]+?)(?:\.git)?\/*$/i);
+  const parts = found?.[2]!.split("/") ?? [];
+  if (parts.length < 2 || parts.some((part) => !/^[\w.][\w.-]*$/.test(part) || /^\.+$/.test(part))) return undefined;
+  return `${found![1]!.toLowerCase()}/${parts.join("/")}`;
+}
+
+/** Where the code of a project is shared. Nothing if it's only on this computer, or a part of something bigger. */
+export async function repositoryOf(folder: string): Promise<string | undefined> {
+  const [origin, inside] = await Promise.all([
+    run("git", ["config", "--get", "remote.origin.url"], { cwd: folder }),
+    run("git", ["rev-parse", "--show-prefix"], { cwd: folder })
+  ]);
+  return origin.ok && inside.ok && !inside.out.trim() ? repositoryName(origin.out) : undefined;
+}
+
+/**
+ * This person's own copy of a teammate's repository. One they already have is used if nothing in it was
+ * changed: the team sees what changes there, and nobody asked them whether it may see older work.
+ */
+export async function copyOf(repository: string, baseDir?: string, inUse: (folder: string) => boolean = () => false): Promise<LocalProject> {
+  const name = repositoryName(repository);
+  if (!name) throw new NoCopyError("That isn't a repository Multiplayer can get.");
+  const known = await listProjects(baseDir);
+  const same = await Promise.all(
+    known.map(async (p) => !inUse(p.path) && (await repositoryOf(p.path))?.toLowerCase() === name.toLowerCase() && (await readChanges(p.path))?.summary.files.length === 0)
+  );
+  const mine = known.find((_, i) => same[i]);
+  if (mine) return mine;
+
+  const title = name.split("/").pop()!;
+  const folder = freeFolder(title, baseDir);
+  const [host, ...rest] = name.split("/");
+  const https = `https://${name}.git`;
+  // However this computer signs in: git by itself, GitHub's own command, or an SSH key.
+  const ways: Array<[args: string[], env?: Record<string, string>]> = [
+    [[https]],
+    ...(host === "github.com" ? [[["-c", "credential.https://github.com.helper=!gh auth git-credential", https]] as [string[]]] : []),
+    [[`git@${host}:${rest.join("/")}.git`], process.env.GIT_SSH_COMMAND || process.env.GIT_SSH ? {} : { GIT_SSH_COMMAND: "ssh -oBatchMode=yes" }]
+  ];
+  for (const [args, env] of ways) {
+    const link = args.pop()!;
+    if ((await run("git", ["clone", ...args, "--", link, folder], { timeout: 5 * 60_000, env })).ok) {
+      await addToT3(title, folder, baseDir);
+      return { title, path: folder };
+    }
+  }
+  throw new NoCopyError(
+    `Couldn't get ${name}. Check that you accepted the invitation to it, and that git on this computer is signed in${host === "github.com" ? " (gh auth login)" : ""}. Then try again.`
+  );
+}
+
 /** Only the ways people normally share a repository; git itself also accepts ones that run commands. */
 const GIT_LINK = /^(?:https:\/\/|ssh:\/\/|git@)[^\s]+$/i;
 
@@ -170,21 +230,8 @@ export async function createProject(nameOrLink: string, baseDir?: string): Promi
   const input = nameOrLink.trim();
   const link = GIT_LINK.test(input) || /^(?:github|gitlab)\.com\/\S+$/i.test(input);
   const title = link ? input.replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/i, "").split(/[/:]/).pop()! : input;
-  const slug = title
-    .normalize("NFKD")
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 60);
-  if (!slug) throw new ProjectError("Give the project a name.");
-
-  const root = path.join(t3Home(baseDir), "projects");
-  let folder = path.join(root, slug);
-  if (link && isFolder(folder)) throw new ProjectError(`You already have a project called ${slug}. Pick it from the list.`);
-  for (let n = 2; fs.existsSync(folder); n++) folder = path.join(root, `${slug}-${n}`);
-
+  const folder = freeFolder(title, baseDir, link);
   if (link) {
-    fs.mkdirSync(root, { recursive: true });
     const source = /^(?:github|gitlab)\.com/i.test(input) ? `https://${input}` : input;
     const cloned = await run("git", ["clone", "--", source, folder], { timeout: 5 * 60_000 });
     if (!cloned.ok) {
@@ -194,8 +241,29 @@ export async function createProject(nameOrLink: string, baseDir?: string): Promi
     fs.mkdirSync(folder, { recursive: true });
     await run("git", ["init", "--quiet"], { cwd: folder });
   }
-  // If this doesn't work now, the first message to the AI adds it.
+  await addToT3(title, folder, baseDir);
+  return { title, path: folder };
+}
+
+/** A place for a project where T3 Code makes its own. */
+function freeFolder(title: string, baseDir?: string, onlyOne = false): string {
+  const slug = title
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60);
+  if (!slug) throw new ProjectError("Give the project a name.");
+  const root = path.join(t3Home(baseDir), "projects");
+  let folder = path.join(root, slug);
+  if (onlyOne && isFolder(folder)) throw new ProjectError(`You already have a project called ${slug}. Pick it from the list.`);
+  for (let n = 2; fs.existsSync(folder); n++) folder = path.join(root, `${slug}-${n}`);
+  fs.mkdirSync(root, { recursive: true });
+  return folder;
+}
+
+/** If this doesn't work now, the first message to the AI adds it. */
+async function addToT3(title: string, folder: string, baseDir?: string): Promise<void> {
   const t3 = t3Command();
   await run(t3.file, [...t3.args, "project", "add", ...(baseDir ? ["--base-dir", baseDir] : []), "--title", title, folder], { env: t3.env });
-  return { title, path: folder };
 }

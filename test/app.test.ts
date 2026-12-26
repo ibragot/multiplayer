@@ -4,10 +4,11 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, it } from "node:test";
 import { AppOptions, MultiplayerApp, findRunningApp, parseInviteLink } from "../src/app.js";
 import { RoomClient } from "../src/client.js";
-import { createProject, listFolders, listProjects, projectAt } from "../src/projects.js";
+import { copyOf, createProject, listFolders, listProjects, projectAt, repositoryName, repositoryOf } from "../src/projects.js";
 import { startTunnel } from "../src/tunnel.js";
 import { fakeT3 } from "./fake-t3.js";
 import { removeDir } from "./remove-dir.js";
@@ -67,6 +68,30 @@ async function until<T>(get: () => Promise<T | undefined | false>): Promise<T> {
     await new Promise((r) => setTimeout(r, 20));
   }
   throw new Error("Timed out");
+}
+
+/** A repository that git finds under its GitHub address without going there. Returns its owner's copy. */
+function onGitHub(dir: string, name: string): string {
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=Maya", "-c", "user.email=maya@example.com", ...args], { cwd, stdio: "pipe" });
+  const bare = folderIn(dir, `github/${name}.git`);
+  git(bare, "init", "-q", "--bare", "-b", "main");
+  const settings = path.join(dir, "gitconfig");
+  const base = `${pathToFileURL(path.join(dir, "github")).href}/`;
+  fs.writeFileSync(settings, `[url "${base}"]\n\tinsteadOf = https://github.com/\n\tinsteadOf = git@github.com:\n[protocol "file"]\n\tallow = always\n`);
+  const before = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = settings;
+  cleanup.push(() => {
+    if (before === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = before;
+  });
+  const own = folderIn(dir, "own");
+  git(own, "init", "-q", "-b", "main");
+  fs.writeFileSync(path.join(own, "hello.txt"), "hi\n");
+  git(own, "add", ".");
+  git(own, "commit", "-qm", "Start");
+  git(own, "remote", "add", "origin", `https://github.com/${name}.git`);
+  git(own, "push", "-q", "origin", "main");
+  return own;
 }
 
 const sqlite = spawnSync("sqlite3", ["-version"]).status === 0;
@@ -136,6 +161,38 @@ describe("Projects on this computer", () => {
     assert.ok(fs.existsSync(path.join(made.path, ".git")));
     await assert.rejects(createProject("https://127.0.0.1:1/team/app.git", home), /Couldn't copy/);
     assert.equal(fs.existsSync(path.join(home, "projects", "app")), false);
+  });
+
+  it("tells teammates where the code is, and nothing else from the address", async () => {
+    for (const url of ["https://github.com/you/app.git", "https://you:ghp_secret@github.com/you/app", "git@github.com:you/app.git", "ssh://git@github.com/you/app.git/", "github.com/you/app"]) {
+      assert.equal(repositoryName(url), "github.com/you/app", url);
+    }
+    assert.equal(repositoryName("https://gitlab.com/team/web/app.git"), "gitlab.com/team/web/app");
+    for (const url of ["https://github.com/you", "https://github.com/../app", "https://github.com/-u/app", "https://github.com.evil.com/you/app", "https://evil.com/github.com/you/app", "/srv/app.git", "ext::sh -c x", "https://127.0.0.1/you/app", "github.com/you/app --upload-pack=x"]) {
+      assert.equal(repositoryName(url), undefined, url);
+    }
+    const dir = tempDir();
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    assert.equal(await repositoryOf(dir), undefined);
+    execFileSync("git", ["remote", "add", "origin", "https://t0ken@github.com/you/app.git"], { cwd: dir });
+    assert.equal(await repositoryOf(dir), "github.com/you/app");
+    assert.equal(await repositoryOf(folderIn(dir, "part")), undefined, "a part of a repository isn't all of it");
+  });
+
+  it("uses the copy someone has only if there's nothing of theirs in it", async () => {
+    const dir = tempDir();
+    onGitHub(dir, "you/app");
+    const home = path.join(dir, "home");
+    const first = await copyOf("github.com/you/app", home);
+    assert.deepEqual(first, { title: "app", path: path.join(home, "projects", "app") });
+    assert.equal(fs.readFileSync(path.join(first.path, "hello.txt"), "utf8"), "hi\n");
+    assert.equal((await copyOf("github.com/You/App", home)).path, first.path);
+    assert.equal((await copyOf("github.com/you/app", home, (at) => at === first.path)).path, path.join(home, "projects", "app-2"));
+    fs.writeFileSync(path.join(first.path, "private.txt"), "not for the team");
+    fs.writeFileSync(path.join(home, "projects", "app-2", "hello.txt"), "changed");
+    assert.equal((await copyOf("github.com/you/app", home)).path, path.join(home, "projects", "app-3"));
+    await assert.rejects(copyOf("github.com/you/other", home), /Couldn't get github.com\/you\/other.*invitation/);
+    assert.equal(fs.existsSync(path.join(home, "projects", "other")), false);
   });
 
   it("browses folders", () => {
@@ -370,6 +427,57 @@ describe("Choosing a project in the app", () => {
     assert.equal(await at(), fs.realpathSync(copy), "unless it was used by itself since");
     await ask(again.app, again.key, "POST", "leave", { roomId: project.roomId });
     assert.equal((await ask(again.app, again.key, "GET", "projects")).body.projects.some((p: any) => p.team), false);
+  });
+
+  it("needs only the code: the project comes along once the host says yes", async () => {
+    const dir = tempDir();
+    const folder = onGitHub(dir, "maya/shop");
+    const host = await startApp({ userName: "Maya" });
+    const project = await host.app.openProject(folder);
+    const { code, repository } = await host.app.invite(project.roomId);
+    assert.equal(repository, "github.com/maya/shop");
+    const { store } = host.app.server;
+    const { app, key } = await startApp({ userName: "Leo", baseDir: path.join(dir, "leo") });
+
+    await ask(app, key, "POST", "join", { invite: code });
+    const request = await until(async () => store.getRequests(project.roomId)[0]);
+    // Whoever only has the code doesn't hear where it is.
+    const outside = new RoomClient({ serverUrl: host.app.url, token: parseInviteLink(code).token });
+    assert.equal((await outside.getAccess(project.roomId)).repository, undefined);
+    assert.equal(fs.existsSync(path.join(dir, "leo", "projects")), false);
+    store.answerRequest(project.roomId, request.id, true);
+
+    const done = async () => {
+      const { body } = await ask(app, key, "GET", "join");
+      return !["waiting", "copying"].includes(body.state) && body;
+    };
+    const joined = await until(done);
+    assert.equal(joined.state, "done", joined.error);
+    assert.ok(fs.existsSync(path.join(dir, "leo", "projects", "shop", "hello.txt")));
+    assert.ok(store.getParticipants(project.roomId).some((p) => p.name === "Leo's AI" && p.status !== "offline"));
+  });
+
+  it("asks for a copy only when the project can't be had, without asking the host twice", async () => {
+    const dir = tempDir();
+    const host = await startApp({ userName: "Maya" });
+    const project = await host.app.openProject(folderIn(dir, "host"));
+    const { code, repository } = await host.app.invite(project.roomId);
+    assert.equal(repository, undefined);
+    const { store } = host.app.server;
+    const { app, key } = await startApp({ userName: "Leo", baseDir: path.join(dir, "leo") });
+    await ask(app, key, "POST", "join", { invite: code });
+    const request = await until(async () => store.getRequests(project.roomId)[0]);
+    store.answerRequest(project.roomId, request.id, true);
+    const state = async (wanted: string) =>
+      until(async () => {
+        const { body } = await ask(app, key, "GET", "join");
+        assert.notEqual(body.state, "failed", body.error);
+        return body.state === wanted && body;
+      });
+    assert.match((await state("copy")).error, /isn't on GitHub/);
+    await ask(app, key, "POST", "join", { invite: code, path: folderIn(dir, "copy") });
+    assert.equal((await state("done")).project.roomId, project.roomId);
+    assert.equal(store.getRequests(project.roomId).length, 0);
   });
 
   it("says so when the teammate's computer is gone", async () => {

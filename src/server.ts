@@ -50,6 +50,7 @@ import {
   stripJoinToken
 } from "./protocol.js";
 import { renderJoinScript } from "./join-script.js";
+import { repositoryOf } from "./projects.js";
 import { Access, RoomStore, StoreError } from "./store.js";
 
 export interface RoomServerOptions {
@@ -118,7 +119,7 @@ const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_EVENT_LOG = 500;
 /** Tools rewrite these, so two people changing them is normal. */
 const GENERATED_FILE = /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|[^/]+\.lockb?|pnpm-lock\.yaml|go\.sum|\.DS_Store)$/;
-export const SERVER_VERSION = "0.6.3"; // same as package.json
+export const SERVER_VERSION = "0.6.4"; // same as package.json
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -1749,7 +1750,9 @@ export class RoomServer {
     if (sub === "access") {
       // GET /rooms/:id/access -> what this key can do
       if (method === "GET" && !subId) {
-        sendJson(res, 200, this.accessInfo(roomId, access));
+        const { folder } = this.store.getRoom(roomId);
+        const repository = folder && access.role === "member" ? await repositoryOf(folder) : undefined;
+        sendJson(res, 200, { ...this.accessInfo(roomId, access), repository });
         return;
       }
       // POST /rooms/:id/access -> ask to be let in

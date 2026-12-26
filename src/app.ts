@@ -8,7 +8,7 @@ import { boardDir } from "./board.js";
 import { changesIn } from "./changes.js";
 import { RoomClient } from "./client.js";
 import { connectToTeam } from "./join-main.js";
-import { LocalProject, ProjectError, createProject, expandHome, isFolder, listFolders, listProjects, projectAt, projectFolder, t3Home } from "./projects.js";
+import { LocalProject, NoCopyError, ProjectError, copyOf, createProject, expandHome, isFolder, listFolders, listProjects, projectAt, projectFolder, repositoryOf, t3Home } from "./projects.js";
 import { decodeInvite, encodeInvite, looksLikeCode } from "./invite-code.js";
 import { RoomMode, Standing, TurnPolicy, defaultRules } from "./protocol.js";
 import { RoomServer, SERVER_VERSION, TURN_BATCH } from "./server.js";
@@ -105,6 +105,8 @@ export interface Invite {
   soon?: boolean;
   /** cloudflared is installed, but didn't get one. */
   failed?: boolean;
+  /** Where teammates get the code. Missing if the project isn't on GitHub or a place like it. */
+  repository?: string;
 }
 
 /** How long to wait between tries for a new link after the last one stopped working. */
@@ -112,7 +114,11 @@ const NEW_LINK_RETRY_MS = 30_000;
 /** After this long, clicking Invite again asks Cloudflare again. */
 const TUNNEL_RETRY_MS = 15_000;
 
-type JoinState = { state: "waiting" | "failed"; error?: string } | { state: "done"; project: OpenedInfo };
+/**
+ * `copying`: let in, and getting the project. `copy`: let in, but the project couldn't be had, so they
+ * have to say which folder it is.
+ */
+type JoinState = { state: "waiting" | "copying" | "copy" | "failed"; error?: string } | { state: "done"; project: OpenedInfo };
 
 /** What the page needs to show a project. */
 type OpenedInfo = Pick<OpenProject, "key" | "roomId" | "token" | "userName">;
@@ -289,7 +295,7 @@ export class MultiplayerApp {
    * While the one that works from anywhere isn't there yet, `wifi` gets one for the same Wi-Fi.
    */
   async invite(roomId: string, wifi = false): Promise<Invite> {
-    const { inviteToken } = this.server.store.getRoom(roomId);
+    const { inviteToken, folder } = this.server.store.getRoom(roomId);
     this.shared = true;
     if (!this.memory.shared.includes(roomId)) this.remember((m) => m.shared.push(roomId));
     if (wifi && !this.memory.wifi) this.remember((m) => (m.wifi = true));
@@ -300,7 +306,8 @@ export class MultiplayerApp {
     if (tunnel?.url) this.server.shareUrl = tunnel.url;
     else reach = !soon || wifi || this.wifi ? await this.shareOnWifi() : null;
     const url = reach ? `${this.server.shareUrl}/r/${encodeURIComponent(roomId)}#${new URLSearchParams({ token: inviteToken })}` : "";
-    return { url, code: url ? encodeInvite(parseInviteLink(url)) : "", reach, ...(soon ? { soon } : {}), ...(tunnel?.failedAt ? { failed: true } : {}) };
+    const repository = folder ? await repositoryOf(folder) : undefined;
+    return { url, repository, code: url ? encodeInvite(parseInviteLink(url)) : "", reach, ...(soon ? { soon } : {}), ...(tunnel?.failedAt ? { failed: true } : {}) };
   }
 
   /** Opens a folder as a project of your own, where it was left if it was open before. */
@@ -404,10 +411,13 @@ export class MultiplayerApp {
     return !this.options.hideChanges && !this.options.worktree && !this.options.branch;
   }
 
-  /** Connects the AI in this folder to a teammate's project. Waits until the host says yes. */
-  async joinTeam(invite: string, folder: string, userName?: string, signal?: AbortSignal): Promise<OpenProject> {
+  /**
+   * Connects this person's AI to a teammate's project. Waits until the host says yes. Without a folder
+   * they get a copy of the project by themselves, and `onCopying` hears when that starts.
+   */
+  async joinTeam(invite: string, folder: string, userName?: string, signal?: AbortSignal, onCopying?: () => void): Promise<OpenProject> {
     const link = parseInviteLink(invite);
-    const project = realFolder(folder);
+    let project = folder ? realFolder(folder) : "";
     const already = this.open.find((p) => p.roomId === link.roomId);
     if (already && (!already.serverUrl || already.serverUrl === link.serverUrl)) return already;
     // Someone else's link with the id of a project here would get what this page says about that project.
@@ -429,6 +439,16 @@ export class MultiplayerApp {
         signal,
         onWaiting: (name) => this.say(`Asked the host to let you in as ${name}.`),
         onStatus: (line) => this.say(line),
+        ...(project ? {} : {
+          getCopy: async (repository) => {
+            if (!repository) throw new NoCopyError("Your teammate's project isn't on GitHub. Ask them to put it there and try again, or pick your own copy of it.");
+            onCopying?.();
+            this.say(`Getting ${repository}…`);
+            const own = new Set(this.open.filter((p) => !p.serverUrl).map((p) => p.folder));
+            const copy = await copyOf(repository, this.options.baseDir, (at) => own.has(realPath(at)));
+            return (project = realFolder(copy.path));
+          }
+        }),
         onGone: () => {
           this.drop(link.roomId);
           this.say(`${joined?.roomName ?? "The project"} is no longer available.`);
@@ -620,14 +640,14 @@ export class MultiplayerApp {
   private startJoining(invite: string, folder: string): JoinState {
     const { roomId } = parseInviteLink(invite);
     // A new link to a team this person was on already.
-    folder ||= this.memory.teams.find((t) => t.roomId === roomId)?.folder ?? "";
+    folder ||= this.memory.teams.find((t) => t.roomId === roomId && isFolder(t.folder))?.folder ?? "";
     this.joining?.abort.abort();
     const abort = new AbortController();
     const joining: JoinState & { abort: AbortController } = { state: "waiting", abort };
     this.joining = joining;
-    this.joinTeam(invite, folder, undefined, abort.signal).then(
+    this.joinTeam(invite, folder, undefined, abort.signal, () => (joining.state = "copying")).then(
       (project) => Object.assign(joining, { state: "done", project: this.show(project) }),
-      (err: unknown) => Object.assign(joining, { state: "failed", error: err instanceof Error ? err.message : String(err) })
+      (err: unknown) => Object.assign(joining, { state: err instanceof NoCopyError ? "copy" : "failed", error: err instanceof Error ? err.message : String(err) })
     );
     return this.joinState();
   }

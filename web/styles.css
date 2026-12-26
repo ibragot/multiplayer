@@ -2204,7 +2204,7 @@ div > .file-head:not(summary) .file-name {
 }
 
 #invite-dialog .copy-box,
-#invite-dialog .copy-box + .dialog-note,
+#invite-dialog .copy-box ~ p,
 #invite-dialog .btn + .dialog-note {
   margin-top: 12px;
 }

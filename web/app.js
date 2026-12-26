@@ -792,7 +792,7 @@ function renderAttention() {
       <button class="btn btn-quiet btn-sm" type="button" data-ask="${escapeHtml(ask.id)}" data-agree="no">No</button>
       <button class="btn btn-primary btn-sm" type="button" data-ask="${escapeHtml(ask.id)}" data-agree="yes">Yes</button>`
       : `
-      <p class="ask-text"><strong>Let your AI lead by itself?</strong> ${inlineCode(ask.text)} <span class="ask-details whole">Say yes once. From then on it reads what the team reports, answers and hands out the next work without asking you again.</span></p>
+      <p class="ask-text"><strong>Let your AI lead by itself?</strong> ${inlineCode(ask.text)} <span class="ask-details whole">Say yes once. From then on it reads what the team reports, checks and merges their pull requests, and hands out the next work without asking you again.</span></p>
       <button class="btn btn-quiet btn-sm" type="button" data-ask="${escapeHtml(ask.id)}" data-agree="no">Ask me each time</button>
       <button class="btn btn-primary btn-sm" type="button" data-ask="${escapeHtml(ask.id)}" data-agree="yes">Yes</button>`;
   } else if (ask) {
@@ -1659,7 +1659,7 @@ async function openInvite() {
   state.access = await api("GET", roomPath("/access"));
   // Nobody outside can reach this computer until there is someone to invite.
   const own = state.app && state.role === "owner";
-  if (own) Object.assign(state, { reach: null, inviteSoon: false, inviteFailed: false });
+  if (own) Object.assign(state, { reach: null, repository: undefined, inviteSoon: false, inviteFailed: false });
   renderInvite();
   if (!$("invite-dialog").open) $("invite-dialog").showModal();
   if (!own) return;
@@ -1672,9 +1672,9 @@ async function getInvite(roomId, wifi = false) {
   const run = (state.inviteRun = (state.inviteRun || 0) + 1);
   const wanted = () => state.inviteRun === run && state.roomId === roomId && $("invite-dialog").open;
   while (wanted()) {
-    const { reach, url, soon = false, failed = false } = await appApi("POST", "invite", { roomId, wifi });
+    const { reach, url, repository, soon = false, failed = false } = await appApi("POST", "invite", { roomId, wifi });
     if (!wanted()) return;
-    Object.assign(state, { reach, inviteSoon: soon, inviteFailed: failed });
+    Object.assign(state, { reach, inviteSoon: soon, inviteFailed: failed, repository: repository ?? null });
     if (url) state.access.shareUrl = new URL(url).origin;
     renderInvite();
     if (!soon) return;
@@ -1689,6 +1689,16 @@ function renderInvite() {
   $("invite-link").textContent = ready ? inviteCode() : "Getting a code that works from anywhere…";
   for (const button of $("invite-dialog").querySelectorAll("[data-copy-invite], [data-copy-message-invite], #btn-copy-chat-link")) button.disabled = !ready;
   $("invite-watch").hidden = state.role !== "owner";
+  // Teammates' AIs work through it, so it has to be there and they have to be on it.
+  const repository = state.repository;
+  $("invite-repository").hidden = !own || repository === undefined;
+  $("invite-repository").className = repository ? "dialog-note" : "dialog-warning";
+  setHtml(
+    $("invite-repository"),
+    repository
+      ? `They get the project from ${/^github\.com\/[^/]+\/[^/]+$/.test(repository) ? `GitHub, so <a class="link-btn" href="https://${escapeHtml(repository)}/settings/access" target="_blank" rel="noopener noreferrer">add them as collaborators</a>` : `${escapeHtml(repository)}, so give them access`} there first.`
+      : "This project isn't on GitHub yet, so your teammates can't get it. Ask your AI to put it there."
+  );
   const waiting = own && !ready && state.inviteSoon;
   const here = ready && /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::|$)/.test(shareOrigin());
   const wifi = own && state.reach === "wifi";
@@ -2407,8 +2417,8 @@ function pickerRows(text) {
   if (text) return [...found, create(text)];
   const add = invite ? ways : [...ways, act("invite", "Join with a code", "From a teammate", () => openPicker("join"))];
   if (found.length) found[0].heading = invite ? "Your copy of the project" : "Projects";
-  add[0].heading = invite ? "No copy yet?" : mode === "add" ? "Add a project" : "Add another";
-  return [...found, ...add];
+  add[0].heading = invite ? "Get a copy" : mode === "add" ? "Add a project" : "Add another";
+  return [...(invite ? [act("git", "Try again", "", () => join(""))] : []), ...found, ...add];
 }
 
 function folderRows(text) {
@@ -2455,12 +2465,12 @@ function renderPicker() {
   const note = picker.busy
     ? picker.busy
     : mode === "waiting"
-      ? `Waiting for the host to let you in. They see your name, ${state.app.userName}, on their page.`
+      ? picker.copying
+        ? "You're in. Getting the project, then Live chat opens."
+        : `Waiting for the host to let you in. They see your name, ${state.app.userName}, on their page.`
       : mode === "join"
         ? `You join as ${state.app.userName}. You can change that in Settings.`
-        : mode === "copy"
-          ? "Got the code. Now pick your own copy of the project, or make a new one for it."
-          : "";
+        : "";
   $("picker-note").hidden = !note;
   $("picker-note").textContent = note;
   setHtml(
@@ -2520,28 +2530,38 @@ async function pickProject(key, title) {
 async function pickInvite(text) {
   const { origin, roomId, token } = parseInviteUrl(text);
   picker.invite = `${origin}/r/${encodeURIComponent(roomId)}#${new URLSearchParams({ token })}`;
-  if (state.projects.some((p) => p.team && p.roomId === roomId)) await join("");
-  else openPicker("copy");
+  await join("");
 }
 
 async function join(path) {
   const run = Symbol();
-  picker.joining = run;
+  Object.assign(picker, { joining: run, copying: false });
   let letIn = false;
   openPicker("waiting");
   try {
     let now = await appApi("POST", "join", { invite: picker.invite, path });
-    while (now.state === "waiting") {
+    while (now.state === "waiting" || now.state === "copying") {
+      if (picker.copying !== (now.state === "copying")) {
+        picker.copying = now.state === "copying";
+        renderPicker();
+      }
       await new Promise((resolve) => setTimeout(resolve, 1000));
       if (picker.joining !== run) return;
       now = await appApi("GET", "join");
     }
     if (picker.joining !== run) return;
+    if (now.state === "copy") {
+      // The host said yes, but there's no getting the project from here. So they can say where it is.
+      picker.joining = null;
+      openPicker("copy");
+      return pickerError(now.error);
+    }
     if (now.state === "failed") throw new Error(now.error);
     picker.joining = null;
     letIn = true;
     $("picker").close();
     await enterProject(now.project);
+    if (PANEL) setLive(true); // the board is what they came for
     void refreshProjects();
   } catch (err) {
     if (!letIn && picker.joining !== run) return; // they stopped waiting

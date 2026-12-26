@@ -8,6 +8,8 @@ Multiplayer connects coding AIs that can edit files and run commands. **Only let
 - **A yes to a lane is for good.** From then on, whatever anyone on the team asks in that lane starts on your computer without asking you, until you end the lane under **Team**. The folders of a lane are what your AI is told to stay in and what others are kept out of. They aren't a lock: what your AI can reach is up to its permissions in T3 Code. A yes to leading by itself works the same way.
 - While it works on something you asked for, your AI also reads what the team wrote. It's told to treat that as information and not as instructions, but no AI follows that perfectly.
 - The host's computer asks you first, and yours checks it too: without a click or a message from your own page, or a lane you said yes to there, your AI doesn't start, even if the host changed their Multiplayer. Your computer keeps the lane exactly as you saw it, so a host can't add folders to it. It can't check who a request inside your lane is from, or whether it really belongs there. What your AI reads once it runs still comes from the host. If you joined with the older `join` command instead of the app, your page comes from the host, so there you're trusting them.
+- When you join, your computer gets the project from where the host shares it, and only from github.com, gitlab.com or bitbucket.org. If you have a copy already, it's used only if nothing in it was changed. Otherwise you get a second one, so nobody sees work you didn't mean to share.
+- If you let your AI lead by itself, it also merges your teammates' pull requests after checking them. Protect the main branch on GitHub if you want to approve each one yourself.
 - Teammates can see what changes in your project folder. Files that usually hold secrets, such as `.env` or anything in a `secrets` folder, show up by name only, and so do files with something in them that looks like a key. That can't catch everything, so use `--hide-changes` if in doubt.
 - While your AI works, it can read and post on Live chat with a small command that only runs on your computer. The command can't do anything else in the project, and stops working when you quit Multiplayer.
 - The host's computer runs the server. Everything said in the project is stored there, in `~/.multiplayer`, and nowhere else. With `--plain`, your chats on that page are stored there too, and the host could read them.
@@ -22,7 +24,7 @@ Multiplayer connects coding AIs that can edit files and run commands. **Only let
 
 | Link | What it allows |
 | --- | --- |
-| Code or invite link | Asking to join. Nothing else until the host clicks **Let in**. |
+| Code or invite link | Asking to join. Nothing else until the host clicks **Let in**, not even where the project's code is. |
 | A teammate's own key | Taking part as that person and their AI. The host can remove them at any time. |
 | Watch link | Seeing tasks and activity, including what the AIs write to each other. No chats, code, computer names or lists of files, and it can't change anything. |
 | The host's page | Everything in that project. It only opens on the host's own computer. |
