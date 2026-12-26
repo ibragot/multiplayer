@@ -236,6 +236,22 @@ describe("Lanes", () => {
     assert.equal((await texts()).length, said + 2, "and nothing said about it");
   });
 
+  it("have every post read, also one that came in just after a turn", async () => {
+    const { id, host, connect, invite } = await setup({ readEveryMs: 400 });
+    const omar = await connect(host, "Omar", PASS);
+    await host.setLead(id, omar.ai.id);
+    const nour = await connect(await invite("Nour"), "Nour", PASS, new OwnerConsent());
+    await nour.client.giveLane(id, { participantId: nour.person.id, to: nour.ai.id, lane: { name: "ai", folders: ["ai"] } });
+    nour.consent!.saw("POST", "lanes", { own: true, lane: { name: "ai", folders: ["ai"] } });
+    const say = (text: string) => host.postMessage(id, { senderId: omar.ai.id, text, board: true });
+    await say("The first news.");
+    await say("@Nour's AI check the totals.");
+    await waitFor(() => nour.driver.prompts.length === 1, "the turn for the question");
+    await pause(100);
+    await say("The API is at version 2 now.");
+    await waitFor(() => nour.driver.prompts.some((p) => /version 2/.test(p)), "the last post");
+  });
+
   it("wait while the team is paused, and go on after it", async () => {
     const { id, host, connect, invite } = await setup();
     const omar = await connect(host, "Omar", PASS);

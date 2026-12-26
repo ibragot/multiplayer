@@ -741,8 +741,8 @@ function renderTopbar() {
   const thread = $("link-open-thread");
   // Links only open on the machine the thread lives on.
   const threadUrl = tab ? tab.agentId === mine?.id && tab.threadUrl : mine?.threadUrl;
-  thread.hidden = !threadUrl;
-  if (threadUrl) thread.href = threadUrl;
+  thread.hidden = !/^https:\/\//.test(threadUrl);
+  if (!thread.hidden) thread.href = threadUrl;
   if (PANEL) Object.assign(thread, { title: "Open your AI's team chat" }).dataset.thread = "";
 
   const paused = state.room.status === "paused";
@@ -1875,8 +1875,11 @@ async function connectStream(lastEventId) {
         state.lostSince = Date.now();
         setTimeout(render, 3200);
       }
-      // Removed from the project, or the link was replaced.
-      if (err.status === 401 || err.status === 403 || err.status === 404) return void catchUp();
+      // Removed from the project, or the link was replaced. If not, this goes on.
+      if (err.status === 401 || err.status === 403 || err.status === 404) {
+        await catchUp();
+        if (signal.aborted) return;
+      }
       await sleep(retryMs);
       retryMs = Math.min(retryMs * 2, 5000);
     } finally {

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { AgentWorker, AgentWorkerOptions } from "./agent-worker.js";
 import { boardDir } from "./board.js";
-import { readChanges } from "./changes.js";
+import { changesIn } from "./changes.js";
 import { ClientError, NOT_REACHABLE, RoomClient, getThrough } from "./client.js";
 import { cleanLine } from "./protocol.js";
 import { saveFile } from "./save.js";
@@ -187,7 +187,7 @@ export async function connectToTeam(
       provider: env.MULTIPLAYER_PROVIDER || options.provider,
       model: env.MULTIPLAYER_MODEL || options.model,
       readTheme: detectT3Theme,
-      readChanges: sharesChanges ? () => readChanges(project) : undefined,
+      readChanges: sharesChanges ? changesIn(project) : undefined,
       boardDir: options.boardDir ?? boardDir(path.dirname(KEYS_FILE())),
       onStatus: hooks.onStatus ?? sayStatus,
       onGone: hooks.onGone

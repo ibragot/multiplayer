@@ -235,6 +235,37 @@ describe("A connection that drops", () => {
   });
 });
 
+it("only writes a project to the disk when something it keeps has changed", () => {
+  const dir = tempDir();
+  const store = new RoomStore(dir);
+  const { id } = store.createRoom({ name: "Shop", task: "Build it" });
+  const ai = store.joinParticipant(id, { name: "Ana's AI", kind: "agent" }).participant;
+  const ana = store.joinParticipant(id, { name: "Ana", kind: "human" }).participant;
+  const tab = store.createTab(id, { ownerId: ana.id });
+  const file = path.join(dir, "rooms", id, "room.json");
+  const writes = (act: () => unknown) => {
+    fs.rmSync(file, { force: true });
+    act();
+    return fs.existsSync(file);
+  };
+  assert.equal(writes(() => store.updateParticipant(id, ai.id, { status: "thinking" })), false);
+  assert.equal(writes(() => store.updateParticipant(id, ai.id, { activity: { text: "Reading" } })), false);
+  assert.equal(writes(() => store.updateTab(id, tab.id, { activity: { text: "Reading" } })), false);
+  assert.equal(writes(() => store.updateParticipant(id, ai.id, { threadId: "t1" })), true);
+  assert.equal(writes(() => store.updateParticipant(id, ai.id, { threadId: "t1", activity: { text: "Writing" } })), false);
+  assert.equal(writes(() => store.updateTab(id, tab.id, { threadId: "t2" })), true);
+  assert.equal(writes(() => store.updateTab(id, tab.id, { title: "Search" })), true);
+  assert.deepEqual(new RoomStore(dir).getTab(id, tab.id).title, "Search");
+});
+
+it("takes changes with nonsense in them", () => {
+  const store = new RoomStore();
+  const { id } = store.createRoom({ name: "Shop", task: "Build it" });
+  const ai = store.joinParticipant(id, { name: "Ana's AI", kind: "agent" }).participant;
+  const files = [null, 7, "x", {}, { path: "a.ts", added: "3", removed: -1 }] as never;
+  assert.deepEqual(store.setChanges(id, ai.id, { files }).changes?.files, [{ path: "a.ts", added: 3, removed: 0, isNew: undefined }]);
+});
+
 it("shares changes in any script without being too much for the host", async () => {
   const project = tempDir();
   execFileSync("git", ["init", "-q"], { cwd: project });

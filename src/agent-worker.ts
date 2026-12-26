@@ -83,7 +83,11 @@ export interface AgentWorkerOptions {
  * That is remembered on this computer, so a host can't make up a lane or change what's in it.
  */
 export class OwnerConsent {
+  /** The AI this is about, once it's in the project. What the owner wants from someone else's is no start of their own. */
+  agentId?: string;
   private starts = 0;
+  /** Tasks the owner gave their AI without starting it. They start with its next turn. */
+  private tasks = 0;
   private readonly chats: string[] = [];
 
   constructor(private standing: Standing = {}, private readonly onChange?: (standing: Standing) => void) {}
@@ -95,15 +99,16 @@ export class OwnerConsent {
 
   /** Something the page is about to send. `path` is what comes after the project's own address. */
   saw(method: string, path: string, body: unknown): void {
-    const { agree, text, standing, lane } = (body ?? {}) as { agree?: unknown; text?: unknown; standing?: { lane?: unknown; leads?: unknown }; lane?: unknown };
+    const sent = (body ?? {}) as Record<string, unknown>;
+    const { agree, text, assigneeId, participantId, taskIds } = sent;
+    const standing = sent.standing as { lane?: unknown; leads?: unknown } | undefined;
     // They end a lane, or want to be asked about every report again.
     if (method === "DELETE" && /^lanes\//.test(path)) return this.agree(/[?&]what=lead(?:&|$)/.test(path) ? { leads: undefined } : { lane: undefined });
-    // A task the owner gives their own AI starts with its next turn.
-    if (/^tasks(?:\/|$)/.test(path)) this.starts++;
+    if (/^(?:POST tasks$|PATCH tasks\/)/.test(`${method} ${path}`) && assigneeId && assigneeId === this.agentId) this.tasks++;
     if (method !== "POST") return;
     if (path === "lanes") {
-      const own = cleanLane(lane);
-      if (own && (body as { own?: unknown }).own === true) this.agree({ lane: own });
+      const own = cleanLane(sent.lane);
+      if (own && sent.own === true) this.agree({ lane: own });
       return;
     }
     if (agree === true && standing && /^participants\/[^/]+\/asks\//.test(path)) {
@@ -113,7 +118,12 @@ export class OwnerConsent {
       return; // what starts now starts because of that
     }
     if (/^tabs\/[^/]+\/messages$/.test(path) && typeof text === "string") this.chats.push(cleanText(text));
-    else if (path === "trigger" || path === "messages" || (/^participants\/[^/]+\/asks\/[^/]+$/.test(path) && agree === true)) this.starts++;
+    else if (path === "trigger") {
+      if (participantId && participantId !== this.agentId) return;
+      // These don't wait for another turn any more.
+      if (Array.isArray(taskIds)) this.tasks = Math.max(0, this.tasks - taskIds.length);
+      this.starts++;
+    } else if (path === "messages" || (/^participants\/[^/]+\/asks\/[^/]+$/.test(path) && agree === true)) this.starts++;
   }
 
   /** The AI gave itself something to do while it worked for its owner. */
@@ -125,7 +135,8 @@ export class OwnerConsent {
   mayStart(agent?: Pick<Participant, "lane" | "leads"> | null): boolean {
     if (agent?.lane && sameLane(agent.lane, this.standing.lane)) return true;
     if (agent?.leads && this.standing.leads) return true;
-    return this.starts > 0 && this.starts-- > 0;
+    if (this.starts > 0) return this.starts-- > 0;
+    return this.tasks > 0 && this.tasks-- > 0;
   }
 
   /** The team took it back, so it doesn't count any more, even if it's given out again. */
@@ -292,6 +303,7 @@ export class AgentWorker {
 
     const { snapshot } = joined;
     this.participant = joined.participant;
+    if (this.opts.consent) this.opts.consent.agentId = joined.participant.id;
     if (!joined.participant.lane) this.opts.consent?.ended("lane");
     if (!joined.participant.leads) this.opts.consent?.ended("leads");
     this.applySnapshot(snapshot);
@@ -510,9 +522,7 @@ export class AgentWorker {
       }
       case "turn.assigned": {
         const turn = event.data as TurnAssignment;
-        if (turn.participantId !== this.participant?.id) break;
-        this.agreed.add(turn.triggeredBySeq);
-        this.enqueueTurn(turn);
+        if (turn.participantId === this.participant?.id) this.enqueueTurn(turn);
         break;
       }
       case "tab.turn.assigned": {
@@ -1155,6 +1165,7 @@ export class AgentWorker {
       void client.passTurn(roomId, this.participant!.id, turn.triggeredBySeq, ALREADY_ANSWERED).catch(() => {});
       return;
     }
+    this.agreed.add(turn.triggeredBySeq);
     this.team.queue = this.team.queue
       .then(() => this.executeTurn(turn))
       .then(() => this.releaseIfIdle())

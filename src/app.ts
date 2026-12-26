@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { AgentWorker, AgentWorkerOptions, OwnerConsent } from "./agent-worker.js";
 import { boardDir } from "./board.js";
-import { readChanges } from "./changes.js";
+import { changesIn } from "./changes.js";
 import { RoomClient } from "./client.js";
 import { connectToTeam } from "./join-main.js";
 import { LocalProject, ProjectError, createProject, expandHome, isFolder, listFolders, listProjects, projectAt, projectFolder, t3Home } from "./projects.js";
@@ -309,10 +309,15 @@ export class MultiplayerApp {
     const already = this.open.find((p) => p.key === project);
     if (already && !input.fresh) return already;
     if (already) await this.leave(already);
-    let opening = this.opening.get(project);
+    return this.once(project, () => this.host(project, input));
+  }
+
+  /** Two pages can ask for the same project at the same moment. Its AI connects only once. */
+  private once(key: string, start: () => Promise<OpenProject>): Promise<OpenProject> {
+    let opening = this.opening.get(key);
     if (!opening) {
-      opening = this.host(project, input).finally(() => this.opening.delete(project));
-      this.opening.set(project, opening);
+      opening = start().finally(() => this.opening.delete(key));
+      this.opening.set(key, opening);
     }
     return opening;
   }
@@ -366,7 +371,7 @@ export class MultiplayerApp {
       project,
       existingThreadId: options.existingThreadId ?? before?.threadId,
       readTheme: detectT3Theme,
-      readChanges: this.sharesChanges ? () => readChanges(project) : undefined,
+      readChanges: this.sharesChanges ? changesIn(project) : undefined,
       boardDir: boardDir(options.dataDir),
       onStatus: (line) => ready && this.say(line)
     });
@@ -514,7 +519,7 @@ export class MultiplayerApp {
         const roomId = text(input.roomId);
         const team = this.open.find((p) => p.roomId === roomId && p.serverUrl);
         if (team) await this.leave(team);
-          this.remember((m) => {
+        this.remember((m) => {
           m.teams = m.teams.filter((t) => t.roomId !== roomId);
           delete m.lanes[roomId];
         });
@@ -550,7 +555,7 @@ export class MultiplayerApp {
     if (!team) return this.openProject(key, input);
     const link = `${team.serverUrl}/r/${encodeURIComponent(team.roomId)}#${new URLSearchParams({ token: team.token })}`;
     // Being let in was settled before, so this doesn't wait for anyone.
-    return this.joinTeam(link, team.folder);
+    return this.once(key, () => this.joinTeam(link, team.folder));
   }
 
   /** Makes this the project the page opens on. */

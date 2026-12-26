@@ -134,8 +134,8 @@ function getIntFlag(parsed: ParsedArgs, name: string, fallback: number): number 
   return n;
 }
 
-function getPort(parsed: ParsedArgs): number {
-  const port = getIntFlag(parsed, "port", 4317);
+function getPort(parsed: ParsedArgs, fallback = 4317): number {
+  const port = getIntFlag(parsed, "port", fallback);
   if (port > 65_535) throw new Error(`--port needs a number up to 65535, not ${port}.`);
   return port;
 }
@@ -264,7 +264,6 @@ FOR SCRIPTS AND YOUR OWN SERVER
 `);
 }
 
-/** Opens the app in the latest project, or in the given folder. */
 /** A team depends on this window, so one surprise doesn't end it for everybody. */
 function keepGoing(): void {
   const said = new Set<string>();
@@ -278,6 +277,7 @@ function keepGoing(): void {
   process.on("unhandledRejection", carryOn);
 }
 
+/** Opens the app in the latest project, or in the given folder. */
 async function cmdApp(parsed: ParsedArgs, invite?: string): Promise<void> {
   const folder = getFlag(parsed, "project") ?? parsed.positionals[0];
   const dataDir = defaultDataDir(parsed);
@@ -390,7 +390,7 @@ async function cmdJoinOneStep(parsed: ParsedArgs): Promise<void> {
 
 async function cmdServe(parsed: ParsedArgs): Promise<void> {
   const host = getFlag(parsed, "host", "127.0.0.1")!;
-  const port = getIntFlag(parsed, "port", 4317);
+  const port = getPort(parsed);
   const dataDir = defaultDataDir(parsed);
   const adminToken = getFlag(parsed, "admin-token") ?? process.env.MULTIPLAYER_ADMIN_TOKEN;
 
@@ -704,7 +704,7 @@ async function cmdStart(parsed: ParsedArgs): Promise<void> {
   }
 
   const host = getFlag(parsed, "host", "127.0.0.1")!;
-  const port = getIntFlag(parsed, "port", 0);
+  const port = getPort(parsed, 0);
   const dataDir = parsed.flags.has("data-dir") ? defaultDataDir(parsed) : null;
   const mode = (getFlag(parsed, "mode", "plan")!) as RoomMode;
   const leadName = getFlag(parsed, "lead");
@@ -788,7 +788,7 @@ async function cmdStart(parsed: ParsedArgs): Promise<void> {
       baseDir: getFlag(parsed, "base-dir"),
       turnTimeoutMs: timeoutSec * 1000,
       readTheme: detectT3Theme,
-    onLog: (line) => console.error(line)
+      onLog: (line) => console.error(line)
     });
     await w.start();
     workers.push(w);

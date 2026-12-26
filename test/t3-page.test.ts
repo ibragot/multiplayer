@@ -366,10 +366,11 @@ describe("The team's tools in T3 Code's other chats", () => {
           waiting.set(++id, resolve);
           child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
         });
-      return { call, tool: async (name: string, args = {}) => (await call("tools/call", { name, arguments: args })).content[0].text as string };
+      return { call, write: (line: string) => child.stdin.write(`${line}\n`), tool: async (name: string, args = {}) => (await call("tools/call", { name, arguments: args })).content[0].text as string };
     };
     const chat = talk(path.join(shop, "src"));
     assert.equal((await chat.call("initialize", { protocolVersion: "2025-06-18", capabilities: {} })).serverInfo.name, "multiplayer");
+    for (const odd of ["null", "7", "[]", "{", '{"id":1,"method":"tools/call","params":null}']) chat.write(odd);
     assert.equal((await chat.call("tools/list")).tools.length, 10);
     await chat.tool("set_goal", { goal: "Sell mugs" });
     assert.equal(app.server.store.getRoom(roomId).task, "Sell mugs");

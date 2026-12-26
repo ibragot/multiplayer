@@ -158,12 +158,15 @@ function sanitizeChanges(input: ChangesSummary | null): ChangesSummary | undefin
   return {
     branch: input.branch ? String(input.branch).slice(0, 200) : undefined,
     base: input.base ? String(input.base).slice(0, 200) : undefined,
-    files: input.files.slice(0, 300).map((f) => ({
-      path: String(f.path).slice(0, 500),
-      added: count(f.added),
-      removed: count(f.removed),
-      isNew: f.isNew ? true : undefined
-    }))
+    files: input.files
+      .filter((f) => typeof f?.path === "string")
+      .slice(0, 300)
+      .map((f) => ({
+        path: f.path.slice(0, 500),
+        added: count(f.added),
+        removed: count(f.removed),
+        isNew: f.isNew ? true : undefined
+      }))
   };
 }
 
@@ -210,6 +213,12 @@ function sanitizeRoomId(raw: string): string {
 
 /** A computer that loses power can leave a file empty or cut off, so there is a recent copy. */
 const BACKUP_EVERY_MS = 60_000;
+/** AIs report what they're doing all the time. Only when they were last here is worth saving, and not every time. */
+const SAVE_PRESENCE_EVERY_MS = 60_000;
+
+/** What is worth saving at once out of what an update can change. The rest is gone after a restart anyway. */
+const lastingPart = ({ status: _status, activity: _activity, lastSeenAt: _lastSeenAt, changes: _changes, asks: _asks, ...rest }: Participant) => JSON.stringify(rest);
+const lastingPartOfTab = ({ activity: _activity, messages: _messages, ...rest }: ChatTab) => JSON.stringify(rest);
 
 function readState(file: string): PersistedRoomState | null {
   for (const from of [file, `${file}.bak`]) {
@@ -241,6 +250,7 @@ function readMessages(file: string): Message[] {
 export class RoomStore {
   private readonly dataDir: string | null;
   private readonly rooms = new Map<string, InMemoryRoomRecord>();
+  private readonly savedAt = new Map<string, number>();
   private readonly backedUp = new Map<string, number>();
   /** Set while nothing can be saved, such as on a full disk. */
   private failing = false;
@@ -311,9 +321,14 @@ export class RoomStore {
     }
   }
 
+  private persistPresence(record: InMemoryRoomRecord): void {
+    if (Date.now() - (this.savedAt.get(record.room.id) ?? 0) >= SAVE_PRESENCE_EVERY_MS) this.persistState(record);
+  }
+
   private persistState(record: InMemoryRoomRecord): void {
     if (!this.dataDir) return;
     const { id } = record.room;
+    this.savedAt.set(id, Date.now());
     const target = path.join(this.roomDir(id), "room.json");
     const payload: PersistedRoomState = {
       room: record.room,
@@ -653,7 +668,7 @@ export class RoomStore {
     return this.requireRecord(roomId).participants.find((p) => p.id === participantId);
   }
 
-  /** Members can only be themselves: `member` ties what joins to their key. */
+  /** Everyone can only be themselves: `member` ties what joins to their key, and nobody's is the host's. */
   joinParticipant(
     roomId: string,
     input: JoinRoomRequest,
@@ -675,7 +690,7 @@ export class RoomStore {
 
     const now = nowIso();
     const existingById = input.participantId
-      ? record.participants.find((p) => p.id === input.participantId && (!member || p.memberId === member.id))
+      ? record.participants.find((p) => p.id === input.participantId && p.memberId === member?.id)
       : undefined;
 
     // Coming back under someone else's name would make two of them.
@@ -688,8 +703,9 @@ export class RoomStore {
     // The same person in a second browser is still the same person.
     const samePerson = existing?.kind === "human" && input.kind === "human" && existing.memberId === member?.id;
     if (existing && !existingById && !samePerson) {
+      // What its owner agreed to and its chats belong to that person, also while they're away.
+      if (existing.memberId !== member?.id) throw new StoreError(409, `Someone else here is called ${name}.`);
       if (existing.status !== "offline") throw new StoreError(409, `Participant name already active in room: ${name}`);
-      if (member && existing.memberId !== member.id) throw new StoreError(409, `Someone else here is called ${name}.`);
     }
 
     if (existing) {
@@ -754,6 +770,7 @@ export class RoomStore {
     if (patch.status !== undefined && !["online", "thinking", "done", "offline"].includes(patch.status)) {
       throw new StoreError(400, `Invalid status: ${patch.status}`);
     }
+    const before = lastingPart(participant);
     if (patch.status !== undefined) {
       if (patch.status !== "thinking") {
         participant.activity = undefined;
@@ -787,7 +804,8 @@ export class RoomStore {
     }
     participant.lastSeenAt = nowIso();
     record.room.updatedAt = participant.lastSeenAt;
-    this.persistState(record);
+    if (lastingPart(participant) === before) this.persistPresence(record);
+    else this.persistState(record);
     return participant;
   }
 
@@ -940,13 +958,11 @@ export class RoomStore {
   }
 
   getMessages(roomId: string, opts?: { afterSeq?: number; limit?: number }): Message[] {
-    const record = this.requireRecord(roomId);
-    const afterSeq = opts?.afterSeq ?? 0;
-    let filtered = afterSeq > 0 ? record.messages.filter((m) => m.seq > afterSeq) : [...record.messages];
-    if (opts?.limit !== undefined && opts.limit > 0 && filtered.length > opts.limit) {
-      filtered = filtered.slice(filtered.length - opts.limit);
-    }
-    return filtered;
+    const { messages } = this.requireRecord(roomId);
+    const { afterSeq = 0, limit = 0 } = opts ?? {};
+    // They are in order, so only what is asked for is copied.
+    const from = afterSeq > 0 ? messages.findLastIndex((m) => m.seq <= afterSeq) + 1 : 0;
+    return messages.slice(limit > 0 ? Math.max(from, messages.length - limit) : from);
   }
 
   addClaim(roomId: string, input: CreateClaimRequest): Claim {
@@ -1057,13 +1073,13 @@ export class RoomStore {
     return task;
   }
 
-  updateTask(roomId: string, taskIdOrTitle: string, patch: UpdateTaskRequest): TaskItem {
-    const record = this.requireRecord(roomId);
+  /** AIs often name a task by its title only, or by part of it. One that's still open is meant first. */
+  findTask(roomId: string, taskIdOrTitle: string): TaskItem {
+    const { tasks } = this.requireRecord(roomId);
     const key = taskIdOrTitle.trim().toLowerCase();
     const task =
-      record.tasks.find((t) => t.id === taskIdOrTitle) ??
-      // AIs often name a task by its title only, or by part of it. One that's still open is meant first.
-      [...record.tasks]
+      tasks.find((t) => t.id === taskIdOrTitle) ??
+      [...tasks]
         .sort((a, b) => Number(a.status === "done") - Number(b.status === "done"))
         .map((t) => ({ t, title: t.title.toLowerCase() }))
         .flatMap(({ t, title }) => [
@@ -1073,9 +1089,13 @@ export class RoomStore {
         ])
         .sort((a, b) => a.rank - b.rank)[0]?.t;
 
-    if (!task) {
-      throw new StoreError(404, `Task not found: ${taskIdOrTitle}`);
-    }
+    if (!task) throw new StoreError(404, `Task not found: ${taskIdOrTitle}`);
+    return task;
+  }
+
+  updateTask(roomId: string, taskIdOrTitle: string, patch: UpdateTaskRequest): TaskItem {
+    const record = this.requireRecord(roomId);
+    const task = this.findTask(roomId, taskIdOrTitle);
 
     if (patch.status !== undefined) {
       const valid: TaskStatus[] = ["todo", "in_progress", "done"];
@@ -1204,6 +1224,7 @@ export class RoomStore {
 
   updateTab(roomId: string, tabId: string, patch: UpdateTabRequest): ChatTab {
     const tab = this.getTab(roomId, tabId);
+    const before = lastingPartOfTab(tab);
     if (patch.title !== undefined) {
       const title = patch.title.trim().slice(0, 120);
       if (!title) throw new StoreError(400, "A chat needs a name.");
@@ -1217,7 +1238,7 @@ export class RoomStore {
     if (patch.threadId !== undefined) tab.threadId = patch.threadId;
     tab.threadUrl = threadLink(patch.threadUrl) ?? tab.threadUrl;
     if (patch.activity) mergeActivity(tab, patch.activity);
-    this.persistState(this.requireRecord(roomId));
+    if (lastingPartOfTab(tab) !== before) this.persistState(this.requireRecord(roomId));
     return tab;
   }
 
@@ -1370,7 +1391,6 @@ export class RoomStore {
     const record = this.requireRecord(roomId);
     record.activeTurn = turn;
     record.room.updatedAt = nowIso();
-    this.persistState(record);
   }
 
   getSnapshot(roomId: string, opts?: { afterSeq?: number; limit?: number }): RoomSnapshot {

@@ -157,11 +157,16 @@ export async function teamTools(here: string): Promise<void> {
     rest = lines.pop()!;
     for (const line of lines) {
       if (!line.trim()) continue;
+      let message: unknown;
       try {
-        void handle(JSON.parse(line));
+        message = JSON.parse(line);
       } catch {
         send({ id: null, error: { code: -32700, message: "That isn't JSON." } });
+        continue;
       }
+      // One odd line mustn't end the tools for the whole chat.
+      if (message && typeof message === "object" && !Array.isArray(message)) void handle(message);
+      else send({ id: null, error: { code: -32600, message: "That isn't a request." } });
     }
   });
   process.stdin.on("end", () => process.exit(0));

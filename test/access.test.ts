@@ -159,6 +159,18 @@ describe("What a member can do", () => {
     assert.equal((await client.updateParticipant(room.id, ai.id, { ownerName: "Maya" })).ownerName, "Leo");
   });
 
+  it("keep their AI, and what they agreed to, while they're away", async () => {
+    const { room, host, letIn } = await setup();
+    const { client, person, ai } = await letIn("Leo");
+    await client.giveLane(room.id, { participantId: person.id, to: ai.id, lane: { name: "web", folders: ["web"] } });
+    await client.leaveRoom(room.id, ai.id);
+    await refuses(409, host.joinRoom(room.id, { name: "Leo's AI", kind: "agent" }));
+    const other = await host.joinRoom(room.id, { participantId: ai.id, name: "Helper", kind: "agent" });
+    assert.notEqual(other.participant.id, ai.id);
+    const back = await client.joinRoom(room.id, { participantId: ai.id, name: "Leo's AI", kind: "agent" });
+    assert.deepEqual([back.participant.id, back.participant.lane?.name], [ai.id, "web"]);
+  });
+
   it("can set the goal and pause, but the lead, rules, links and team are the host's", async () => {
     const { room, letIn, invite } = await setup();
     const { client, ai, memberId } = await letIn("Leo");

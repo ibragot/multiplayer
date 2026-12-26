@@ -67,8 +67,33 @@ async function findBase(cwd: string): Promise<{ commit: string; label: string }>
   return head ? { commit: head, label: "last commit" } : { commit: EMPTY_TREE, label: "" };
 }
 
+/** A file git doesn't know yet, as it was when it was last read. */
+interface NewFile {
+  version: string;
+  added: number;
+  patch?: string;
+}
+type Seen = Map<string, NewFile>;
+
+async function readNewFile(full: string, stat: fs.Stats, version: string): Promise<NewFile> {
+  if (!stat.isFile() || stat.size > 1_000_000) return { version, added: 0 };
+  const text = await fs.promises.readFile(full, "utf8");
+  if (!text || text.includes("\0")) return { version, added: 0 };
+  let added = text.endsWith("\n") ? 0 : 1;
+  for (let at = text.indexOf("\n"); at >= 0; at = text.indexOf("\n", at + 1)) added++;
+  if (text.length > MAX_PATCH) return { version, added };
+  const lines = text.replace(/\n$/, "").split("\n");
+  return { version, added, patch: `@@ -0,0 +1,${added} @@\n${lines.map((l) => `+${l}`).join("\n")}\n` };
+}
+
+/** For looking at the same folder again and again: new files that stayed the same aren't read again. */
+export function changesIn(project: string): () => Promise<LocalChanges | null> {
+  const seen: Seen = new Map();
+  return () => readChanges(project, seen);
+}
+
 /** What changed in a project folder, like the Changes panel in T3 Code. Null outside a git repo. */
-export async function readChanges(project: string): Promise<LocalChanges | null> {
+export async function readChanges(project: string, seen: Seen = new Map()): Promise<LocalChanges | null> {
   // Someone who keeps their home folder in git didn't mean to share all of it.
   if (path.resolve(project) === os.homedir()) return null;
   if ((await git(project, ["rev-parse", "--is-inside-work-tree"]))?.trim() !== "true") return null;
@@ -108,21 +133,21 @@ export async function readChanges(project: string): Promise<LocalChanges | null>
   }
 
   const untracked = (await git(project, ["ls-files", "--others", "--exclude-standard", "-z", "--", ".", ...NOT_WORK])) ?? "";
-  for (const file of untracked.split("\0")) {
+  const newFiles = new Set(untracked.split("\0"));
+  for (const file of seen.keys()) if (!newFiles.has(file)) seen.delete(file);
+  for (const file of newFiles) {
     if (!file || files.length >= MAX_FILES) continue;
     const entry: ChangedFile = { path: file, added: 0, removed: 0, isNew: true };
     files.push(entry);
     try {
       const full = path.join(project, file);
-      const stat = fs.lstatSync(full);
-      if (!stat.isFile() || stat.size > 1_000_000) continue;
-      const text = fs.readFileSync(full, "utf8");
-      if (text.includes("\0")) continue;
-      const lines = text.replace(/\n$/, "").split("\n");
-      entry.added = text ? lines.length : 0;
-      if (text && !PRIVATE_FILE.test(file)) {
-        keep(file, `@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join("\n")}\n`);
-      }
+      const stat = await fs.promises.lstat(full);
+      const version = `${stat.size} ${stat.mtimeMs} ${stat.ctimeMs}`;
+      const known = seen.get(file);
+      const read = known?.version === version ? known : await readNewFile(full, stat, version);
+      seen.set(file, read);
+      entry.added = read.added;
+      if (!PRIVATE_FILE.test(file)) keep(file, read.patch);
     } catch {
       // deleted or unreadable meanwhile
     }

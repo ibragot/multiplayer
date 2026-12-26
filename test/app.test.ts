@@ -29,7 +29,7 @@ console.log(process.argv[2] === "thread" ? "[]" : "0.1.16");
 `,
   "mjs"
 );
-Object.assign(process.env, { T3_BIN: bin, MULTIPLAYER_KEYS_FILE: path.join(shared, "keys.json"), MULTIPLAYER_USER: "Maya" });
+Object.assign(process.env, { T3_BIN: bin, T3CODE_HOME: path.join(shared, "t3"), MULTIPLAYER_KEYS_FILE: path.join(shared, "keys.json"), MULTIPLAYER_USER: "Maya" });
 
 function tempDir(): string {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mp-app-")));
@@ -348,7 +348,7 @@ describe("Choosing a project in the app", () => {
     const sub = leo.subscribe(project.roomId, (e) => events.push(e.type));
     cleanup.push(() => sub.close());
     await sub.ready;
-    await owner.createTask(project.roomId, { assignedById: participant.id, title: "Write tests" });
+    await leo.createTask(project.roomId, { assignedById: participant.id, title: "Write tests" });
     await until(async () => events.includes("task.created"));
     await assert.rejects(leo.resetLinks(project.roomId), /403|owner|host/i);
     const nobody = new RoomClient({ serverUrl: app.url, token: "nope" });
@@ -362,8 +362,10 @@ describe("Choosing a project in the app", () => {
     assert.equal(await at(), project.roomId);
     const row = (await ask(again.app, again.key, "GET", "projects")).body.projects[0];
     assert.deepEqual([row.title, row.team, row.roomId], ["host", true, project.roomId]);
-    const reopened = await ask(again.app, again.key, "POST", "open", { key: row.key });
-    assert.equal(reopened.body.token, joined.token, reopened.body.error);
+    // Two pages can ask for it at once, but its AI connects only once.
+    for (const reopened of await Promise.all([1, 2].map(() => ask(again.app, again.key, "POST", "open", { key: row.key })))) {
+      assert.equal(reopened.body.token, joined.token, reopened.body.error);
+    }
     await ask(again.app, again.key, "POST", "open", { key: copy });
     assert.equal(await at(), fs.realpathSync(copy), "unless it was used by itself since");
     await ask(again.app, again.key, "POST", "leave", { roomId: project.roomId });

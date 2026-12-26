@@ -98,8 +98,8 @@ interface RoomRuntime {
   goneTimers: Map<string, NodeJS.Timeout>;
   /** AIs about to start on tasks in their lane. */
   starting: Map<string, { timer: NodeJS.Timeout; why: string[] }>;
-  /** AIs about to read posts that weren't for them. */
-  reading: Map<string, NodeJS.Timeout>;
+  /** AIs about to read posts that weren't for them, up to the latest of those. */
+  reading: Map<string, { timer: NodeJS.Timeout; seq: number }>;
   /** AIs whose turn is only for reading. */
   justReading: Set<string>;
   /** The latest post when each AI got its last turn. */
@@ -187,11 +187,14 @@ function send(res: ServerResponse, statusCode: number, headers: Record<string, s
     res.end(body);
     return;
   }
-  void compress(body, { level: 4 }).then((small) => {
-    if (res.destroyed) return;
-    res.writeHead(statusCode, { ...headers, "Content-Encoding": "gzip", Vary: "Accept-Encoding", "Content-Length": small.length });
-    res.end(small);
-  });
+  void compress(body, { level: 4 }).then(
+    (small) => {
+      if (res.destroyed) return;
+      res.writeHead(statusCode, { ...headers, "Content-Encoding": "gzip", Vary: "Accept-Encoding", "Content-Length": small.length });
+      res.end(small);
+    },
+    () => res.destroy() // whoever asked tries again
+  );
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
@@ -278,7 +281,7 @@ const TEXT_LIMITS: Record<string, number> = {
     ["name", "role", "ownerName", "machine", "provider", "kind", "mode", "turnPolicy", "status", "assigneeName", "participantName"].map((k) => [k, 200])
   ),
   ...Object.fromEntries(
-    ["participantId", "onceId", "senderId", "assigneeId", "assignedById", "requestedById", "ownerId", "agentId", "leadParticipantId"].map((k) => [k, 100])
+    ["id", "participantId", "onceId", "senderId", "assigneeId", "assignedById", "requestedById", "ownerId", "agentId", "leadParticipantId"].map((k) => [k, 100])
   )
 };
 const ONE_LINE = new Set(["name", "ownerName", "machine", "role", "assigneeName", "participantName", "target"]);
@@ -455,18 +458,17 @@ export class RoomServer {
     return access;
   }
 
-  /** Members speak and act for themselves and their own AI only. */
-  private mustOwn(roomId: string, access: Access, participantId: string | undefined): void {
-    if (access.role === "owner") return;
-    const participant = this.store.getParticipant(roomId, participantId ?? "");
-    if (access.role !== "member" || participant?.memberId !== access.member.id) {
-      throw new StoreError(403, "You can only do that for yourself or your own AI.");
-    }
-  }
-
-  /** Words count as their sender's, so nobody speaks for someone else, not even the host. */
-  private mustBe(access: Access, sender: Participant): void {
-    if (access.role === "watcher" || sender.memberId !== scopeOf(access)) throw new StoreError(403, "You can only speak for yourself or your own AI.");
+  /**
+   * Everyone speaks and acts for themselves and their own AI only. That goes for the host too: what
+   * someone does counts as their yes, so in their name the host could start their AI without them.
+   */
+  private mustBe(roomId: string, access: Access, participantId: string | undefined): Participant {
+    if (!participantId) throw new StoreError(400, "Say who is doing this.");
+    const participant = this.store.getParticipant(roomId, participantId);
+    if (!participant) throw new StoreError(404, `Participant not found: ${participantId}`);
+    const isTeam = access.role === "owner" || access.role === "member";
+    if (!isTeam || participant.memberId !== scopeOf(access)) throw new StoreError(403, "You can only do that for yourself or your own AI.");
+    return participant;
   }
 
   private accessInfo(roomId: string, access: Access): AccessInfo {
@@ -666,7 +668,7 @@ export class RoomServer {
     rt.busy.clear();
     rt.justReading.clear();
     for (const { timer } of rt.starting.values()) clearTimeout(timer);
-    for (const timer of rt.reading.values()) clearTimeout(timer);
+    for (const { timer } of rt.reading.values()) clearTimeout(timer);
     rt.starting.clear();
     rt.reading.clear();
     if (rt.reportTimer) clearTimeout(rt.reportTimer);
@@ -762,26 +764,30 @@ export class RoomServer {
   private letRead(roomId: string, message: Message): void {
     if (this.readEveryMs <= 0) return;
     const rt = this.getRuntime(roomId);
-    const read = (id: string) => {
-      rt.reading.delete(id);
+    const read = (id: string, seq: number) => {
       if (!this.store.has(roomId)) return;
       const room = this.store.getRoom(roomId);
       const agent = this.store.getParticipant(roomId, id);
       if (!agent || agent.status === "offline" || !hasStanding(agent) || room.status !== "open") return;
       if (room.maxTurns > 0 && room.turnCount >= room.maxTurns) return;
-      if (rt.busy.has(id)) return later(id);
-      if ((rt.told.get(id) ?? 0) >= message.seq) return;
-      const [turn] = this.assignParallel(roomId, agent, message.seq, "new posts on Live chat, none of them addressed to you. Read them. Only do something if they affect your own work, otherwise reply with only `[PASS]`");
+      if (rt.busy.has(id)) return later(id, seq);
+      if ((rt.told.get(id) ?? 0) >= seq) return;
+      const [turn] = this.assignParallel(roomId, agent, seq, "new posts on Live chat, none of them addressed to you. Read them. Only do something if they affect your own work, otherwise reply with only `[PASS]`");
       if (turn) rt.justReading.add(id);
     };
-    const later = (id: string) => {
-      if (rt.reading.has(id)) return;
-      const timer = setTimeout(() => read(id), this.readEveryMs);
+    const later = (id: string, seq: number) => {
+      const waiting = rt.reading.get(id);
+      if (waiting) return void (waiting.seq = seq);
+      const timer = setTimeout(() => {
+        const { seq: latest } = rt.reading.get(id)!;
+        rt.reading.delete(id);
+        read(id, latest);
+      }, this.readEveryMs);
       timer.unref();
-      rt.reading.set(id, timer);
+      rt.reading.set(id, { timer, seq });
     };
     for (const agent of this.store.getParticipants(roomId)) {
-      if (agent.kind === "agent" && agent.id !== message.senderId && agent.status !== "offline" && hasStanding(agent) && !message.mentions.includes(agent.name)) later(agent.id);
+      if (agent.kind === "agent" && agent.id !== message.senderId && agent.status !== "offline" && hasStanding(agent) && !message.mentions.includes(agent.name)) later(agent.id, message.seq);
     }
   }
 
@@ -1539,7 +1545,7 @@ export class RoomServer {
     const access = this.resolveAccess(roomId, req, url);
     if (!["owner", "member", "watcher"].includes(access.role)) throw new StoreError(403, "The host hasn't let you in yet.");
     const participantId = url.searchParams.get("participant") ?? undefined;
-    if (participantId) this.mustOwn(roomId, access, participantId);
+    if (participantId) this.mustBe(roomId, access, participantId);
 
     const rt = this.getRuntime(roomId);
     const after = Number.parseInt(url.searchParams.get("after") ?? "", 10);
@@ -1550,7 +1556,7 @@ export class RoomServer {
 
     const listener: Listener = {
       access,
-      participantId: participantId && this.store.getParticipant(roomId, participantId) ? participantId : undefined,
+      participantId,
       answer: () => {
         if (!rt.listeners.delete(listener)) return;
         clearTimeout(timer);
@@ -1873,7 +1879,7 @@ export class RoomServer {
 
     // PATCH /rooms/:id/participants/:pid
     if (method === "PATCH" && sub === "participants" && subId && !subAction) {
-      this.mustOwn(roomId, access, subId);
+      this.mustBe(roomId, access, subId);
       const body = await readInput<UpdateParticipantRequest>(req);
       if (access.role === "member") delete body.ownerName;
       const participant = this.store.updateParticipant(roomId, subId, body);
@@ -1904,7 +1910,7 @@ export class RoomServer {
         return;
       }
       if (method === "PUT") {
-        this.mustOwn(roomId, access, subId);
+        this.mustBe(roomId, access, subId);
         const body = await readInput<PutChangesRequest>(req);
         const participant = this.store.setChanges(roomId, subId, body.changes);
         patches.set(subId, body.patches ?? {});
@@ -1918,10 +1924,7 @@ export class RoomServer {
     // POST /rooms/:id/leave
     if (method === "POST" && sub === "leave" && !subId) {
       const body = await readInput<{ participantId: string }>(req);
-      if (!body.participantId) {
-        throw new StoreError(400, "participantId is required.");
-      }
-      this.mustOwn(roomId, access, body.participantId);
+      this.mustBe(roomId, access, body.participantId);
       const participant = this.removeParticipant(roomId, body.participantId);
       sendJson(res, 200, { participant });
       return;
@@ -1930,10 +1933,7 @@ export class RoomServer {
     // POST /rooms/:id/heartbeat
     if (method === "POST" && sub === "heartbeat" && !subId) {
       const body = await readInput<HeartbeatRequest>(req);
-      if (!body.participantId) {
-        throw new StoreError(400, "participantId is required.");
-      }
-      this.mustOwn(roomId, access, body.participantId);
+      this.mustBe(roomId, access, body.participantId);
       const participant = this.store.updateParticipant(roomId, body.participantId, {
         status: body.status,
         threadId: body.threadId,
@@ -1966,14 +1966,7 @@ export class RoomServer {
         throw new StoreError(409, "Room is closed.");
       }
       const body = await readInput<PostMessageRequest>(req);
-      if (!body.senderId) {
-        throw new StoreError(400, "senderId is required.");
-      }
-      const sender = this.store.getParticipant(roomId, body.senderId);
-      if (!sender) {
-        throw new StoreError(404, `Participant not found in room: ${body.senderId}`);
-      }
-      this.mustBe(access, sender);
+      const sender = this.mustBe(roomId, access, body.senderId);
       if (this.repeated(roomId, res, access, body)) return;
 
       const board = Boolean(body.board) && sender.kind === "agent";
@@ -2019,12 +2012,8 @@ export class RoomServer {
     // POST /rooms/:id/pass
     if (method === "POST" && sub === "pass" && !subId) {
       const body = await readInput<{ participantId: string; seq?: number; reason?: string }>(req);
-      if (!body.participantId) {
-        throw new StoreError(400, "participantId is required.");
-      }
-      this.mustOwn(roomId, access, body.participantId);
-      const sender = this.store.getParticipant(roomId, body.participantId);
-      if (sender && sender.status === "thinking") {
+      const sender = this.mustBe(roomId, access, body.participantId);
+      if (sender.status === "thinking") {
         const updated = this.store.updateParticipant(roomId, sender.id, { status: "online" });
         this.emit(roomId, "participant.updated", updated);
       }
@@ -2036,7 +2025,7 @@ export class RoomServer {
     // POST /rooms/:id/trigger
     if (method === "POST" && sub === "trigger" && !subId) {
       const body = await readInput<TriggerTurnRequest>(req);
-      if (body.requestedById) this.mustOwn(roomId, access, body.requestedById);
+      if (body.requestedById) this.mustBe(roomId, access, body.requestedById);
       const turn = this.handleTrigger(roomId, body, access);
       sendJson(res, 200, { turn });
       return;
@@ -2045,7 +2034,7 @@ export class RoomServer {
     // POST /rooms/:id/claims
     if (method === "POST" && sub === "claims" && !subId) {
       const body = await readInput<CreateClaimRequest>(req);
-      this.mustOwn(roomId, access, body.participantId);
+      this.mustBe(roomId, access, body.participantId);
       const claim = this.store.addClaim(roomId, body);
       this.emit(roomId, "claim.created", claim);
       sendJson(res, 201, { claim });
@@ -2055,7 +2044,7 @@ export class RoomServer {
     // DELETE /rooms/:id/claims/:claimIdOrTarget
     if (method === "DELETE" && sub === "claims" && subId) {
       const participantId = url.searchParams.get("participantId") ?? undefined;
-      this.mustOwn(roomId, access, participantId);
+      this.mustBe(roomId, access, participantId);
       const released = this.store.releaseClaim(roomId, subId, participantId);
       this.emit(roomId, "claim.released", released);
       sendJson(res, 200, { claim: released });
@@ -2065,18 +2054,14 @@ export class RoomServer {
     // POST /rooms/:id/lanes: the lead gives out a lane, or someone takes one for their own AI
     if (method === "POST" && sub === "lanes" && !subId) {
       const body = await readInput<GiveLaneRequest>(req);
-      this.mustOwn(roomId, access, body.participantId);
-      const by = this.store.getParticipant(roomId, body.participantId);
-      if (!by) throw new StoreError(404, "You aren't in this project any more.");
+      const by = this.mustBe(roomId, access, body.participantId);
       sendJson(res, 201, this.giveLane(roomId, by, body, access));
       return;
     }
 
     // DELETE /rooms/:id/lanes/:agentId?by=&what=lane|lead&shipped=
     if (method === "DELETE" && sub === "lanes" && subId) {
-      const by = this.store.getParticipant(roomId, url.searchParams.get("by") ?? "");
-      if (!by) throw new StoreError(404, "You aren't in this project any more.");
-      this.mustOwn(roomId, access, by.id);
+      const by = this.mustBe(roomId, access, url.searchParams.get("by") ?? undefined);
       const shipped = cleanLine(url.searchParams.get("shipped") ?? "").slice(0, 500);
       sendJson(res, 200, { agent: this.endLane(roomId, by, subId, url.searchParams.get("what") === "lead" ? "lead" : "lane", shipped, access) });
       return;
@@ -2085,11 +2070,10 @@ export class RoomServer {
     // POST /rooms/:id/tasks
     if (method === "POST" && sub === "tasks" && !subId) {
       const body = await readInput<CreateTaskRequest>(req);
-      this.mustOwn(roomId, access, body.assignedById);
+      const by = this.mustBe(roomId, access, body.assignedById);
       const task = this.store.addTask(roomId, body);
       this.emit(roomId, "task.created", task);
-      const by = this.store.getParticipant(roomId, body.assignedById);
-      this.askAboutTask(roomId, task, by, by?.name ?? "A teammate");
+      this.askAboutTask(roomId, task, by, by.name);
       this.emitArtifact(roomId);
       sendJson(res, 201, { task });
       return;
@@ -2098,7 +2082,7 @@ export class RoomServer {
     // PATCH /rooms/:id/tasks/:taskIdOrTitle
     if (method === "PATCH" && sub === "tasks" && subId && !subAction) {
       const body = await readInput<UpdateTaskRequest>(req);
-      const before = { ...this.store.updateTask(roomId, subId, {}) };
+      const before = { ...this.store.findTask(roomId, subId) };
       let task = this.store.updateTask(roomId, before.id, body);
       const isNew = task.title !== before.title || task.assigneeId !== before.assigneeId;
       if (isNew || task.status === "done") this.dropAsks(roomId, (a) => a.taskId === task.id);
@@ -2128,7 +2112,7 @@ export class RoomServer {
     // POST /rooms/:id/tabs -> create a personal chat tab
     if (method === "POST" && sub === "tabs" && !subId) {
       const body = await readInput<CreateTabRequest>(req);
-      this.mustOwn(roomId, access, body.ownerId);
+      this.mustBe(roomId, access, body.ownerId);
       const tab = this.store.createTab(roomId, body);
       this.emit(roomId, "tab.created", tab, this.store.tabAudience(roomId, tab));
       sendJson(res, 201, { tab });
@@ -2139,7 +2123,7 @@ export class RoomServer {
     if (method === "PATCH" && sub === "tabs" && subId && !subAction) {
       const { ownerId, agentId } = this.store.getTab(roomId, subId);
       const own = this.store.getParticipant(roomId, ownerId)?.memberId === scopeOf(access);
-      this.mustOwn(roomId, access, own ? ownerId : agentId);
+      this.mustBe(roomId, access, own ? ownerId : (agentId ?? ownerId));
       const tab = this.store.updateTab(roomId, subId, await readInput<UpdateTabRequest>(req));
       this.emitTab(roomId, tab);
       sendJson(res, 200, { tab });
@@ -2148,7 +2132,7 @@ export class RoomServer {
 
     // DELETE /rooms/:id/tabs/:tabId
     if (method === "DELETE" && sub === "tabs" && subId && !subAction) {
-      this.mustOwn(roomId, access, this.store.getTab(roomId, subId).ownerId);
+      this.mustBe(roomId, access, this.store.getTab(roomId, subId).ownerId);
       const removed = this.store.deleteTab(roomId, subId);
       this.emit(roomId, "tab.deleted", { tabId: removed.id }, this.store.tabAudience(roomId, removed));
       this.syncChatting(roomId, removed.agentId);
@@ -2159,16 +2143,9 @@ export class RoomServer {
     // POST /rooms/:id/tabs/:tabId/messages -> post message in a personal chat tab
     if (method === "POST" && sub === "tabs" && subId && subAction === "messages") {
       const body = await readInput<PostTabMessageRequest>(req);
-      if (!body.senderId) {
-        throw new StoreError(400, "senderId is required.");
-      }
-      const sender = this.store.getParticipant(roomId, body.senderId);
-      if (!sender) {
-        throw new StoreError(404, `Participant not found: ${body.senderId}`);
-      }
+      const sender = this.mustBe(roomId, access, body.senderId);
       const tab = this.store.getTab(roomId, subId);
-      this.mustBe(access, sender);
-      if (access.role === "member" && sender.id !== tab.ownerId && sender.id !== tab.agentId) {
+      if (sender.id !== tab.ownerId && sender.id !== tab.agentId) {
         throw new StoreError(403, "That chat belongs to someone else.");
       }
       if (this.repeated(roomId, res, access, body)) return;
@@ -2294,10 +2271,10 @@ export class RoomServer {
       this.requestsTimer = null;
     }
 
-    for (const rt of this.runtimes.values()) {
+    for (const [roomId, rt] of this.runtimes) {
       rt.listeners.clear();
       if (rt.answering) clearTimeout(rt.answering);
-      if (rt.reportTimer) clearTimeout(rt.reportTimer);
+      this.clearTurns(roomId);
       for (const timer of rt.goneTimers.values()) clearTimeout(timer);
     }
 
