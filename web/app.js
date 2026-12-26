@@ -73,6 +73,8 @@ const state = {
   confirmRemove: null,
   newLink: false, // the invite link stopped working and there is another one
   panel: { open: true, tab: "activity", ...(PANEL ? load(STORAGE_PANEL, {}) : {}) }, // next to T3 Code
+  chat: null, // the chat that's open in T3 Code: { thread } or { project }
+  chatHasProject: false, // and whether it's in a project on this computer
   live: false, // whether Live chat fills the page next to T3 Code's sidebar
   unseen: false, // something was said on it since
   laneOf: null, // whose lane the dialog is about
@@ -461,7 +463,17 @@ const isShared = () =>
 function tellTeam() {
   if (!PANEL) return;
   const what = !state.room ? "none" : isShared() ? "shared" : "own";
-  tellPage({ type: "team", what, live: state.live && what === "shared", online: !state.lostSince, unseen: state.unseen && !state.live });
+  // Away from the chats, on T3 Code's list of issues for example, it's about the project in the panel.
+  const project = state.chat ? state.chatHasProject : Boolean(state.room);
+  $("invite-live").hidden = what !== "own";
+  tellPage({ type: "team", what, project, live: state.live && what === "shared", online: !state.lostSince, unseen: state.unseen && !state.live });
+}
+
+/** Someone is being sent a code or a link, so this project is a team's from now on. */
+function markShared() {
+  if (!state.roomId || state.role !== "owner" || isShared()) return;
+  save(STORAGE_SHARED, { ...load(STORAGE_SHARED, {}), [state.roomId]: true });
+  tellTeam();
 }
 
 /** Live chat in the middle, where a chat would be. */
@@ -473,12 +485,18 @@ function setLive(live) {
   if (state.room) render(true);
 }
 
-/** Opens a project from T3 Code's sidebar and shows the code for it. */
+/**
+ * Shows the code for a folder in T3 Code's sidebar, or for the project of the chat that's open. The panel
+ * can still be on another project then, because it only follows chats of projects it knows.
+ */
 async function collaborate(folder, title) {
-  if (folder) {
-    const { key, title: name } = await appApi("GET", `at?${new URLSearchParams({ folder, title })}`);
-    if (!key) throw new Error(`Open a chat in ${title || "that project"} first, then click Collaborate again.`);
+  const about = folder ? { folder, title } : state.chat;
+  if (about && state.app) {
+    const { key, title: name } = await appApi("GET", `at?${new URLSearchParams(about)}`);
+    if (!key) throw new Error(folder ? `Open a chat in ${title || "that project"} first, then click Collaborate again.` : "This chat isn't in a project on this computer. Open one that is, then click Collaborate again.");
     if (key !== state.projectKey) await openProject(key, name);
+    while (state.switching === key) await new Promise((resolve) => setTimeout(resolve, 100)); // it was opening already
+    if (key !== state.projectKey) return; // it couldn't be opened, which the page says, or they went elsewhere
   }
   if (!state.room) return openPicker("all");
   await openInvite();
@@ -495,17 +513,24 @@ function openThread(threadUrl) {
 
 /** The panel is about the project of the chat that's open, if that's one of Multiplayer's. */
 async function followChat({ path, project }) {
-  const thread = path.match(/^\/(?!draft\/)[\w-]+\/([\w:.%-]+)$/)?.[1];
+  const thread = path.match(/^\/(?!(?:draft|settings|projects)\/)[\w-]+\/([\w:.%-]+)$/)?.[1];
   const about = project ? { project } : thread ? { thread: decodeURIComponent(thread) } : null;
   state.chat = about;
-  // Whoever asked for a project gets it, whatever empty chat T3 Code happens to start on.
-  if (project && state.asked) {
-    state.askedAt ??= path;
-    if (state.askedAt === path) return;
+  if (project && state.asked) state.askedAt ??= path;
+  if (!about || !state.app) return tellTeam();
+  let found = await appApi("GET", `at?${new URLSearchParams(about)}`);
+  // T3 Code takes a moment to save a chat that was only just started.
+  for (let i = 0; i < 5 && !found.key && !found.noProject && state.chat === about; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    found = await appApi("GET", `at?${new URLSearchParams(about)}`);
   }
-  if (!about || !state.app) return;
-  const { key, title, known } = await appApi("GET", `at?${new URLSearchParams(about)}`);
-  if (known && state.chat === about && key !== state.projectKey) await openProject(key, title);
+  if (state.chat !== about) return;
+  const { key, title, known } = found;
+  state.chatHasProject = Boolean(key);
+  tellTeam();
+  // Whoever asked for a project gets it, whatever empty chat T3 Code happens to start on.
+  if (project && state.asked && state.askedAt === path) return;
+  if (known && key !== state.projectKey) await openProject(key, title);
 }
 
 function bindPanel() {
@@ -1662,10 +1687,6 @@ function renderInvite() {
   const ready = !own || Boolean(state.reach);
   $("invite-title").textContent = `Collaborate on ${state.room.name}`;
   $("invite-link").textContent = ready ? inviteCode() : "Getting a code that works from anywhere…";
-  if (own && ready && !load(STORAGE_SHARED, {})[state.roomId]) {
-    save(STORAGE_SHARED, { ...load(STORAGE_SHARED, {}), [state.roomId]: true });
-    tellTeam();
-  }
   for (const button of $("invite-dialog").querySelectorAll("[data-copy-invite], [data-copy-message-invite], #btn-copy-chat-link")) button.disabled = !ready;
   $("invite-watch").hidden = state.role !== "owner";
   const waiting = own && !ready && state.inviteSoon;
@@ -2836,7 +2857,10 @@ function bindEvents() {
     if ("openSettings" in data) openSettings();
     else if ("lane" in data) openLaneDialog(state.participants.get(data.lane));
     else if ("stopLeading" in data) attempt(async () => { await endLane(getMyAgent().id, "lead"); showToast("You're asked about each report again"); });
-    else if ("copyMessageInvite" in data) void copyText(inviteMessage(), "Copied. Send it to your teammates.");
+    else if ("copyMessageInvite" in data) {
+      void copyText(inviteMessage(), "Copied. Send it to your teammates.");
+      markShared();
+    }
     else if ("tools" in data) attempt(() => setTools(data.tools === "on"));
     else if ("earlier" in data) showEarlier($(data.earlier));
     else if ("linkSent" in data) {
@@ -2848,7 +2872,10 @@ function bindEvents() {
     else if ("changes" in data) attempt(() => openChanges(data.changes));
     else if ("openInvite" in data) attempt(openInvite);
     else if ("wifiInvite" in data) attempt(() => getInvite(state.roomId, true));
-    else if ("copyInvite" in data) void copyText(inviteCode(), "Code copied. Send it to your teammates.");
+    else if ("copyInvite" in data) {
+      void copyText(inviteCode(), "Code copied. Send it to your teammates.");
+      markShared();
+    }
     else if ("answer" in data) {
       if (justChanged(e)) return;
       const allow = data.answer === "allow";
@@ -2930,9 +2957,11 @@ function bindEvents() {
   theme.onChange(renderSettings);
 
   // Copying
-  click("btn-copy-chat-link", () =>
-    copyText(`${shareOrigin()}/r/${encodeURIComponent(state.roomId)}#token=${encodeURIComponent(state.access.watchToken)}`, "Link copied")
-  );
+  click("btn-copy-chat-link", () => {
+    markShared();
+    return copyText(`${shareOrigin()}/r/${encodeURIComponent(state.roomId)}#token=${encodeURIComponent(state.access.watchToken)}`, "Link copied");
+  });
+  on("invite-link", "copy", () => markShared()); // selected by hand
   click("btn-reset-links", async () => {
     state.access = await api("DELETE", roomPath("/access/links"));
     renderInvite();

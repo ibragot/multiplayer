@@ -230,7 +230,7 @@ describe("T3 Code's page with the team next to it", () => {
       const url = new URL(address);
       const listeners: Record<string, (event: unknown) => void> = {};
       const on = (name: string, run: (event: unknown) => void) => (listeners[name] = run);
-      const element = (): any => new Proxy({ dataset: {}, style: { setProperty() {} }, classList: { toggle() {}, contains: () => false }, contentWindow: { postMessage() {} }, append() {}, remove() {}, setAttribute() {}, querySelectorAll: () => [], getBoundingClientRect: () => ({}) }, {});
+      const element = (): any => ({ dataset: {}, style: { setProperty() {} }, classList: { toggle() {}, contains: () => false }, contentWindow: { postMessage() {} }, append() {}, remove() {}, setAttribute() {}, querySelectorAll: () => [], getBoundingClientRect: () => ({}) });
       const frame = element();
       const storage = { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v), removeItem: (k: string) => void kept.delete(k) };
       const document = { title: "", documentElement: element(), head: element(), body: element(), createElement: (tag: string) => (tag === "iframe" ? frame : element()), createElementNS: element, querySelector: () => null, querySelectorAll: () => [], addEventListener: on };
@@ -239,7 +239,7 @@ describe("T3 Code's page with the team next to it", () => {
       const matchMedia = () => ({ matches: false, addEventListener() {} });
       const getComputedStyle = () => ({ getPropertyValue: () => "", colorScheme: "dark" });
       const history = { state: null, replaceState: (_: unknown, __: string, to: string) => (url.href = new URL(to, url).href) };
-      vm.runInNewContext(source, { window, document, location: url, history, sessionStorage: storage, localStorage: storage, matchMedia, getComputedStyle, URLSearchParams, MutationObserver: class { observe() {} }, setInterval() {}, requestAnimationFrame() {} });
+      vm.runInNewContext(source, { window, document, location: url, history, sessionStorage: storage, localStorage: storage, matchMedia, getComputedStyle, URLSearchParams, MutationObserver: class { observe() {} }, ResizeObserver: class { observe() {} disconnect() {} }, setInterval() {}, requestAnimationFrame() {} });
       listeners.DOMContentLoaded!({});
       return { address: url.href, panel: frame.src as string | undefined, ready: () => listeners.message!({ source: frame.contentWindow, origin: "http://127.0.0.1:1", data: { type: "ready" } }) };
     };
@@ -277,6 +277,22 @@ describe("T3 Code's page with the team next to it", () => {
     assert.equal(await projectFolder({ thread: "mcp:1-a" }, home), "/shop");
     assert.equal(await projectFolder({ project: "p1" }, home), "/shop");
     for (const thread of ["other", "", "x' OR '1'='1", "a;DROP TABLE x"]) assert.equal(await projectFolder({ thread }, home), undefined);
+  });
+
+  it("says which project a chat is in, by the name T3 Code has for it, and which are in none", { skip: spawnSync("sqlite3", ["-version"]).status !== 0 && "needs sqlite3" }, async () => {
+    const home = tempDir();
+    const [shop, scratch] = [path.join(home, "projects", "my-shop"), path.join(home, "scratch")];
+    for (const dir of [path.join(home, "userdata"), shop, scratch]) fs.mkdirSync(dir, { recursive: true });
+    execFileSync("sqlite3", [
+      path.join(home, "userdata", "statev2.sqlite"),
+      `CREATE TABLE projection_projects (project_id, title, workspace_root, updated_at, deleted_at, archived_at);
+       INSERT INTO projection_projects VALUES ('p1', 'My Shop', '${shop}', '1', NULL, NULL), ('p2', 'No project', '${scratch}', '1', NULL, NULL);`
+    ]);
+    const { app, key } = await startApp({ baseDir: home });
+    const at = async (project: string) => (await fetch(`${app.url}/app/at?project=${project}`, { headers: { Authorization: `Bearer ${key}` } })).json();
+    assert.deepEqual(await at("p1"), { key: shop, title: "My Shop", known: false });
+    assert.deepEqual(await at("p2"), { noProject: true });
+    assert.deepEqual(await at("p3"), {}); // not saved yet, or on another computer
   });
 });
 

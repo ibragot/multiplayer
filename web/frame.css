@@ -66,18 +66,51 @@ a[href="/"]:has(svg[aria-label="T3"])::after {
   width: calc(100% - var(--multiplayer-left, 0px));
 }
 
+/* Collaborate in the top bar, drawn like T3 Code's own buttons there. */
+#multiplayer-collaborate {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--foreground, inherit);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+#multiplayer-collaborate[hidden],
+#multiplayer-collaborate.mp-small span {
+  display: none;
+}
+
+#multiplayer-collaborate.mp-small {
+  padding: 0 6px;
+}
+
+#multiplayer-collaborate:hover {
+  background: var(--accent, color-mix(in oklab, currentColor 8%, transparent));
+}
+
 /* What's ours in the sidebar, drawn like the rest of it. */
 #multiplayer-team {
   display: grid;
   gap: 2px;
-  padding: 4px 8px 6px;
+  padding: 0 8px 6px;
   color: var(--sidebar-foreground, inherit);
   font-size: 14px;
 }
 
-#multiplayer-team[data-what="shared"] :is(.mp-own, .mp-alone),
+#multiplayer-team[data-what="shared"] .mp-own,
 #multiplayer-team:not([data-what="shared"]) .mp-shared,
-#multiplayer-team[data-what="none"] .mp-own {
+#multiplayer-team:not(.mp-no-bar.mp-project) .mp-instead,
+#multiplayer-team:not([data-what="shared"], .mp-no-bar.mp-project) {
   display: none;
 }
 
@@ -87,6 +120,7 @@ a[href="/"]:has(svg[aria-label="T3"])::after {
 }
 
 #multiplayer-team button,
+#multiplayer-join,
 .mp-folder {
   display: flex;
   align-items: center;
@@ -103,19 +137,71 @@ a[href="/"]:has(svg[aria-label="T3"])::after {
   cursor: pointer;
 }
 
+/* The end of the sidebar has the quiet things. */
+#multiplayer-join {
+  flex: none;
+  width: calc(100% - 4px);
+  margin: 0 2px;
+  padding: 0 8px;
+  color: var(--sidebar-muted-foreground, inherit);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+#multiplayer-join:hover {
+  color: var(--sidebar-foreground, inherit);
+}
+
+/* With more chats than fit, it stays in sight at the end while they scroll by under it. */
+ul > #multiplayer-join {
+  position: sticky;
+  z-index: 1;
+  bottom: 0;
+  width: 100%;
+  margin-right: 0;
+  margin-left: 0;
+  padding: 0 10px;
+  border-radius: 0;
+  background: var(--sidebar, var(--background));
+}
+
+ul > #multiplayer-join:hover {
+  background: linear-gradient(var(--sidebar-row-hover, transparent) 0 0) var(--sidebar, var(--background));
+}
+
+/* Outside the chats, where the sidebar has no space around it. */
+#multiplayer-join:has(+ [data-slot="sidebar-footer"]) {
+  width: calc(100% - 20px);
+  margin: 0 10px;
+}
+
+/* T3 Code pushes the first of these rows to the end of a short list. This one comes along, right above "Settled". */
+ul:not(:has(> [data-testid="sidebar-working-header"], > [data-testid="sidebar-snoozed-header"])) > #multiplayer-join {
+  margin-top: auto;
+}
+
+#multiplayer-join + [data-testid="sidebar-settled-header"] {
+  margin-top: 0 !important;
+}
+
 #multiplayer-team button:hover,
 #multiplayer-team [aria-current="true"],
+#multiplayer-join:hover,
 .mp-folder:hover {
   background: var(--sidebar-row-hover, color-mix(in oklab, currentColor 8%, transparent));
 }
 
+#multiplayer-collaborate:focus-visible,
 #multiplayer-team button:focus-visible,
+#multiplayer-join:focus-visible,
 .mp-folder:focus-visible {
   outline: 2px solid var(--ring, currentColor);
   outline-offset: -2px;
 }
 
+#multiplayer-collaborate svg,
 #multiplayer-team svg,
+#multiplayer-join svg,
 .mp-folder svg {
   flex: none;
   width: 16px;

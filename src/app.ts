@@ -8,7 +8,7 @@ import { boardDir } from "./board.js";
 import { readChanges } from "./changes.js";
 import { RoomClient } from "./client.js";
 import { connectToTeam } from "./join-main.js";
-import { LocalProject, ProjectError, createProject, expandHome, isFolder, listFolders, listProjects, projectAt, projectFolder } from "./projects.js";
+import { LocalProject, ProjectError, createProject, expandHome, isFolder, listFolders, listProjects, projectAt, projectFolder, t3Home } from "./projects.js";
 import { decodeInvite, encodeInvite, looksLikeCode } from "./invite-code.js";
 import { RoomMode, Standing, TurnPolicy, defaultRules } from "./protocol.js";
 import { RoomServer, SERVER_VERSION, TURN_BATCH } from "./server.js";
@@ -467,8 +467,11 @@ export class MultiplayerApp {
           ? await this.folderInSidebar(text(input.folder), text(input.title))
           : await projectFolder({ thread: text(input.thread), project: text(input.project) }, this.options.baseDir);
         if (!folder) return {};
+        // T3 Code keeps chats without a project in a folder of its own.
+        if (realPath(folder) === realPath(path.join(t3Home(this.options.baseDir), "scratch"))) return { noProject: true };
         const key = this.usedLast(realPath(folder));
-        return { key, title: path.basename(folder), known: this.open.some((p) => p.key === key) || key in this.memory.opened };
+        const title = (await listProjects(this.options.baseDir)).find((p) => p.path === folder)?.title;
+        return { key, title: title || path.basename(folder), known: this.open.some((p) => p.key === key) || key in this.memory.opened };
       }
       case "GET tools":
         return { on: hasTeamTools(this.options.baseDir), asked: this.memory.noTools === true, possible: Boolean(this.options.dataDir) };

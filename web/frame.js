@@ -104,9 +104,10 @@
     }
   };
 
-  /* ---------- In T3 Code's sidebar ----------
-     Live chat above the chats, or Collaborate while nobody else is on the project. All of it is made here
-     from fixed words: the panel only says which of them to show. */
+  /* ---------- In T3 Code's top bar and sidebar ----------
+     Collaborate next to the project's name, Live chat above the chats once the project is shared, and
+     Join with a code below them. All of it is made here from fixed words: the panel only says which of
+     them to show. */
   const ICONS = {
     chat: "M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-5 4v-4H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z",
     people: "M10 11.500a3.500 3.500 0 1 0 0-7 3.500 3.500 0 0 0 0 7ZM3.500 20c.5-3.700 3-6 6.500-6 1.700 0 3.100.5 4.200 1.400M18.500 14v6M15.500 17h6",
@@ -127,23 +128,74 @@
     svg.append(path);
     return svg;
   };
-  const collaborate = (folder, title) => tell({ type: "collaborate", folder, title });
+  const collaborate = (folder, title) => {
+    tellPlace(); // the chat may have been opened just now
+    tell({ type: "collaborate", folder, title });
+  };
   const button = (icon, label, onclick, props = {}) => make("button", { type: "button", onclick, ...props }, picture(icon), ...(label ? [make("span", { textContent: label })] : []));
   const liveRow = button("chat", "Live chat", () => tell({ type: "live", open: true }), { className: "mp-row mp-live-row" });
   liveRow.append(make("span", { className: "mp-live" }, make("i"), "Live"));
+  const WHY = "Work on this project with other people";
+  const share = button("people", "Collaborate", () => collaborate(), { id: "multiplayer-collaborate", title: WHY, ariaLabel: "Collaborate" });
+  share.hidden = true;
+  // Collaborate is in here too, but only shows while there is no top bar for it.
   const section = make(
     "div",
     { id: "multiplayer-team" },
-    make("div", { className: "mp-line mp-shared" }, liveRow, button("people", "", () => collaborate(), { className: "mp-icon", title: "Add people", ariaLabel: "Add people" })),
-    button("people", "Collaborate", () => collaborate(), { className: "mp-row mp-own", title: "Work on this project with other people" }),
-    button("key", "Join with a code", () => tell({ type: "join" }), { className: "mp-row mp-alone" })
+    make("div", { className: "mp-line mp-shared" }, liveRow, button("people", "", () => collaborate(), { className: "mp-icon mp-instead", title: "Add people", ariaLabel: "Add people" })),
+    button("people", "Collaborate", () => collaborate(), { className: "mp-row mp-own mp-instead", title: WHY })
   );
   section.dataset.what = "none";
+  const join = button("key", "Join with a code", () => tell({ type: "join" }), { id: "multiplayer-join" });
   let live = false;
 
-  /** T3 Code draws its sidebar again now and then, so this looks whether everything is still there. */
-  const inSidebar = () => {
+  /** With less room than this in the top bar, its icon says enough. */
+  const ROOM_FOR_WORDS = 520;
+  /** T3 Code has no top bar for a moment while it opens a chat. */
+  const NO_BAR_MS = 1000;
+  let barSeen = Date.now();
+  let bar = null;
+  const fit = () => {
+    share.classList.toggle("mp-small", bar.clientWidth < ROOM_FOR_WORDS);
+    // T3 Code keeps the end of the bar free for its buttons, but in a small window not quite enough of it.
+    const theirs = bar.querySelector("[data-workspace-titlebar-controls]")?.getBoundingClientRect();
+    const row = share.parentElement;
+    const end = row.getBoundingClientRect().right - (parseFloat(getComputedStyle(row).paddingRight) || 0);
+    const margin = theirs?.width ? `${Math.max(0, Math.ceil(end + 8 - theirs.left))}px` : "0px";
+    if (share.style.marginRight !== margin) share.style.marginRight = margin;
+  };
+  const resized = new ResizeObserver(() => bar && fit());
+
+  /** After the project's name, where it takes its own room from the name's: T3 Code's buttons have theirs. */
+  const inTopBar = () => {
+    const name = document.querySelector("header[data-chat-header] nav");
+    const header = name?.closest("header");
+    // A side panel of T3 Code's made as wide as the page leaves the chat, and with it the top bar, no width.
+    const there = Boolean(header) && header.parentElement.clientWidth > 0;
+    if (there) {
+      barSeen = Date.now();
+      if (name.nextSibling !== share) name.after(share);
+      if (bar !== header) {
+        resized.disconnect();
+        resized.observe((bar = header));
+      }
+      fit();
+    }
+    section.classList.toggle("mp-no-bar", !there && Date.now() - barSeen >= NO_BAR_MS);
+  };
+
+  /** Above "Settled" at the end of the chats, or at the end of the sidebar while T3 Code shows something else there. */
+  const inEnd = (sidebar) => {
+    const settled = sidebar?.querySelector('[data-testid="sidebar-settled-header"]');
+    const before = settled ?? sidebar?.querySelector('[data-slot="sidebar-footer"]');
+    if (before && before.previousSibling !== join) before.before(join);
+  };
+
+  /** T3 Code draws its page again now and then, so this looks whether everything is still there. */
+  const inPlace = () => {
+    inTopBar();
     const sidebar = document.querySelector('[data-app-sidebar], [data-slot="sidebar-container"]');
+    inEnd(sidebar);
     const header = sidebar?.querySelector('[data-slot="sidebar-group"]')?.parentElement;
     if (header && section.parentElement !== header && !header.closest('[data-slot="scroll-area-viewport"]')) header.append(section);
     for (const folder of sidebar?.querySelectorAll('[data-testid="sidebar-project-folder"]') ?? []) {
@@ -176,6 +228,8 @@
     } else if (data.type === "team") {
       live = data.live === true;
       section.dataset.what = ["own", "shared"].includes(data.what) ? data.what : "none";
+      section.classList.toggle("mp-project", data.project === true);
+      share.hidden = data.project !== true;
       section.classList.toggle("mp-offline", data.online !== true);
       section.classList.toggle("mp-unseen", data.unseen === true);
       liveRow.setAttribute("aria-current", String(live));
@@ -196,19 +250,19 @@
   document.addEventListener("DOMContentLoaded", () => {
     load();
     document.body.append(frame);
-    inSidebar();
-    new MutationObserver(() => inSidebar()).observe(document.body, { childList: true, subtree: true });
-    window.addEventListener("resize", inSidebar);
+    inPlace();
+    new MutationObserver(() => inPlace()).observe(document.body, { childList: true, subtree: true });
+    window.addEventListener("resize", inPlace);
     // Clicking a chat goes back to the chats, also the one that was open before.
     document.addEventListener("click", (e) => {
-      if (live && e.target instanceof Element && e.target.closest("#root") && !e.target.closest('#multiplayer-team, .mp-folder, [data-project-folder], [data-slot="sidebar-rail"], input')) tell({ type: "live", open: false });
+      if (live && e.target instanceof Element && e.target.closest("#root") && !e.target.closest('#multiplayer-team, #multiplayer-join, .mp-folder, [data-project-folder], [data-slot="sidebar-rail"], input')) tell({ type: "live", open: false });
     }, true);
     relabel();
     new MutationObserver(relabel).observe(document.head, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["href"] });
     new MutationObserver(() => requestAnimationFrame(tellColours)).observe(root, { attributes: true, attributeFilter: ["class", "style", "data-theme"] });
     matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => requestAnimationFrame(tellColours));
     setInterval(() => {
-      inSidebar();
+      inPlace();
       load();
       tellPlace();
       tellColours();

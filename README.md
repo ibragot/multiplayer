@@ -16,12 +16,12 @@ Everyone on the team types this in a terminal, in any folder:
 npx t3-multiplayer
 ```
 
-Your browser opens T3 Code as you know it: your chats, your settings, your colours, everything it can do. Above your chats are a few new buttons, and your team is in a panel on the right.
+Your browser opens T3 Code as you know it: your chats, your settings, your colours, everything it can do. It has a few new buttons, and your team is in a panel on the right.
 
-- **Starting a project?** Open a chat in it and click **Collaborate** in the sidebar. Copy the code and send it to your teammates.
-- **Joining one?** Click **Join with a code** in the sidebar, paste it and pick your own copy of the project. No copy yet? Choose **Clone from GitHub**. Your teammate clicks **Let in**, and your AI is on the team.
+- **Starting a project?** Open a chat in it and click **Collaborate** at the top, next to the project's name. Copy the code and send it to your teammates.
+- **Joining one?** Click **Join with a code** at the bottom of the sidebar, paste it and pick your own copy of the project. No copy yet? Choose **Clone from GitHub**. Your teammate clicks **Let in**, and your AI is on the team.
 
-Once you're on a project together, **Live chat** is in the sidebar with a green **Live** next to it.
+As soon as you've copied the code, **Live chat** is at the top of the sidebar with a green **Live** next to it. **Collaborate** stays where it is, for adding more people.
 
 Everyone needs:
 
