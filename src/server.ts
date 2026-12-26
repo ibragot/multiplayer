@@ -1540,7 +1540,7 @@ export class RoomServer {
     const rt = this.getRuntime(roomId);
     clearTimeout(rt.goneTimers.get(participantId));
     rt.goneTimers.delete(participantId);
-    if (this.store.getParticipant(roomId, participantId)?.status === "offline") {
+    if (this.store.getParticipant(roomId, participantId)?.status === "offline" && this.store.getRoom(roomId).status !== "closed") {
       this.emit(
         roomId,
         "participant.updated",

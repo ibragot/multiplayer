@@ -226,7 +226,16 @@ describe("The host ending a project", () => {
     // Leo's computer notices by itself.
     await until(async () => (await leo.teams()).length === 0);
     for (const p of [maya, leo]) assert.equal(hasTeamTools(p.t3), false);
-    assert.equal(store.getParticipants(roomId).some((p) => p.status !== "offline"), false);
+    const nobodyHere = () => assert.deepEqual(store.getParticipants(roomId).filter((p) => p.status !== "offline").map((p) => p.name), []);
+    nobodyHere();
+    // The host's own AI may check in once more before it has stopped.
+    const own = new RoomClient({ serverUrl: maya.app.url, token });
+    const late = store.getParticipants(roomId).find((p) => p.name === "Maya's AI")!.id;
+    await own.heartbeat(roomId, { participantId: late, status: "thinking" });
+    const listening = own.subscribe(roomId, () => {}, { participantId: late });
+    cleanup.push(() => listening.close());
+    await listening.ready;
+    nobodyHere();
     const invited = new RoomClient({ serverUrl: maya.app.url, token: invite.token });
     await refuses(invited.requestAccess(roomId, "Leo"), 401, 403, 404);
 

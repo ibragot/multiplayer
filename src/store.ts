@@ -782,6 +782,8 @@ export class RoomStore {
       throw new StoreError(400, `Invalid status: ${patch.status}`);
     }
     const before = lastingPart(participant);
+    // Someone may check in once more before they hear that it's over.
+    if (patch.status !== undefined && record.room.status === "closed") patch = { ...patch, status: "offline" };
     if (patch.status !== undefined) {
       if (patch.status !== "thinking") {
         participant.activity = undefined;

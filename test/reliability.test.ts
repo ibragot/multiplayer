@@ -14,6 +14,7 @@ import { RoomClient } from "../src/client.js";
 import { RoomServer } from "../src/server.js";
 import { RoomStore } from "../src/store.js";
 import { startTunnel } from "../src/tunnel.js";
+import { fakeT3 } from "./fake-t3.js";
 import { removeDir } from "./remove-dir.js";
 
 const dirs: string[] = [];
@@ -386,10 +387,11 @@ describe("The public link when the app stops", { skip: process.platform === "win
       const pidFile = path.join(home, "pid");
       // One that won't stop when asked nicely.
       fs.writeFileSync(path.join(home, "cloudflared"), `#!/bin/sh\ntrap '' HUP INT TERM\necho $$ > "${pidFile}"\nwhile :; do sleep 0.2; done\n`, { mode: 0o755 });
+      const t3 = fakeT3(home, 'console.log(process.argv[2] === "thread" ? "[]" : "0.1.18");');
       const app = spawn(process.execPath, [fileURLToPath(new URL("../src/bin.js", import.meta.url)), "--no-open", "--port", "0"], {
         cwd: home,
         stdio: ["ignore", "pipe", "ignore"],
-        env: { ...process.env, PATH: `${home}${path.delimiter}${process.env.PATH}`, HOME: home, MULTIPLAYER_DATA_DIR: path.join(home, "data"), MULTIPLAYER_NO_OPEN: "1", T3CODE_HOME: path.join(home, ".t3") }
+        env: { ...process.env, PATH: `${home}${path.delimiter}${process.env.PATH}`, HOME: home, MULTIPLAYER_DATA_DIR: path.join(home, "data"), MULTIPLAYER_NO_OPEN: "1", T3_BIN: t3, T3CODE_HOME: path.join(home, ".t3") }
       });
       let out = "";
       app.stdout.on("data", (d) => (out += d));
