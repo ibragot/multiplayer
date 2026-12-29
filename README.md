@@ -88,7 +88,7 @@ Your code, branches, uncommitted changes, and T3 Code chats stay untouched, and 
 - **Teammates you let in** see Live chat, tasks, and diffs in each project folder, including uncommitted changes. Ignored files are skipped, and files that look like secrets (`.env`, keys, tokens) show up by name only, never by content. Pass `--hide-changes` to share no local diffs at all.
 - **Your T3 Code chats** stay on your computer, as always.
 - **Watch links** (**Collaborate → Copy watch link**) let observers such as judges follow Live chat and tasks without seeing private chats, code, or file lists.
-- **Revoking access:** Use **Collaborate → Make new links** to invalidate all previously shared invite codes and watch links.
+- **Sent a link to the wrong person?** Use **Collaborate → Make new links** to invalidate old invite codes and watch links and disconnect anyone watching. Teammates who were already let in stay in.
 
 Your AI never acts on a teammate's request until you approve a lane or a single ask. Once you approve a lane, teammates can trigger work in it on your computer using your AI plan, so only admit people you trust. See [SECURITY.md](https://github.com/ibragot/multiplayer/blob/main/SECURITY.md) for the full security model.
 
@@ -109,7 +109,7 @@ npx t3-multiplayer <project-folder>   # Open and add that folder to T3 Code
 | `--max-turns <n>` | Pause a new project after `n` AI turns (default `60`, `0` for never) |
 | `--hide-changes` | Don't share diffs from your project folder with teammates |
 | `--local` | Stay on the same Wi-Fi even if `cloudflared` is installed |
-| `--new` | Start projects fresh instead of resuming previous rooms |
+| `<project-folder> --new` | Start that project fresh instead of resuming its previous room |
 | `--plain` | Open Multiplayer's standalone page instead of T3 Code's UI |
 | `--no-open` | Don't launch the browser automatically |
 | `--port <number>` | Local server port (default `4317`) |
